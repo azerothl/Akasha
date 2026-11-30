@@ -100,7 +100,11 @@ def corpus(case, fixture, target, marker):
             return (totals and all(value in {"65", "65,0", "65.0", "65,00", "65.00"} for value in totals)
                     and re.search(r"\b80\b", lower)
                     and re.search(r"(?:\+\s*|ajout(?:e|er|ant)\s+|plus\s+)5\b", lower)
-                    and re.search(r"(?:[×*]\s*(?:0[,.]75|75\s*%)|(?:[−-]|remise de)\s*25\s*%)", lower)
+                    and re.search(
+                        r"(?:[×*]\s*(?:0[,.]75|75\s*%)|(?:[−-]|remise de)\s*25\s*%"
+                        r"|[−-]\s*\(?\s*80\s*(?:€|euros?)?\s*[×*]\s*25\s*%)",
+                        lower,
+                    )
                     and len(re.split(r"(?<=[.!?])\s+(?=\S)", lower.strip())) == 1)
         return DISCOUNT, lambda text, _: valid(text)
     if case == "ambigu":
@@ -108,10 +112,15 @@ def corpus(case, fixture, target, marker):
             "?" in text and bool(re.search(r"pourcentage|taux|\bremise\b", text, re.I))
         )
     if case == "lecture":
+        def valid(text, tools):
+            reply = text.strip()
+            fenced = re.fullmatch(r"```[^\r\n`]*\r?\n(.*?)\r?\n```", reply, re.DOTALL)
+            content = fenced[1] if fenced else reply.strip("`")
+            return content == marker and any(read_matches(tool, fixture) for tool in tools)
+
         return (
             f'Lis le fichier "{fixture.as_posix()}" avec read_file puis renvoie uniquement son contenu.',
-            lambda text, tools: text.strip().strip("`") == marker
-            and any(read_matches(tool, fixture) for tool in tools),
+            valid,
         )
 
     def check_target(_text, tools):
