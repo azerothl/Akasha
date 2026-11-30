@@ -4662,10 +4662,7 @@ pub(crate) async fn run_message_via_llm(
                                     reply_text = message.into();
                                     break 'tool_rounds;
                                 }
-                                Ok(None) => {
-                                    round += 1;
-                                    continue 'tool_rounds;
-                                }
+                                Ok(None) => continue 'tool_rounds,
                                 Err(error) => {
                                     run_outcome.termination = TerminationReason::ToolError;
                                     reply_text = error;
