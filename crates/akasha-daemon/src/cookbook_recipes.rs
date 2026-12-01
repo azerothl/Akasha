@@ -40,6 +40,8 @@ pub struct RecipeVariable {
     pub placeholder_en: Option<String>,
     #[serde(default)]
     pub placeholder_fr: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiline: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,18 @@ pub struct CookbookRecipe {
 }
 
 const RECIPE_BLOBS: &[(&str, &str)] = &[
+    (
+        "compare-documents",
+        include_str!("../../../spec/cookbook/recipes/rag/compare-documents.json"),
+    ),
+    (
+        "extract-deadlines",
+        include_str!("../../../spec/cookbook/recipes/prompts/extract-deadlines.json"),
+    ),
+    (
+        "meeting-notes-summary",
+        include_str!("../../../spec/cookbook/recipes/prompts/meeting-notes-summary.json"),
+    ),
     (
         "structured-json-output",
         include_str!("../../../spec/cookbook/recipes/prompts/structured-json-output.json"),

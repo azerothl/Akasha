@@ -9,6 +9,7 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         "list_dir",
         "search_files",
         "grep_content",
+        "list_tools",
         "run_command",
         "web_search",
         "web_fetch",
@@ -23,6 +24,7 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         }
         "write_file" => !policy.allowed_write_paths.is_empty(),
         "run_command" => !policy.allowed_commands.is_empty(),
+        "list_tools" => crate::mcp_runtime::has_chat_tools(policy, role),
         _ => true,
     })
     .map(str::to_owned)
@@ -32,7 +34,12 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         // Ordinary chat uses the global filesystem policy; Studio's versioned
         // transaction protocol belongs to registered project tasks only.
         if let Some(properties) = schema["properties"].as_object_mut() { properties.remove("expected_version"); }
-        serde_json::json!({"type":"function","function":{"description":format!("Execute {name} with the current permissions. Wait for the result before answering."),"name":name,"parameters":schema}})
+        let description = if name == "list_tools" {
+            "Discover MCP tools: argv [] lists permitted tools, [\"search terms\"] filters them, and [\"mcp_server_tool\"] loads one schema.".into()
+        } else {
+            format!("Execute {name} with the current permissions. Wait for the result before answering.")
+        };
+        serde_json::json!({"type":"function","function":{"description":description,"name":name,"parameters":schema}})
     }).collect())
 }
 

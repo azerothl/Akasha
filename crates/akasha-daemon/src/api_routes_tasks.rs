@@ -2813,7 +2813,13 @@ if method == "POST" && path == "/api/message" {
         incognito,
     );
     if let Some(ids)=body_json.as_ref().and_then(|body|body.get("document_ids")) {
-        match crate::document_conversation::prepare(data_dir,ids,&display_request) {
+        let ids = ids.clone();
+        let directory = data_dir.to_owned();
+        let question = display_request.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::document_conversation::prepare(&directory, &ids, &question)
+        }).await.unwrap_or_else(|error| Err(error.into()));
+        match result {
             Ok(request)=>{envelope.document_request=Some(request);envelope.incognito=true;},
             Err(error)=>return Some(json_response("409 Conflict",&serde_json::json!({"error":error.to_string()}).to_string())),
         }

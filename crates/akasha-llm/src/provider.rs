@@ -527,7 +527,12 @@ mod studio_native_tests {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let address = listener.local_addr().unwrap();
             let reply = "<tool_call>\n<function=write_file>\n<parameter=path>\nworkspace:/a.txt\n</parameter>\n<parameter=content>\né🙂\n</parameter>\n<parameter=expected_version>\nmissing\n</parameter>\n</function>\n</tool_call>";
-            let body = json!({"response":reply,"done":true,"done_reason":"stop","prompt_eval_count":42,"eval_count":7}).to_string()+"\n";
+            let body = json!({
+                "response": reply, "done": true, "done_reason": "stop",
+                "prompt_eval_count": 42, "eval_count": 7, "total_duration": 200,
+                "load_duration": 20, "prompt_eval_duration": 70, "eval_duration": 110,
+                "prompt_eval_cached_count": 0,
+            }).to_string() + "\n";
             let server=std::thread::spawn(move|| {
                 let (mut socket,_)=listener.accept().unwrap();
                 let mut bytes=vec![];let mut buffer=[0;4096];
@@ -549,6 +554,11 @@ mod studio_native_tests {
                 else {provider.complete_async(&request,"raw-qwen",Duration::from_secs(5)).await.unwrap()};
             assert_eq!(result.usage.as_ref().unwrap().prompt_tokens,42);
             assert_eq!(result.usage.as_ref().unwrap().completion_tokens,7);
+            assert_eq!(result.performance()["load_ns"], 20);
+            assert_eq!(result.performance()["prompt_eval_ns"], 70);
+            assert_eq!(result.performance()["generation_ns"], 110);
+            assert_eq!(result.performance()["cached_prompt_tokens"], 0);
+            assert!(result.ttft_ns.is_none()); // A pure tool call is not a text fragment.
             let envelope:serde_json::Value=serde_json::from_str(result.text.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
             assert_eq!(envelope["arguments"]["content"],"é🙂");
             server.join().unwrap();
@@ -858,6 +868,28 @@ pub struct CompletionResponse {
     /// Token generation time after prompt evaluation, when measured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_duration_ns: Option<u64>,
+    /// Time spent processing the uncached prompt, when reported by the provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_eval_duration_ns: Option<u64>,
+    /// Input tokens reused by the provider. A missing counter is distinct from zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u64>,
+}
+
+impl CompletionResponse {
+    /// Numeric telemetry suitable for task events without persisting prompt or response text.
+    pub fn performance(&self) -> serde_json::Value {
+        serde_json::json!({
+            "provider_total_ns": self.total_duration_ns,
+            "provider_first_text_ns": self.ttft_ns,
+            "load_ns": self.load_duration_ns,
+            "prompt_eval_ns": self.prompt_eval_duration_ns,
+            "generation_ns": self.generation_duration_ns,
+            "prompt_tokens": self.usage.as_ref().map(|usage| usage.prompt_tokens),
+            "completion_tokens": self.usage.as_ref().map(|usage| usage.completion_tokens),
+            "cached_prompt_tokens": self.cached_prompt_tokens,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1590,8 +1622,10 @@ impl OllamaProvider {
             total_duration_ns,
             provider_used: None,
             ttft_ns: None,
-            load_duration_ns: None,
-            generation_duration_ns: None,
+            load_duration_ns: json.get("load_duration").and_then(|v| v.as_u64()),
+            generation_duration_ns: json.get("eval_duration").and_then(|v| v.as_u64()),
+            prompt_eval_duration_ns: json.get("prompt_eval_duration").and_then(|v| v.as_u64()),
+            cached_prompt_tokens: json.get("prompt_eval_cached_count").and_then(|v| v.as_u64()),
         })
     }
 
@@ -1648,6 +1682,7 @@ impl OllamaProvider {
         let output_tx = if structured { &buffer_tx } else { chunk_tx };
         let mut pending: Vec<u8> = Vec::new();
         let mut accumulated_text = String::new();
+        let mut first_text_ns = None;
         let mut thinking_buf = String::new();
         let mut thinking_final: Option<String> = None;
         let mut last_done_json: Option<serde_json::Value> = None;
@@ -1698,6 +1733,9 @@ impl OllamaProvider {
                     &mut last_done_json,
                     output_tx,
                 )?;
+                if !structured && first_text_ns.is_none() && !accumulated_text.trim().is_empty() {
+                    first_text_ns = Some(started.elapsed().as_nanos() as u64);
+                }
                 ollama_check_stream_body_cap(&accumulated_text, &thinking_buf, &thinking_final)?;
             }
         }
@@ -1756,6 +1794,11 @@ impl OllamaProvider {
         if had_calls || structured {
             let _ = chunk_tx.send(text.clone());
         }
+        if first_text_ns.is_none() && !had_calls
+            && !text.trim().is_empty() && !text.trim_start().starts_with("TOOL_JSON:")
+        {
+            first_text_ns = Some(started.elapsed().as_nanos() as u64);
+        }
         if text.trim().is_empty() {
             let full = json
                 .map(|j| serde_json::to_string_pretty(j).unwrap_or_else(|_| j.to_string()))
@@ -1799,9 +1842,11 @@ impl OllamaProvider {
             eval_count,
             total_duration_ns,
             provider_used: None,
-            ttft_ns: None,
-            load_duration_ns: None,
-            generation_duration_ns: None,
+            ttft_ns: first_text_ns,
+            load_duration_ns: json.and_then(|v| v.get("load_duration")).and_then(|v| v.as_u64()),
+            generation_duration_ns: json.and_then(|v| v.get("eval_duration")).and_then(|v| v.as_u64()),
+            prompt_eval_duration_ns: json.and_then(|v| v.get("prompt_eval_duration")).and_then(|v| v.as_u64()),
+            cached_prompt_tokens: json.and_then(|v| v.get("prompt_eval_cached_count")).and_then(|v| v.as_u64()),
         })
     }
 }
@@ -2044,6 +2089,8 @@ impl OpenAIProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 }
@@ -2332,6 +2379,8 @@ impl LLMProvider for OpenRouterProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 
@@ -2497,6 +2546,8 @@ impl LLMProvider for AnthropicProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 
@@ -2693,6 +2744,8 @@ impl LLMProvider for AzureOpenAIProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 
@@ -2878,6 +2931,8 @@ impl LLMProvider for GoogleAIProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 
@@ -3058,6 +3113,8 @@ impl BitNetProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 }
@@ -3158,6 +3215,8 @@ fn placeholder_response(prompt_len: usize) -> CompletionResponse {
         ttft_ns: None,
         load_duration_ns: None,
         generation_duration_ns: None,
+        prompt_eval_duration_ns: None,
+        cached_prompt_tokens: None,
     }
 }
 
@@ -3187,6 +3246,8 @@ fn embedded_completion_response(
         ttft_ns: metrics.ttft_ns,
         load_duration_ns: metrics.load_duration_ns,
         generation_duration_ns: metrics.generation_duration_ns,
+        prompt_eval_duration_ns: None,
+        cached_prompt_tokens: None,
     }
 }
 

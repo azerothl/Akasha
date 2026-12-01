@@ -30,6 +30,7 @@ export type RecipeVariable = {
   default?: string;
   placeholder_en?: string;
   placeholder_fr?: string;
+  multiline?: boolean;
 };
 
 export type RecipeAction = {

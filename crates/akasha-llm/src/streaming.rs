@@ -199,6 +199,8 @@ async fn read_openai_sse_with_functions(
         ttft_ns: None,
         load_duration_ns: None,
         generation_duration_ns: None,
+        prompt_eval_duration_ns: None,
+        cached_prompt_tokens: None,
     })
 }
 
@@ -300,6 +302,8 @@ pub async fn read_anthropic_messages_sse_stream(
         ttft_ns: None,
         load_duration_ns: None,
         generation_duration_ns: None,
+        prompt_eval_duration_ns: None,
+        cached_prompt_tokens: None,
     })
 }
 
@@ -406,6 +410,8 @@ pub async fn read_google_gemini_sse_stream(
         ttft_ns: None,
         load_duration_ns: None,
         generation_duration_ns: None,
+        prompt_eval_duration_ns: None,
+        cached_prompt_tokens: None,
     })
 }
 

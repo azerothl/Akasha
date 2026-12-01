@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
+import compareDocuments from "../../../spec/cookbook/recipes/rag/compare-documents.json";
+import extractDeadlines from "../../../spec/cookbook/recipes/prompts/extract-deadlines.json";
+import meetingNotes from "../../../spec/cookbook/recipes/prompts/meeting-notes-summary.json";
 import {
   buildRecipePrompt,
   categoryLabel,
   defaultVariableValues,
   filterRecipeSummaries,
   substitutePromptTemplate,
+  type CookbookRecipe,
   type RecipeSummary,
 } from "./cookbookRecipes";
 
@@ -68,5 +72,19 @@ describe("cookbookRecipes", () => {
   it("localizes category labels", () => {
     expect(categoryLabel("fine_tuning", "en")).toBe("Fine-tuning");
     expect(categoryLabel("fine_tuning", "fr")).toBe("Fine-tuning");
+  });
+
+  it.each([
+    [compareDocuments, { document_a: "Prix\n42 €", document_b: "Prix\n55 €" }, "differences", "Prix\n55 €"],
+    [extractDeadlines, { source: "Contrat le 7 juin 2027", reference_date: "2026-12-01" }, "echeances", "7 juin 2027"],
+    [meetingNotes, { notes: "Décision : démarrer.\nAction : Ana prépare le dossier." }, "questions_ouvertes", "Ana prépare"],
+  ] as const)("builds the shareable workflow $id", (recipe, values, field, content) => {
+    const prompt = buildRecipePrompt(recipe as CookbookRecipe, values);
+    expect(prompt).toContain(field);
+    expect(prompt).toContain(content);
+    for (const variable of recipe.variables) {
+      expect(prompt).not.toContain(`{${variable.key}}`);
+    }
+    expect(recipe.actions[0].type).toBe("try_in_chat");
   });
 });

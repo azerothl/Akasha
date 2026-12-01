@@ -153,6 +153,8 @@ impl LLMProvider for OkMockProvider {
             ttft_ns: None,
             load_duration_ns: None,
             generation_duration_ns: None,
+            prompt_eval_duration_ns: None,
+            cached_prompt_tokens: None,
         })
     }
 }

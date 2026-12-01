@@ -183,6 +183,11 @@ pub(crate) async fn execute_tool_call_impl(
                 None,
             );
         };
+        if !is_studio_workspace && assigned_agent_for_task.as_deref().is_some_and(|role| {
+            role == "conversation" && !crate::mcp_runtime::chat_tool_allowed(&executor.policy, role, &descriptor)
+        }) {
+            return (false, "[mcp] tool denied by current chat policy".into(), None);
+        }
         let server = descriptor.server;
         let mcp_tool = descriptor.tool;
         if let Err(reason)=akasha_core::privacy::check(&format!("connector:mcp:{server}"),&["connector_payload"]) {
@@ -288,6 +293,19 @@ pub(crate) async fn execute_tool_call_impl(
         }
         "list_tools" => {
             let Some(role) = assigned_agent_for_task.as_deref() else { return (false, "[list_tools] task role unavailable".into(), None); };
+            if !is_studio_workspace && role == "conversation" {
+                let query = args.first().map_or("", |query| query.trim());
+                let explicitly_mcp = query == "mcp"
+                    || query.starts_with("mcp:")
+                    || crate::mcp_runtime::parse_mcp_tool_name(query).is_some();
+                let builtin = crate::api::AVAILABLE_TOOLS.iter().any(|(name, _)| *name == query);
+                if explicitly_mcp || (!builtin && crate::mcp_runtime::has_chat_tools(&executor.policy, role)) {
+                    return match crate::mcp_runtime::chat_discovery(&executor.policy, role, query) {
+                        Ok(value) => (true, value.to_string(), None),
+                        Err(error) => (false, error, None),
+                    };
+                }
+            }
             match crate::studio_capabilities::discovery(&executor.policy, role, args.first().map(String::as_str)) {
                 Ok(value) => (true, value.to_string(), None),
                 Err(error) => (false, error, None),

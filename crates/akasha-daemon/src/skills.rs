@@ -337,13 +337,15 @@ impl SkillRegistry {
     /// Skills allowed for an agent type (if skill.agents is empty, it's allowed for all).
     pub async fn for_agent(&self, agent_type: &str) -> Vec<SkillDef> {
         let guard = self.inner.read().await;
-        guard
+        let mut skills: Vec<_> = guard
             .values()
             .filter(|s| {
                 s.agents.is_empty() || s.agents.iter().any(|a| a.eq_ignore_ascii_case(agent_type))
             })
             .cloned()
-            .collect()
+            .collect();
+        skills.sort_by(|left, right| left.name.cmp(&right.name));
+        skills
     }
 }
 

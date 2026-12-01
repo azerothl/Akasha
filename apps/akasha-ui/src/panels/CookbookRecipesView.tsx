@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense, type ChangeEvent } from "react";
 const MarkdownContent = lazy(() => import("../MarkdownContent"));
 import { InfoTip } from "../components/Tooltip";
 import { useNotifyOnMessage } from "../notifications/useNotifyOnMessage";
@@ -45,7 +45,7 @@ type Props = {
   handlers: CookbookRecipeHandlers;
 };
 
-function CopyButton({ text, en }: { text: string; en: boolean }) {
+function CopyButton({ text, en, label }: { text: string; en: boolean; label?: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <button
@@ -58,7 +58,7 @@ function CopyButton({ text, en }: { text: string; en: boolean }) {
         });
       }}
     >
-      {copied ? (en ? "Copied" : "Copié") : en ? "Copy" : "Copier"}
+      {copied ? (en ? "Copied" : "Copié") : label ?? (en ? "Copy" : "Copier")}
     </button>
   );
 }
@@ -361,17 +361,22 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
               {(recipe.variables?.length ?? 0) > 0 ? (
                 <section className="cookbook-recipe-variables">
                   <h5>{t("cookbook.recipes_variables")}</h5>
-                  {recipe.variables!.map((v) => (
-                    <label key={v.key} className="cookbook-recipe-var-field">
-                      {locale === "fr" ? v.label_fr : v.label_en}
-                      <input
-                        type="text"
-                        value={variableValues[v.key] ?? ""}
-                        placeholder={locale === "fr" ? v.placeholder_fr : v.placeholder_en}
-                        onChange={(e) => setVariableValues((prev) => ({ ...prev, [v.key]: e.target.value }))}
-                      />
-                    </label>
-                  ))}
+                  {recipe.variables!.map((v) => {
+                    const input = {
+                      value: variableValues[v.key] ?? "",
+                      placeholder: locale === "fr" ? v.placeholder_fr : v.placeholder_en,
+                      onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+                        const value = event.currentTarget.value;
+                        setVariableValues((previous) => ({ ...previous, [v.key]: value }));
+                      },
+                    };
+                    return (
+                      <label key={v.key} className="cookbook-recipe-var-field">
+                        {locale === "fr" ? v.label_fr : v.label_en}
+                        {v.multiline ? <textarea rows={4} {...input} /> : <input type="text" {...input} />}
+                      </label>
+                    );
+                  })}
                 </section>
               ) : null}
 
@@ -380,6 +385,11 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
                   <div className="cookbook-recipe-block-head">
                     <h5>{t("cookbook.recipes_prompt")}</h5>
                     <CopyButton text={builtPrompt} en={en} />
+                    <CopyButton
+                      text={JSON.stringify(recipe, (_, value) => value === null ? undefined : value, 2)}
+                      en={en}
+                      label={en ? "Copy recipe JSON" : "Copier la recette JSON"}
+                    />
                   </div>
                   <pre className="cookbook-recipe-pre">{builtPrompt}</pre>
                 </section>

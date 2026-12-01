@@ -334,3 +334,38 @@ fur et à mesure. Les p50 et p95 sont calculés par rang sur les réponses
 correctes uniquement. Un effectif nul donne un percentile indisponible. En
 dessous de vingt réponses correctes, interpréter le p95 avec prudence.
 Pour un contrôle rapide, utiliser `--repetitions 1 --cases question calcul ambigu`.
+
+### Parcours de conversation et de recherche documentaire
+
+Utiliser le même modèle, le même matériel et les mêmes réglages pour les deux binaires.
+Le benchmark alterne l’ordre des variantes et écrit chaque essai en JSONL.
+Le parcours `document_long` utilise un texte synthétique importé par l’API,
+avec un identifiant à citer. L’import est effectué avant de démarrer le chronomètre.
+Le parcours `plusieurs_tours` vérifie la lecture d’un fichier et la restitution
+du code contenu dans ce fichier au tour suivant, dans la même session.
+`action_ambigue` vérifie que l’absence de chemin n’entraîne aucune lecture.
+
+```bash
+python spec/dev/quality/short_answer_benchmark.py --baseline /chemin/avant/akasha-daemon \
+  --candidate /chemin/apres/akasha-daemon --model qwen3.5:9b --device cuda \
+  --context-size 8192 --max-tokens 512 --timeout 45 --repetitions 30 \
+  --cases lecture recherche document_long plusieurs_tours action_ambigue \
+  --temperature-state warm --out warm.json
+```
+
+Rejouer avec `--temperature-state cold --out cold.json` sur une instance Ollama
+réservée au benchmark. L’option `cold` décharge le modèle avant le premier tour
+de chaque scénario. Pour une conversation à plusieurs tours, les tours suivants
+peuvent réutiliser le modèle et son cache.
+
+Les événements exposent l’attente jusqu’à la prise en charge, le temps de préparation
+du contexte et les durées des appels au modèle. Une valeur JSON `null` signifie
+qu’une métrique est indisponible. Le premier texte visible est relevé côté daemon.
+Les jetons lus dans le cache et le temps de traitement du prompt viennent du
+fournisseur quand il les renvoie. Interpréter le p95 par scénario avec le compte
+d’essais réussis, et examiner aussi les échecs et le nombre d’appels.
+
+Le relais du benchmark relève aussi les compteurs d’Ollama pour les deux
+binaires, y compris si le daemon de référence n’enregistre pas sa télémétrie.
+Son délai au premier fragment inclut le trajet via le relais et le délai
+d’acheminement du premier fragment de texte du fournisseur.
