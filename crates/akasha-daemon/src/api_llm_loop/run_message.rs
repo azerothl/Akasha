@@ -397,7 +397,7 @@ pub(crate) async fn run_message_via_llm(
     // Only trusted persisted source snapshots select these read-only branches.
     let data=store_path.parent().unwrap_or(&store_path);
     let workflow_message=crate::consumer_workflow::user_text(&message);
-    if let Some(result)=crate::consumer_workflow::run(data,&store_path,task_id,workflow_message,&llm_router).await {
+    if let Some(result)=crate::consumer_workflow::run(&bus,data,&store_path,task_id,workflow_message,&llm_router).await {
         if let Ok((status,outcome))=crate::document_conversation::finish(&store_path,task_id,result) {
             if status==TaskStatus::Completed&&outcome["runtime_metadata"].is_object()&&!incognito {
                 if let Some(ref memory)=short_term {

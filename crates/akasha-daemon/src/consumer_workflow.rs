@@ -1,5 +1,6 @@
 //! Trusted workflow dispatch inside the existing chat task runtime.
 use anyhow::{ensure, Result};
+use crate::agents::EventBus;
 use serde_json::Value;
 use std::path::Path;
 use uuid::Uuid;
@@ -75,7 +76,7 @@ pub(crate) fn runtime_version_request(message: &str) -> bool {
 
 pub(crate) async fn stream_startup(
     router: &akasha_llm::LLMRouter,
-    bus: &tokio::sync::broadcast::Sender<akasha_core::EventEnvelope>,
+    bus: &EventBus,
     store: &Path,
     task: Uuid,
     route: Option<&(String, String)>,
@@ -97,17 +98,24 @@ pub(crate) async fn stream_startup(
 }
 
 pub async fn complete(
+    bus: &EventBus,
     store: &Path,
     id: Uuid,
     router: &akasha_llm::LLMRouter,
     mut request: akasha_llm::CompletionRequest,
 ) -> Result<akasha_llm::CompletionResponse> {
-    request.preferred_task_type = Some(router.resolve_task_type_for_agent("conversation"));
+    let task_type = router.resolve_task_type_for_agent("conversation");
+    let primary = router.primary_route_for_task_type(&task_type);
+    request.preferred_task_type = Some(task_type);
     request.thinking_level = Some("off".into());
     let started = std::time::Instant::now();
-    let call = router.complete(&request);
+    let startup = stream_startup(router, bus, store, id, primary.as_ref()).await;
+    ensure!(crate::document_import::active(store, id), "workflow_cancelled");
+    let allowance = primary.as_ref().and_then(|(_, model)| (!startup.is_zero()).then_some((model.as_str(), startup)));
+    let call = router.complete_with_startup(&request, allowance);
     tokio::pin!(call);
-    let deadline = tokio::time::sleep(std::time::Duration::from_secs(180));
+    let timeout = std::time::Duration::from_secs(180).saturating_add(startup);
+    let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
@@ -131,7 +139,7 @@ pub async fn complete(
                 })), &now);
                 return Ok(response);
             },
-            _=&mut deadline=>anyhow::bail!("Le modèle n’a pas fourni de réponse dans les trois minutes. Vous pouvez réessayer."),
+            _=&mut deadline=>anyhow::bail!("Le modèle n’a pas répondu dans le délai de {} s. Vous pouvez réessayer.", timeout.as_secs()),
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>ensure!(crate::document_import::active(store,id),"workflow_cancelled"),
         }
     }
@@ -144,6 +152,7 @@ pub(crate) fn recipe_prompt(message: &str) -> Option<(&str, &str)> {
 }
 
 async fn run_recipe(
+    bus: &EventBus,
     store: &Path,
     id: Uuid,
     router: &akasha_llm::LLMRouter,
@@ -154,7 +163,7 @@ async fn run_recipe(
     let request = serde_json::from_value(serde_json::json!({
         "prompt": prompt, "system_prompt": system, "temperature": 0, "max_tokens": 1800
     }))?;
-    let result = complete(store, id, router, request).await?;
+    let result = complete(bus, store, id, router, request).await?;
     let output = result.text.trim();
     ensure!(!output.is_empty(), "La recette n’a renvoyé aucun résultat.");
     let output = if format == "json" {
@@ -171,6 +180,7 @@ async fn run_recipe(
 }
 
 pub async fn run(
+    bus: &EventBus,
     data: &Path,
     store: &Path,
     id: Uuid,
@@ -187,7 +197,7 @@ pub async fn run(
                 return Some(match serde_json::from_value(value) {
                     Ok(request) => {
                         crate::document_conversation::run(
-                            data, store, id, message, &request, router,
+                            bus, data, store, id, message, &request, router,
                         )
                         .await
                     }
@@ -197,7 +207,7 @@ pub async fn run(
             ("organization_request", Some(value)) => {
                 return Some(match serde_json::from_value(value) {
                     Ok(request) => {
-                        crate::consumer_organization::preview(data, store, id, &request, router)
+                        crate::consumer_organization::preview(bus, data, store, id, &request, router)
                             .await
                     }
                     Err(error) => Err(error.into()),
@@ -207,7 +217,7 @@ pub async fn run(
         }
     }
     if let Some((format, prompt)) = recipe_prompt(message) {
-        return Some(run_recipe(store, id, router, format, prompt).await);
+        return Some(run_recipe(bus, store, id, router, format, prompt).await);
     }
     // The dispatched prompt also contains mode and runtime reminders. Only the
     // persisted original user request may select this built-in answer.

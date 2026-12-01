@@ -714,6 +714,15 @@ impl LLMRouter {
         &self,
         request: &CompletionRequest,
     ) -> Result<CompletionResponse, String> {
+        self.complete_with_startup(request, None).await
+    }
+
+    /// Apply a measured startup allowance to the first attempt for the selected local model.
+    pub async fn complete_with_startup(
+        &self,
+        request: &CompletionRequest,
+        startup: Option<(&str, std::time::Duration)>,
+    ) -> Result<CompletionResponse, String> {
         let preferred = request
             .preferred_task_type
             .as_deref()
@@ -775,13 +784,14 @@ impl LLMRouter {
             .clone();
         let task_config = tool_compatible_config(request, task_config, &model_options)?;
         self.fallback
-            .complete(
+            .complete_with_startup(
                 request,
                 &task_config,
                 &resolve,
                 self.metrics.as_ref(),
                 self.degraded_mode,
                 &model_options,
+                startup,
             )
             .instrument(span)
             .await

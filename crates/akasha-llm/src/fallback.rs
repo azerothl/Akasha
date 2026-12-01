@@ -55,6 +55,19 @@ impl FallbackEngine {
         degraded_only: bool,
         model_options: &HashMap<String, ModelOption>,
     ) -> Result<CompletionResponse, String> {
+        self.complete_with_startup(request, task_config, resolve, metrics, degraded_only, model_options, None).await
+    }
+
+    pub(crate) async fn complete_with_startup(
+        &self,
+        request: &CompletionRequest,
+        task_config: &TaskTypeConfig,
+        resolve: &ProviderResolver,
+        metrics: &MetricsCollector,
+        degraded_only: bool,
+        model_options: &HashMap<String, ModelOption>,
+        startup: Option<(&str, Duration)>,
+    ) -> Result<CompletionResponse, String> {
         let mut chain: Vec<&RouteEntry> = vec![];
         if let Some(ref p) = task_config.primary {
             chain.push(p);
@@ -86,10 +99,14 @@ impl FallbackEngine {
                 if disable_thinking_after_empty {
                     request_with_config.thinking_level = Some("off".to_string());
                 }
+                let allowance = startup
+                    .filter(|(model, _)| i == 0 && attempt == 0 && entry.provider == "ollama" && entry.model == *model)
+                    .map(|(_, duration)| duration)
+                    .unwrap_or_default();
                 match provider
                     .complete(
                         &request_with_config,
-                        self.timeout_per_call,
+                        self.timeout_per_call.saturating_add(allowance),
                         Some(&entry.model),
                     )
                     .await

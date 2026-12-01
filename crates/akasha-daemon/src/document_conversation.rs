@@ -156,13 +156,8 @@ fn fit_automatic_snapshot(
     context_window: u32,
     system_bytes: usize,
 ) -> Result<DocumentRequest> {
-    let terms = |text: &str| text.split(|c: char| !c.is_alphanumeric())
-        .filter(|word| word.chars().count() > 2)
-        .map(str::to_lowercase).collect::<HashSet<_>>();
-    let query = terms(question);
-    request.passages.sort_by_cached_key(|passage| {
-        std::cmp::Reverse(terms(&passage.content).intersection(&query).count())
-    });
+    // The persisted selection already has an order chosen by retrieval. Its
+    // earliest passages retain priority, even when they share no query terms.
     let total = request.passages.len() + request.omitted_passages;
     while request.passages.len() > 1 {
         if check_budget(document_prompt(question, &request).len() + system_bytes, context_window).is_ok() {
@@ -176,6 +171,7 @@ fn fit_automatic_snapshot(
 }
 
 pub async fn run(
+    bus: &crate::agents::EventBus,
     data: &Path,
     store: &Path,
     id: Uuid,
@@ -211,7 +207,7 @@ Si aucune source ne répond à la question, retourne {"status":"not_found","answ
     let completion: akasha_llm::CompletionRequest = serde_json::from_value(
         json!({"prompt":prompt,"system_prompt":system_prompt,"max_tokens":1800,"temperature":0}),
     )?;
-    let response=crate::consumer_workflow::complete(store,id,router,completion).await?;
+    let response=crate::consumer_workflow::complete(bus,store,id,router,completion).await?;
     let _ = TaskStore::open(store).and_then(|store| store.insert_event(
         id, "document_retrieval_performance", Some(&json!({
             "retrieval_ms": request.retrieval_ms,
@@ -289,6 +285,28 @@ mod tests {
         assert_eq!(result["answer"], "Information introuvable dans les extraits consultés.");
         assert!(parse_response(r#"{"status":"answered","answer":"42","citations":[],"missing":["frequency"]}"#, &request).is_err());
         assert!(parse_response(r#"{"status":"not_found","answer":"Unknown [1]","citations":[1],"missing":["frequency"]}"#, &request).is_err());
+    }
+    #[test]
+    fn auto_trim_keeps_the_retrieval_rank_and_citation() {
+        let reference = json!({
+            "document_id":"one","document_name":"test.txt","page":1,
+            "char_start":0,"char_end":8,"method":"utf8_text","ocr_confidence":null,
+            "warning":null,"source_sha256":"synthetic","index_version":2,"source_url":"/source"
+        });
+        let request: DocumentRequest = serde_json::from_value(json!({
+            "passages":[
+                {"content":"The monthly charge is 42 euros.", "reference":reference},
+                {"content":"Subscription price ".repeat(100), "reference":reference}
+            ],
+            "warnings":[], "omitted_passages":2
+        })).unwrap();
+        let request = fit_automatic_snapshot(request, "Subscription price?", 2300, 0).unwrap();
+        assert_eq!(request.passages.len(), 1);
+        assert!(request.passages[0].content.contains("42 euros"));
+        assert_eq!(request.omitted_passages, 3);
+        assert!(parse_response(
+            r#"{"answer":"42 euros [1]","citations":[1],"missing":[]}"#, &request
+        ).is_ok());
     }
     #[test]
     fn preflight_includes_generation_reserve() {
