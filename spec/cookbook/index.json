@@ -1,6 +1,9 @@
 {
   "version": 1,
   "recipes": [
+    { "id": "compare-documents", "path": "recipes/rag/compare-documents.json", "category": "rag", "tags": ["documents","comparison"], "difficulty": "beginner" },
+    { "id": "extract-deadlines", "path": "recipes/prompts/extract-deadlines.json", "category": "prompts", "tags": ["documents","calendar"], "difficulty": "beginner" },
+    { "id": "meeting-notes-summary", "path": "recipes/prompts/meeting-notes-summary.json", "category": "prompts", "tags": ["notes","meetings"], "difficulty": "beginner" },
     { "id": "structured-json-output", "path": "recipes/prompts/structured-json-output.json", "category": "prompts", "tags": ["json", "structured-output"], "difficulty": "beginner" },
     { "id": "agent-tool-loop", "path": "recipes/agents/agent-tool-loop.json", "category": "agents", "tags": ["tools", "agentic"], "difficulty": "intermediate" },
     { "id": "utility-prompt-compaction", "path": "recipes/prompts/utility-prompt-compaction.json", "category": "prompts", "tags": ["utility", "llm_router"], "difficulty": "beginner" },

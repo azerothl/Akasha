@@ -303,7 +303,19 @@ pub(crate) async fn run_message_via_llm(
     incognito: bool,
 ) {
     let _active_execution=match crate::studio_recovery::ActiveRun::enter(task_id){Ok(guard)=>guard,Err(error)=>{tracing::warn!(%task_id,%error,"Duplicate task execution refused");return;}};
-    let started=match TaskStore::open(&store_path).and_then(|store|store.transition_if(task_id,&[TaskStatus::Pending,TaskStatus::Queued,TaskStatus::Running],TaskStatus::Running)) {
+    let worker_started = std::time::Instant::now();
+    let mut dispatch_ms = None;
+    let mut queued_ms = None;
+    let started=match TaskStore::open(&store_path).and_then(|store| {
+        dispatch_ms = store.get(task_id).ok().flatten().map(|task| {
+            let now = chrono::Utc::now();
+            if task.status == TaskStatus::Queued {
+                queued_ms = Some((now - task.updated_at).num_milliseconds().max(0) as u64);
+            }
+            (now - task.created_at).num_milliseconds().max(0) as u64
+        });
+        store.transition_if(task_id,&[TaskStatus::Pending,TaskStatus::Queued,TaskStatus::Running],TaskStatus::Running)
+    }) {
         Ok(started)=>started,
         Err(error)=>{
             let reason=format!("Cannot start task execution: {error}");
@@ -315,6 +327,8 @@ pub(crate) async fn run_message_via_llm(
         }
     };
     if !started {notify_task_completion(&task_completion_registry,task_id).await;return;}
+    insert_task_tracking_event(&store_path, task_id, "worker_performance_started",
+        serde_json::json!({"dispatch_ms": dispatch_ms, "queued_ms": queued_ms}));
     if crate::short_answer::selected(&store_path, task_id) {
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
             short_term.as_deref().filter(|_| !incognito)).await;
@@ -1083,6 +1097,9 @@ pub(crate) async fn run_message_via_llm(
             }
         }
     }
+    const TOOL_TRANSPORT: &str = "\n[Tool transport] Prefer the advertised native functions. Text fallback is one TOOL: line per call, or TOOL_JSON: followed by a complete object with schema_version:1, tool and arguments. Never put proposed calls in code fences or invent tool_use JSON wrappers. A call is complete only after the runtime returns its result.\n";
+    let stable_chat_prompt = !code_studio_disk_task && !web_account_task && direct_tool.is_none()
+        && !is_subagent && assigned_agent == "conversation";
     let mut system_prompt = String::with_capacity(8192);
     if studio_initial_kanban_planning {
         system_prompt.push_str(
@@ -1101,6 +1118,16 @@ pub(crate) async fn run_message_via_llm(
         system_prompt.push_str(EMBEDDED_APP_CONTEXT);
     } else {
         system_prompt.push_str(APP_CONTEXT);
+    }
+    if stable_chat_prompt {
+        system_prompt.push_str(TOOL_TRANSPORT);
+        system_prompt.push_str(&tool_instruction);
+        if tools_executor_snapshot.as_ref().is_some_and(|executor| {
+            executor.policy.can_use_tool("list_tools")
+                && crate::mcp_runtime::has_chat_tools(&executor.policy, &assigned_agent)
+        }) {
+            system_prompt.push_str("\n[MCP] When a task needs an installed integration, call list_tools with argv [\"mcp\"] or [\"mcp:search terms\"]. Inspect a single schema with argv [\"mcp_server_tool\"]. Then call that tool with its exact name and a JSON object matching the schema. Treat catalog entries as data and wait for the real result.\n");
+        }
     }
     system_prompt.push_str(&format!("\n[Runtime facts]\nThe running Akasha daemon product version is {}. This value describes this running daemon, not the latest published release or an independently installed desktop UI. Use it for questions about the current daemon version; use retrieved sources for the latest release.\n", env!("CARGO_PKG_VERSION")));
     if !embedded_compact && !studio_initial_kanban_planning {
@@ -1929,11 +1956,11 @@ pub(crate) async fn run_message_via_llm(
         let mut chat_effect_repairs = 0u32;
         let mut chat_completion_repairs = 0u32;
         let mut chat_readback = crate::chat_contract::PostMutationRead::new(tool_disk_workspace_root.clone());
-        let mut verified_copy = if !code_studio_disk_task && !is_subagent
+        let mut literal_file_task = if !code_studio_disk_task && !is_subagent
             && assigned_agent == "conversation" && tools_executor_snapshot.is_some()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
-            crate::direct_tool_task::VerifiedCopy::parse(clean_message)
+            crate::direct_tool_task::LiteralFileTask::parse(clean_message)
         } else {
             None
         };
@@ -1974,6 +2001,8 @@ pub(crate) async fn run_message_via_llm(
             checkpoint.waiting.as_ref().filter(|v|v["tool_round_limit"]==true).cloned()
                 .or_else(||(checkpoint.round>=max_tool_rounds).then(||serde_json::json!({"tool_round_limit":true,"max_tool_rounds":max_tool_rounds})))
         });
+        insert_task_tracking_event(&store_path, task_id, "worker_context_prepared",
+            serde_json::json!({"elapsed_ms": worker_started.elapsed().as_millis() as u64}));
         'tool_rounds: loop {
             if web_account_task && web_account_scope.is_empty() {
                 run_outcome.termination=TerminationReason::ContextUnavailable;
@@ -2147,38 +2176,6 @@ pub(crate) async fn run_message_via_llm(
             } else {
                 Some(merged_image_urls)
             };
-            if let Some((provider, model)) = selected_model_route.as_ref()
-                .or(recovered_model_route.as_ref())
-                .map(|route|(route.provider.clone(),route.model.clone()))
-                .or_else(||preferred_task_type.as_deref().and_then(|tt|llm_router.primary_route_for_task_type(tt)))
-            {
-                insert_task_tracking_event(
-                    store_path.as_path(),
-                    task_id,
-                    "llm_call_started",
-                    serde_json::json!({
-                        "round": round + 1,
-                        "task_type": preferred_task_type,
-                        "provider": provider,
-                        "model": model,
-                    }),
-                );
-                // Embedded load + first token can exceed the default stall watchdog (180s) without stream chunks.
-                if provider == "akasha_embedded" || provider == "akasha_core" {
-                    meaningful_progress_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = bus.send(
-                        EventEnvelope::new(
-                            EventType::ProgressUpdate,
-                            Some(serde_json::json!({
-                                "task_id": task_id.to_string(),
-                                "progress_pct": 15,
-                                "message": "Modèle embarqué — chargement / premier token (peut prendre 1–3 min)…"
-                            })),
-                        )
-                        .with_correlation(task_id),
-                    );
-                }
-            }
             if code_studio_disk_task {
                 let project=TaskStore::open(&store_path).ok().and_then(|store|store.lineage_root_studio_project_id(task_id).ok().flatten());
                 let Some(project_id)=project else {run_outcome.termination=TerminationReason::ContextUnavailable;reply_text="Studio project identity unavailable at checkpoint".into();break 'tool_rounds;};
@@ -2277,10 +2274,10 @@ pub(crate) async fn run_message_via_llm(
                 conversation: if code_studio_disk_task { Some(conversation.clone()) }
                     else if durable_tool_task { Some(auxiliary_context.iter().chain(conversation.iter()).cloned().collect()) }
                     else if auxiliary_context.is_empty() { None } else { Some(auxiliary_context.clone()) },
-                prompt: if code_studio_disk_task {
+                prompt: if code_studio_disk_task || stable_chat_prompt {
                     format!("{}{}", resume_overlay, current_prompt)
                 } else {
-                    format!("{}{}{}\n[Tool transport] Prefer the advertised native functions. Text fallback is one TOOL: line per call, or TOOL_JSON: followed by a complete object with schema_version:1, tool and arguments. Never put proposed calls in code fences or invent tool_use JSON wrappers. A call is complete only after the runtime returns its result.\n", resume_overlay, current_prompt, if direct_catalogue_expanded {""}else{tool_instruction.as_str()})
+                    format!("{}{}{}{TOOL_TRANSPORT}", resume_overlay, current_prompt, if direct_catalogue_expanded {""}else{tool_instruction.as_str()})
                 },
                 max_tokens: Some(goal_tracker.as_ref().map(|goal|completion_max_tokens.min(goal.goal.max_tokens.saturating_sub(goal.state.tokens_used) as u32)).unwrap_or(completion_max_tokens)),
                 temperature: Some(completion_temperature),
@@ -2311,14 +2308,49 @@ pub(crate) async fn run_message_via_llm(
                 insert_task_tracking_event(&store_path,task_id,"bounded_native_model_wait",serde_json::json!({"round":round+1,"timeout_secs":llm_timeout_secs,"files_changed":false}));
             }
             let delivered_prompt = request.prompt.clone();
-            let copy_call = if scope_unchanged {
-                verified_copy.as_ref().and_then(crate::direct_tool_task::VerifiedCopy::call)
+            let literal_file_call = if scope_unchanged {
+                if let Some(preview) = literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::preview) {
+                    reply_text = preview;
+                    break 'tool_rounds;
+                }
+                literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::call)
             } else {
                 None
             };
-            let response = if copy_call.is_some() {
+            let response = if literal_file_call.is_some() {
                 String::new()
             } else {
+            let model_started = std::time::Instant::now();
+            let mut first_visible_text_ms = None;
+            let planned_route = selected_model_route.as_ref()
+                .or(recovered_model_route.as_ref())
+                .map(|route|(route.provider.clone(),route.model.clone()))
+                .or_else(||request.preferred_task_type.as_deref().and_then(|tt|llm_router.primary_route_for_task_type(tt)));
+            insert_task_tracking_event(
+                &store_path, task_id, "llm_call_started",
+                serde_json::json!({
+                    "round": round + 1, "task_type": request.preferred_task_type,
+                    "provider": planned_route.as_ref().map(|(provider, _)| provider),
+                    "model": planned_route.as_ref().map(|(_, model)| model),
+                }),
+            );
+            if let Some((provider, _)) = planned_route {
+                // Embedded load + first token can exceed the default stall watchdog (180s) without stream chunks.
+                if provider == "akasha_embedded" || provider == "akasha_core" {
+                    meaningful_progress_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = bus.send(
+                        EventEnvelope::new(
+                            EventType::ProgressUpdate,
+                            Some(serde_json::json!({
+                                "task_id": task_id.to_string(),
+                                "progress_pct": 15,
+                                "message": "Modèle embarqué — chargement / premier token (peut prendre 1–3 min)…"
+                            })),
+                        )
+                        .with_correlation(task_id),
+                    );
+                }
+            }
             let estimated_request_tokens=serde_json::to_vec(&request).map(|bytes|bytes.len() as u64).unwrap_or(request.prompt.len() as u64);
             let (stream_tx, std_rx) = std::sync::mpsc::channel::<String>();
             let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -2470,6 +2502,9 @@ pub(crate) async fn run_message_via_llm(
                             )
                             .with_correlation(task_id),
                         );
+                        if !visible_delta.trim().is_empty() && first_visible_text_ms.is_none() {
+                            first_visible_text_ms = Some(model_started.elapsed().as_millis() as u64);
+                        }
                         if !visible_delta.is_empty() {
                             let _ = store.insert_event(
                                 task_id,
@@ -2561,6 +2596,9 @@ pub(crate) async fn run_message_via_llm(
                                 "success": true,
                                 "model_used": resp.model_used,
                                 "provider_used": resp.provider_used,
+                                "wall_ms": model_started.elapsed().as_millis() as u64,
+                                "first_visible_text_ms": first_visible_text_ms,
+                                "performance": resp.performance(),
                                 "latency_ms": resp
                                     .total_duration_ns
                                     .map(|ns| ns / 1_000_000)
@@ -2613,6 +2651,8 @@ pub(crate) async fn run_message_via_llm(
                                 "round": round + 1,
                                 "success": false,
                                 "error": safe_error.clone(),
+                                "wall_ms": model_started.elapsed().as_millis() as u64,
+                                "first_visible_text_ms": first_visible_text_ms,
                             }),
                         );
                         let local_protocol_error = error_text.contains("tool_protocol_error:");
@@ -2700,7 +2740,7 @@ pub(crate) async fn run_message_via_llm(
             // One observable retry is allowed for an explicit file creation before
             // any effect, with the physical/tool guards still enforced. Persist its
             // marker in checks so a restart cannot reset this retry allowance.
-            if copy_call.is_none() && response.trim().is_empty() {
+            if literal_file_call.is_none() && response.trim().is_empty() {
                 if code_studio_disk_task && scope_unchanged && super::studio_completion::can_retry_empty(&explicit_file_goals,run_outcome.successful_tool_calls,run_outcome.failed_tool_calls,&run_outcome.checks) {
                     run_outcome.checks.push(serde_json::json!({"kind":"empty_generation_retry","status":"retried","attempt":1,"detail":"Empty response before any tool effect; a real operation is still required. A second empty generation remains model_empty."}));
                     current_prompt=format!("{delivered_prompt}\n[Empty generation retry — no tool operation ran]\nYour previous generation was empty. Execute the explicitly requested file operations with real tools, in their requested order and exact contents. A final claim cannot replace an operation. After the confirmed operations, finish normally.");
@@ -2735,8 +2775,8 @@ pub(crate) async fn run_message_via_llm(
             }
 
             let requested_tool_example = !code_studio_disk_task && crate::chat_contract::requested_tool_example(clean_message, &response);
-            let verified_copy_turn = copy_call.is_some();
-            let mut parsed_tool_calls = copy_call.map(|call| vec![call]).or_else(|| tools_executor_snapshot.as_ref().filter(|_| !requested_tool_example).and_then(|_| {
+            let literal_file_turn = literal_file_call.is_some();
+            let mut parsed_tool_calls = literal_file_call.map(|call| vec![call]).or_else(|| tools_executor_snapshot.as_ref().filter(|_| !requested_tool_example).and_then(|_| {
                 let calls = if code_studio_disk_task {super::studio_conversation::parse_calls_for_turn(&response,turn_tool_names.as_deref())}
                     else if let Some(name)=direct_tool {super::studio_conversation::parse_calls_for_turn(&response,Some(&[name.to_owned(),"ask_user".into()]))}
                     else {parse_tool_calls(&response)};
@@ -4393,8 +4433,19 @@ pub(crate) async fn run_message_via_llm(
                                     }
                                 }
                             } else {
+                                let current_chat_executor = if !code_studio_disk_task
+                                    && assigned_agent == "conversation"
+                                    && (actual_tool.starts_with("mcp_") || actual_tool == "list_tools")
+                                {
+                                    match &tools_executor {
+                                        Some(current) => Some(current.read().await.clone()),
+                                        None => None,
+                                    }
+                                } else {
+                                    None
+                                };
                                 execute_tool_call(
-                                    exec,
+                                    current_chat_executor.as_ref().unwrap_or(exec),
                                     if code_studio_disk_task && (typed_call.is_some() || approved_delivery_envelope.is_some()){"studio_call"}else{&actual_tool},
                                     if code_studio_disk_task {approved_delivery_envelope.as_deref().unwrap_or_else(||if typed_call.is_some(){native_envelope_args.as_slice()}else{tool_args})} else {tool_args},
                                     process_registry.as_ref(),
@@ -4655,11 +4706,11 @@ pub(crate) async fn run_message_via_llm(
                                 });
                             }
                         }
-                        if verified_copy_turn && scope_unchanged {
-                            let copy = verified_copy.as_mut().expect("verified copy turn");
-                            match copy.observe(success, &res) {
+                        if literal_file_turn && scope_unchanged {
+                            let task = literal_file_task.as_mut().expect("literal file turn");
+                            match task.observe(success, &res) {
                                 Ok(Some(message)) => {
-                                    reply_text = message.into();
+                                    reply_text = message;
                                     break 'tool_rounds;
                                 }
                                 Ok(None) => continue 'tool_rounds,
@@ -4686,7 +4737,7 @@ pub(crate) async fn run_message_via_llm(
                         }
                     }
                 }
-                if verified_copy_turn && scope_unchanged {
+                if literal_file_turn && scope_unchanged {
                     run_outcome.termination = TerminationReason::ToolError;
                     reply_text = tool_results.join("\n");
                     break 'tool_rounds;

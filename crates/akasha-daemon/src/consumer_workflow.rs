@@ -88,7 +88,26 @@ pub async fn complete(
     tokio::pin!(deadline);
     loop {
         tokio::select! {
-            response=&mut call=>{let response=response.map_err(anyhow::Error::msg)?;akasha_store::TaskStore::open(store)?.insert_event(id,"consumer_model_receipt",Some(&serde_json::json!({"model_used":response.model_used,"provider_used":response.provider_used,"elapsed_ms":started.elapsed().as_millis() as u64,"raw_response":response.text.chars().take(65536).collect::<String>()})),&chrono::Utc::now().to_rfc3339())?;return Ok(response);},
+            response = &mut call => {
+                let wall_ms = started.elapsed().as_millis() as u64;
+                let response = response.map_err(anyhow::Error::msg)?;
+                let store = akasha_store::TaskStore::open(store)?;
+                let now = chrono::Utc::now().to_rfc3339();
+                store.insert_event(id, "consumer_model_receipt", Some(&serde_json::json!({
+                    "model_used": response.model_used,
+                    "provider_used": response.provider_used,
+                    "elapsed_ms": wall_ms,
+                    "raw_response": response.text.chars().take(65536).collect::<String>(),
+                })), &now)?;
+                let _ = store.insert_event(id, "llm_call_finished", Some(&serde_json::json!({
+                    "route": "consumer_workflow",
+                    "success": true,
+                    "wall_ms": wall_ms,
+                    "first_visible_text_ms": null,
+                    "performance": response.performance(),
+                })), &now);
+                return Ok(response);
+            },
             _=&mut deadline=>anyhow::bail!("Le modèle n’a pas fourni de réponse dans les trois minutes. Vous pouvez réessayer."),
             _=tokio::time::sleep(std::time::Duration::from_millis(200))=>ensure!(crate::document_import::active(store,id),"workflow_cancelled"),
         }

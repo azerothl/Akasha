@@ -196,12 +196,17 @@ pub(crate) async fn run(
         let rx = Mutex::new(rx);
         let mut text = String::new();
         let mut visible_bytes = 0;
+        let call_started = std::time::Instant::now();
+        let mut first_visible_text_ms = None;
         let mut drain = || {
             for chunk in rx.lock().expect("stream receiver").try_iter() {
                 text.push_str(&chunk);
             }
             let visible = crate::chat_contract::visible_stream_prefix(&text);
             if let Some(delta) = visible.get(visible_bytes..) {
+                if !delta.trim().is_empty() && first_visible_text_ms.is_none() {
+                    first_visible_text_ms = Some(call_started.elapsed().as_millis() as u64);
+                }
                 stream_delta(bus, path, task_id, delta, visible);
             }
             visible_bytes = visible.len();
@@ -235,7 +240,13 @@ pub(crate) async fn run(
             }
         };
         if let Ok(store) = TaskStore::open(path) {
-            let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({"route":"short_answer","round":1,"success":matches!(&response, Ok(Ok(_)))})), &Utc::now().to_rfc3339());
+            let performance = response.as_ref().ok().and_then(|result| result.as_ref().ok())
+                .map(akasha_llm::CompletionResponse::performance);
+            let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({
+                "route": "short_answer", "round": 1, "success": performance.is_some(),
+                "wall_ms": call_started.elapsed().as_millis() as u64,
+                "first_visible_text_ms": first_visible_text_ms, "performance": performance,
+            })), &Utc::now().to_rfc3339());
         }
         match response {
             Ok(Ok(response)) => {

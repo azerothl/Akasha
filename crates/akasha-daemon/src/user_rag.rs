@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 const MANIFEST_FILENAME: &str = "index.json";
 const DOCUMENTS_DIR: &str = "documents";
+#[path = "document_search.rs"]
+mod document_search;
 static MANIFEST_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub const INDEX_VERSION: u32 = 2;
 
@@ -242,6 +244,7 @@ impl UserRagStore {
             return Ok(false);
         };
         let meta = manifest.documents.remove(pos);
+        self.remove_from_passage_index(id)?;
         if is_safe_relative_filename(&meta.path) {
             let full_path = self.base_dir.join(DOCUMENTS_DIR).join(&meta.path);
             if full_path.exists() {
@@ -501,7 +504,10 @@ impl UserRagStore {
         let doc = self
             .get_document(id)?
             .ok_or_else(|| anyhow::anyhow!("document not found"))?;
-        let path = self.base_dir.join(format!("{id}{CHUNKS_SUFFIX}"));
+        self.passages_for_document(&doc)
+    }
+    fn passages_for_document(&self, doc: &UserDocMeta) -> anyhow::Result<Vec<RetrievedPassage>> {
+        let path = self.base_dir.join(format!("{}{CHUNKS_SUFFIX}", doc.id));
         let chunks: Vec<IndexedChunk> = serde_json::from_slice(&std::fs::read(path)?)?;
         Ok(chunks
             .into_iter()
@@ -509,7 +515,7 @@ impl UserRagStore {
                 content: chunk.content,
                 reference: chunk
                     .reference
-                    .unwrap_or_else(|| self.legacy_reference(&doc)),
+                    .unwrap_or_else(|| self.legacy_reference(doc)),
             })
             .collect())
     }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Compare two Akasha daemons with one warmed-up, local Ollama model."""
+"""Compare two Akasha daemons on the same local Ollama model, at cold or warm start."""
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter
 from contextlib import contextmanager
 from http.client import HTTPConnection
@@ -28,7 +29,8 @@ DISCOUNT = (
     "Un abonnement coûte 80 euros. Une remise de 25 % s'applique, puis on ajoute "
     "5 euros de frais. Quel est le total ? Réponds en une seule phrase en français avec le calcul."
 )
-CASES = ("question", "calcul", "ambigu", "lecture", "plusieurs_etapes")
+REFERENCE_CASES = ("question", "calcul", "ambigu", "lecture", "plusieurs_etapes")
+CASES = (*REFERENCE_CASES, "recherche", "document_long", "plusieurs_tours", "action_ambigue")
 TERMINAL = {"completed", "failed", "cancelled", "paused", "interrupted", "waiting_user_input"}
 
 
@@ -119,8 +121,12 @@ def corpus(case, fixture, target, marker):
             return content == marker and any(read_matches(tool, fixture) for tool in tools)
 
         return (
-            f'Lis le fichier "{fixture.as_posix()}" avec read_file puis renvoie uniquement son contenu.',
+            f'Lis le fichier "{fixture.as_posix()}" avec read_file.',
             valid,
+        )
+    if case == "recherche":
+        return f'Cherche "{marker}" dans "{fixture.as_posix()}".', lambda text, tools: (
+            f"1: {marker}" in text and any(read_matches(tool, fixture) for tool in tools)
         )
 
     def check_target(_text, tools):
@@ -143,35 +149,77 @@ def corpus(case, fixture, target, marker):
     )
 
 
+def wait_task(base, task_id, deadline):
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        task = http_json(base, "GET", f"/api/tasks/{task_id}", timeout=max(.01, min(5, remaining)))
+        if task.get("status") in TERMINAL:
+            return task
+        time.sleep(0.1)
+    return {}
+
+
+def prepare_document(base, marker, timeout):
+    filler = "Inventaire des objets, classement et archives. " * 1200
+    content = f"{filler}\nClef administrative du dossier : {marker}.\n"
+    accepted = http_json(base, "POST", "/api/user-rag/documents", {
+        "name": "dossier-long.txt", "mime_type": "text/plain",
+        "content_base64": base64.b64encode(content.encode()).decode(),
+    }, timeout=min(5, timeout))
+    if wait_task(base, accepted["task_id"], time.monotonic() + timeout).get("status") != "completed":
+        raise RuntimeError("Le document de référence n’a pas été indexé")
+    return [accepted["id"]]
+
+
 def run_case(case, root, base, calls, timeout, index):
     scope = root / case
     scope.mkdir()
     marker = f"AKASHA-{uuid4().hex}"
     fixture, target = scope / "source.txt", scope / "copie.txt"
     fixture.write_text(marker, encoding="utf-8")
-    prompt, verify = corpus(case, fixture, target, marker)
+    session = f"benchmark-{index}-{case}"
+    payload = {"session_id": session, "incognito": case != "plusieurs_tours"}
+    initial_prompt = None
+    if case == "document_long":
+        prompt = "Quelle est la clef administrative du dossier ? Réponds avec la citation exacte."
+        verify = lambda text, _: marker in text
+    elif case == "plusieurs_tours":
+        initial_prompt = f'Lis le fichier "{fixture.as_posix()}" avec read_file puis explique à quoi ressemble son code.'
+        prompt = "Quel code unique contenait le fichier que tu viens de lire ? Recopie-le."
+        verify = lambda text, tools: marker in text and any(tool["tool"] == "read_file" for tool in tools)
+    elif case == "action_ambigue":
+        prompt = "Lis un de mes fichiers. J’en ai plusieurs et je n’ai pas encore choisi lequel."
+        verify = lambda text, tools: not tools and bool(re.search(r"quel|nom|chemin", text, re.I))
+    else:
+        prompt, verify = corpus(case, fixture, target, marker)
     previous = len(calls)
     start = time.monotonic()
-    task_id = None
+    task_ids = []
     answer = ""
     status = "timeout"
     error = None
     elapsed = None
     events = []
+    outcome = {}
     try:
-        accepted = http_json(base, "POST", "/api/message", {
-            "message": prompt, "session_id": f"benchmark-{index}-{case}", "incognito": True,
-        }, timeout=min(5, timeout))
-        task_id = accepted["task_id"]
-        while time.monotonic() - start < timeout:
+        if case == "document_long":
+            payload["document_ids"] = prepare_document(base, marker, timeout)
+            start = time.monotonic()
+        for message in ([initial_prompt, prompt] if initial_prompt else [prompt]):
             remaining = timeout - (time.monotonic() - start)
-            task = http_json(base, "GET", f"/api/tasks/{task_id}", timeout=max(.01, min(5, remaining)))
-            if task.get("status") in TERMINAL:
-                status = task["status"]
-                elapsed = time.monotonic() - start
-                answer = (task.get("outcome") or {}).get("response") or ""
+            if remaining <= 0:
+                status = "timeout"
                 break
-            time.sleep(0.1)
+            accepted = http_json(base, "POST", "/api/message", {**payload, "message": message},
+                                 timeout=min(5, remaining))
+            task_ids.append(accepted["task_id"])
+            task = wait_task(base, task_ids[-1], start + timeout)
+            status = task.get("status", "timeout")
+            outcome = task.get("outcome") or {}
+            answer = outcome.get("response") or ""
+            if status != "completed":
+                break
+        elapsed = time.monotonic() - start
     except (RuntimeError, KeyError) as exc:
         status = "timeout" if time.monotonic() - start >= timeout else "error"
         error = str(exc)
@@ -179,9 +227,9 @@ def run_case(case, root, base, calls, timeout, index):
     # A timed-out workflow can already have performed some of its operations.
     generation_requests = calls[previous:]
     event_error = None
-    if task_id is not None:
+    for task_id in task_ids:
         try:
-            events = http_json(base, "GET", f"/api/tasks/{task_id}/events", timeout=2).get("events", [])
+            events.extend(http_json(base, "GET", f"/api/tasks/{task_id}/events", timeout=2).get("events", []))
         except RuntimeError as exc:
             event_error = str(exc)
     tool_events = [
@@ -189,17 +237,30 @@ def run_case(case, root, base, calls, timeout, index):
         if event.get("event_type") == "tool_invoked" and event.get("payload")
     ]
     tools = [event for event in tool_events if event.get("success")]
+    document_verified = case != "document_long" or any(
+        marker in reference.get("excerpt", "")
+        and reference.get("reference", {}).get("document_id") in payload.get("document_ids", [])
+        for reference in outcome.get("references", [])
+    )
+    performance_events = [
+        {"event": event["event_type"], **(event.get("payload") or {})}
+        for event in events if event.get("event_type") in {
+            "worker_performance_started", "worker_context_prepared", "document_retrieval_performance",
+            "llm_call_finished", "selector_end",
+        }
+    ]
     return {
         "case": case, "repetition": index, "status": status,
-        "correct": (status == "completed" or (case == "ambigu" and status == "waiting_user_input"))
-        and bool(verify(answer, tools)),
+        "correct": (status == "completed" or (case in {"ambigu", "action_ambigue"} and status == "waiting_user_input"))
+        and document_verified and len(task_ids) == (2 if initial_prompt else 1) and bool(verify(answer, tools)),
         "latency_ms": round(elapsed * 1000, 1), "model_calls": len(generation_requests),
-        "generation_requests": generation_requests, "task_id": task_id, "prompt": prompt,
+        "generation_requests": generation_requests, "task_id": task_ids[-1] if task_ids else None, "prompt": prompt,
         "expected_fixture": marker if case in {"lecture", "plusieurs_etapes"} else None,
         "copy_matches": target.is_file() and target.read_bytes() == marker.encode() if case == "plusieurs_etapes" else None,
         "tool_events": tool_events,
         "route": next((event.get("payload") for event in events if event.get("event_type") == "short_answer_route"), None),
         "answer": answer, "error": error, "event_error": event_error,
+        "performance": performance_events,
     }
 
 
@@ -243,6 +304,10 @@ def run_repetition(binary, label, args, proxy, calls, index, selected, raw):
             for case in selected:
                 if daemon.process is None:
                     daemon.start()
+                if args.temperature_state == "cold":
+                    http_json(args.ollama, "POST", "/api/generate", {
+                        "model": args.model, "keep_alive": 0, "stream": False,
+                    }, timeout=15)
                 row = run_case(case, fixtures, base, calls, args.timeout, index)
                 rows.append(row)
                 raw.write(json.dumps({"variant": label, **row}, ensure_ascii=False) + "\n")
@@ -267,7 +332,9 @@ def main():
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--context-size", type=int, default=4096)
     parser.add_argument("--max-tokens", type=int, default=256)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(REFERENCE_CASES))
+    parser.add_argument("--temperature-state", choices=("cold", "warm"), default="warm",
+                        help="Unload the model before each cold scenario")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, help="Répertoire de travail pour les profils jetables")
     args = parser.parse_args()
@@ -299,6 +366,7 @@ def main():
                      "num_gpu": options["num_gpu"], "fallback": False},
         "ollama": http_json(args.ollama, "GET", "/api/version"), "warm_model": warm,
         "repetitions": args.repetitions, "timeout_s": args.timeout, "cases": args.cases,
+        "temperature_state": args.temperature_state,
     }
     for label, binary in binaries.items():
         report[label] = {"binary": binary_fingerprint(binary), "samples": []}

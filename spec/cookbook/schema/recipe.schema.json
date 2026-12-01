@@ -36,7 +36,8 @@
           "label_fr": { "type": "string" },
           "default": { "type": "string" },
           "placeholder_en": { "type": "string" },
-          "placeholder_fr": { "type": "string" }
+          "placeholder_fr": { "type": "string" },
+          "multiline": { "type": "boolean" }
         }
       }
     },

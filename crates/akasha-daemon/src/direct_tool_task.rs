@@ -131,6 +131,137 @@ impl VerifiedCopy {
     }
 }
 
+pub(crate) enum LiteralFileTask {
+    Copy(VerifiedCopy),
+    Read { path: String, french: bool },
+    Search { path: String, query: String, french: bool },
+    Preview(Box<Self>),
+}
+
+impl LiteralFileTask {
+    pub(crate) fn parse(message: &str) -> Option<Self> {
+        use std::sync::LazyLock;
+        static READ: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^(lis|read) (?:(?:le fichier|the file) )?"([^"\r\n]+)"(?: (?:avec|with|using) read_file)?(?: puis renvoie uniquement son contenu| and return only its contents)?\.?$"#,
+        ).expect("literal file read"));
+        static SEARCH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^(cherche|recherche|search for|find) "([^"\r\n]+)" (?:dans|in) (?:(?:le fichier|the file) )?"([^"\r\n]+)"\.?$"#,
+        ).expect("literal file search"));
+
+        let message = crate::consumer_workflow::user_text(message).trim();
+        let (command, preview) = message.strip_prefix("Diagnostique cette commande : ")
+            .or_else(|| message.strip_prefix("Preview this command: "))
+            .map_or((message, false), |command| (command, true));
+        let task = if let Some(copy) = VerifiedCopy::parse(command) {
+            Self::Copy(copy)
+        } else if let Some(found) = READ.captures(command) {
+            Self::Read {
+                path: literal_path(&found[2])?,
+                french: found[1].eq_ignore_ascii_case("lis"),
+            }
+        } else {
+            let found = SEARCH.captures(command)?;
+            let query = &found[2];
+            if query.len() > 1024 || query.chars().any(char::is_control) {
+                return None;
+            }
+            Self::Search {
+                path: literal_path(&found[3])?,
+                query: query.to_owned(),
+                french: found[1].eq_ignore_ascii_case("cherche")
+                    || found[1].eq_ignore_ascii_case("recherche"),
+            }
+        };
+        Some(if preview { Self::Preview(Box::new(task)) } else { task })
+    }
+
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Copy(_) => "verified_file_copy",
+            Self::Read { .. } => "literal_file_read",
+            Self::Search { .. } => "literal_file_search",
+            Self::Preview(_) => "literal_file_preview",
+        }
+    }
+
+    pub(crate) fn preview(&self) -> Option<String> {
+        let Self::Preview(task) = self else { return None };
+        let intent = task.reason();
+        let result = match task.as_ref() {
+            Self::Copy(copy) => serde_json::json!({"intent": intent, "source": copy.source, "destination": copy.target}),
+            Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
+            Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
+            Self::Preview(_) => return None,
+        };
+        Some(result.to_string())
+    }
+
+    pub(crate) fn call(&self) -> Option<(String, Vec<String>)> {
+        match self {
+            Self::Copy(copy) => copy.call(),
+            Self::Read { path, .. } | Self::Search { path, .. } => {
+                Some(("read_file".into(), vec![path.clone(), "--exact-utf8".into()]))
+            }
+            Self::Preview(_) => None,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, success: bool, result: &str) -> Result<Option<String>, String> {
+        if !success {
+            return Err(result.to_owned());
+        }
+        match self {
+            Self::Copy(copy) => copy.observe(success, result).map(|answer| answer.map(str::to_owned)),
+            Self::Read { french, .. } => {
+                let body = exact_read_body(result)?;
+                let reply = if body.is_empty() {
+                    if *french { "Le fichier est vide." } else { "The file is empty." }.into()
+                } else if body.trim().is_empty() {
+                    result.to_owned()
+                } else {
+                    body.to_owned()
+                };
+                Ok(Some(reply))
+            }
+            Self::Search { query, french, .. } => {
+                Ok(Some(search_lines(exact_read_body(result)?, query, *french)))
+            }
+            Self::Preview(_) => Ok(None),
+        }
+    }
+}
+
+fn literal_path(path: &str) -> Option<String> {
+    (std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control))
+        .then(|| path.to_owned())
+}
+
+fn search_lines(body: &str, query: &str, french: bool) -> String {
+    use std::fmt::Write;
+    const LIMIT: usize = 50;
+    let mut reply = String::new();
+    let mut matches = 0;
+    for (index, line) in body.lines().enumerate() {
+        let Some(start) = line.find(query) else { continue };
+        matches += 1;
+        if matches <= LIMIT {
+            let end = line.floor_char_boundary((start + query.len() + 120).min(line.len()));
+            let begin = line.ceil_char_boundary(start.saturating_sub(120));
+            let left = if begin > 0 { "…" } else { "" };
+            let right = if end < line.len() { "…" } else { "" };
+            let _ = writeln!(reply, "{}: {left}{}{right}", index + 1, &line[begin..end]);
+        }
+    }
+    if matches == 0 {
+        return if french { "Aucune ligne correspondante." } else { "No matching lines." }.into();
+    }
+    if matches > LIMIT {
+        let _ = if french { writeln!(reply, "{LIMIT} lignes affichées sur {matches}.") }
+            else { writeln!(reply, "Showing {LIMIT} of {matches} matching lines.") };
+    }
+    reply
+}
+
 fn exact_read_body(result: &str) -> Result<&str, String> {
     result.split_once('\n').filter(|(header, _)| header.ends_with(" UTF-8 bytes):"))
         .map(|(_, body)| body).ok_or_else(|| "The tool did not return a complete UTF-8 file.".into())
@@ -139,6 +270,30 @@ fn exact_read_body(result: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_file_read_search_and_preview_are_bounded_and_unambiguous() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notes avec espaces.txt");
+        let read = format!(r#"Lis le fichier "{}" avec read_file."#, path.display());
+        let search = format!(r#"Search for "clé" in "{}"."#, path.display());
+        let receipt = format!("[read_file {}] full file (23 UTF-8 bytes):\n1\r\nclé=42\r\nfoo+bar", path.display());
+        let mut read_task = LiteralFileTask::parse(&read).unwrap();
+        assert_eq!(read_task.call().unwrap().1[0], path.to_string_lossy());
+        assert_eq!(read_task.observe(true, &receipt).unwrap().as_deref(), Some("1\r\nclé=42\r\nfoo+bar"));
+        assert_eq!(read_task.observe(false, "policy denied"), Err("policy denied".into()));
+        assert!(read_task.observe(true, "partial result").is_err());
+        let mut search_task = LiteralFileTask::parse(&search).unwrap();
+        assert_eq!(search_task.observe(true, &receipt).unwrap().as_deref(), Some("2: clé=42\n"));
+        assert_eq!(search_lines("abc\ndef", "abc.*", false), "No matching lines.");
+        let preview = LiteralFileTask::parse(&format!("Preview this command: {search}")).unwrap();
+        assert!(preview.call().is_none());
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&preview.preview().unwrap()).unwrap()["query"], "clé");
+        assert!(LiteralFileTask::parse(&format!("{read} Puis copie le fichier.")).is_none());
+        assert!(LiteralFileTask::parse(r#"Lis le fichier "notes.txt"."#).is_none());
+        assert!(LiteralFileTask::parse(r#"Search for "" in "notes.txt"."#).is_none());
+    }
+
     #[test]
     fn verified_copy_binds_paths_and_requires_matching_readback() {
         let root = tempfile::tempdir().unwrap();
