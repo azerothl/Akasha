@@ -2256,7 +2256,20 @@ pub(crate) async fn run_message_via_llm(
                         (!tools.is_empty()).then_some(tools)
                     })
             }else{None};
-            let native_tools=native_tools.or_else(||direct_tool.and_then(|name|tools_executor_snapshot.as_ref().and_then(|executor|crate::direct_tool_task::native_tools(&executor.policy,&assigned_agent,name))));
+            let mut native_tools=native_tools.or_else(||direct_tool.and_then(|name|tools_executor_snapshot.as_ref().and_then(|executor|crate::direct_tool_task::native_tools(&executor.policy,&assigned_agent,name))));
+            if stable_chat_prompt && scope_unchanged {
+                let discovered = run_outcome.checks.iter().rev()
+                    .find(|check| check["kind"] == "native_catalogue_discovery")
+                    .and_then(|check| check["tool"].as_str())
+                    .filter(|name| name.starts_with("mcp_"));
+                if let (Some(name), Some(current)) = (discovered, tools_executor.as_ref()) {
+                    if let Some(tool) = crate::mcp_runtime::chat_native_tool(
+                        &current.read().await.policy, &assigned_agent, name,
+                    ) {
+                        native_tools.get_or_insert_with(Vec::new).push(tool);
+                    }
+                }
+            }
             let mut turn_tool_names: Option<Vec<String>> = native_tools.as_ref().and_then(|tools|tools.first()?.pointer("/function/parameters/properties/tool/enum")?.as_array().map(|names|names.iter().filter_map(|name|name.as_str().map(str::to_owned)).collect()));
             // Workflow tools use the text protocol. Include their effective
             // announced names for ordinary turns, without widening literal-only turns.

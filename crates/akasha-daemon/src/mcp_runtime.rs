@@ -79,6 +79,22 @@ pub(crate) fn has_chat_tools(policy: &akasha_tools::ToolsPolicy, role: &str) -> 
     tool_cache().read().is_ok_and(|tools| tools.iter().any(|tool| chat_tool_allowed(policy, role, tool)))
 }
 
+pub(crate) fn chat_native_tool(
+    policy: &akasha_tools::ToolsPolicy,
+    role: &str,
+    name: &str,
+) -> Option<Value> {
+    let tool = discovered_tool(name)?;
+    if !chat_tool_allowed(policy, role, &tool) || tool.input_schema.to_string().len() > 16_384 {
+        return None;
+    }
+    Some(serde_json::json!({"type": "function", "function": {
+        "name": tool.name,
+        "description": tool.description.chars().take(240).collect::<String>(),
+        "parameters": tool.input_schema,
+    }}))
+}
+
 pub(crate) fn chat_discovery(
     policy: &akasha_tools::ToolsPolicy,
     role: &str,

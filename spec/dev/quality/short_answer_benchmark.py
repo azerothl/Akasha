@@ -179,12 +179,15 @@ def run_case(case, root, base, calls, timeout, index):
     fixture.write_text(marker, encoding="utf-8")
     session = f"benchmark-{index}-{case}"
     payload = {"session_id": session, "incognito": case != "plusieurs_tours"}
-    initial_prompt = None
+    initial_prompts = []
     if case == "document_long":
         prompt = "Quelle est la clef administrative du dossier ? Réponds avec la citation exacte."
         verify = lambda text, _: marker in text
     elif case == "plusieurs_tours":
-        initial_prompt = f'Lis le fichier "{fixture.as_posix()}" avec read_file puis explique à quoi ressemble son code.'
+        initial_prompts = [
+            f'Lis le fichier "{fixture.as_posix()}" avec read_file.',
+            "Le code du fichier doit rester dans cette conversation. Confirme en une phrase que tu as compris.",
+        ]
         prompt = "Quel code unique contenait le fichier que tu viens de lire ? Recopie-le."
         verify = lambda text, tools: marker in text and any(tool["tool"] == "read_file" for tool in tools)
     elif case == "action_ambigue":
@@ -205,7 +208,7 @@ def run_case(case, root, base, calls, timeout, index):
         if case == "document_long":
             payload["document_ids"] = prepare_document(base, marker, timeout)
             start = time.monotonic()
-        for message in ([initial_prompt, prompt] if initial_prompt else [prompt]):
+        for message in [*initial_prompts, prompt]:
             remaining = timeout - (time.monotonic() - start)
             if remaining <= 0:
                 status = "timeout"
@@ -252,7 +255,7 @@ def run_case(case, root, base, calls, timeout, index):
     return {
         "case": case, "repetition": index, "status": status,
         "correct": (status == "completed" or (case in {"ambigu", "action_ambigue"} and status == "waiting_user_input"))
-        and document_verified and len(task_ids) == (2 if initial_prompt else 1) and bool(verify(answer, tools)),
+        and document_verified and len(task_ids) == len(initial_prompts) + 1 and bool(verify(answer, tools)),
         "latency_ms": round(elapsed * 1000, 1), "model_calls": len(generation_requests),
         "generation_requests": generation_requests, "task_id": task_ids[-1] if task_ids else None, "prompt": prompt,
         "expected_fixture": marker if case in {"lecture", "plusieurs_etapes"} else None,

@@ -1794,7 +1794,9 @@ impl OllamaProvider {
         if had_calls || structured {
             let _ = chunk_tx.send(text.clone());
         }
-        if first_text_ns.is_none() && !had_calls && !text.trim().is_empty() {
+        if first_text_ns.is_none() && !had_calls
+            && !text.trim().is_empty() && !text.trim_start().starts_with("TOOL_JSON:")
+        {
             first_text_ns = Some(started.elapsed().as_nanos() as u64);
         }
         if text.trim().is_empty() {
