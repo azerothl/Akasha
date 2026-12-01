@@ -404,7 +404,17 @@ pub(crate) async fn run_message_via_llm(
                 && (outcome["runtime_metadata"].is_object() || outcome["recipe_output_format"].is_string())
             {
                 if let Some(ref memory)=short_term {
-                    let original=TaskStore::open(&store_path).and_then(|store|store.get(task_id)).ok().flatten().and_then(|task|task.initial_message).unwrap_or_else(||workflow_message.to_string());
+                    let original = if outcome["recipe_output_format"].is_string() {
+                        // Task metadata stores only a preview, which can omit the recipe inputs.
+                        workflow_message.to_owned()
+                    } else {
+                        TaskStore::open(&store_path)
+                            .and_then(|store| store.get(task_id))
+                            .ok()
+                            .flatten()
+                            .and_then(|task| task.initial_message)
+                            .unwrap_or_else(|| workflow_message.to_owned())
+                    };
                     memory.append(&session_id,"user",original).await;
                     memory.append(&session_id,"assistant",outcome["response"].as_str().unwrap_or_default().to_string()).await;
                 }
