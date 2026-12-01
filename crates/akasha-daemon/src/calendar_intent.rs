@@ -122,6 +122,7 @@ impl CalendarIntent {
             None
         };
         let next = matches!(self.period, Period::Next);
+        let may_have_recurring_occurrences = store.has_recurring_series_before(to, account_id)?;
         let mut events = store
             .list_events_between(
                 from - chrono::Duration::days(1),
@@ -133,6 +134,7 @@ impl CalendarIntent {
                 account_id,
             )?
             .into_iter()
+            .filter(|event| event.rrule.as_ref().is_none_or(|rule| rule.trim().is_empty()))
             .filter_map(|event| {
                 let (start, end) = if event.all_day {
                     let date = event.dtstart.date_naive();
@@ -158,7 +160,7 @@ impl CalendarIntent {
             .collect::<Vec<_>>();
         events.sort_by_key(|(start, _, event)| (*start, event.id));
         let mut events = events.into_iter().peekable();
-        if events.peek().is_none() {
+        if events.peek().is_none() && !may_have_recurring_occurrences {
             return Ok(if self.french {
                 "Aucun rendez-vous pour cette période."
             } else {
@@ -167,6 +169,13 @@ impl CalendarIntent {
             .into());
         }
         let mut lines = Vec::new();
+        if may_have_recurring_occurrences {
+            lines.push(if self.french {
+                "Les occurrences récurrentes ne sont pas calculées ici. Vérifiez le calendrier source pour l’agenda complet."
+            } else {
+                "Recurring occurrences are not calculated here. Check the source calendar for the complete agenda."
+            }.into());
+        }
         for (start, end, event) in events.by_ref().take(if next { 1 } else { 30 }) {
             let summary = crate::document_conversation::markdown_text(
                 &event.summary.replace(['\r', '\n'], " "),
@@ -321,6 +330,40 @@ mod tests {
         ))
         .unwrap();
         assert!(named.reply_in_zone(&path, now, zone).is_err());
+    }
+
+    #[test]
+    fn a_recurring_series_prevents_an_unqualified_empty_agenda() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calendar.db");
+        let store = ExternalCalendarStore::open(&path).unwrap();
+        let default = default_ics_account_id();
+        let start = "2026-11-30T09:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let now = "2026-12-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        store.upsert_event(&akasha_store::ExternalCalendarEvent {
+            id: uuid::Uuid::new_v4(),
+            account_id: default,
+            uid: "daily".into(),
+            summary: "Daily review".into(),
+            dtstart: start,
+            dtend: Some(start + chrono::Duration::hours(1)),
+            description: None,
+            location: None,
+            href: None,
+            etag: None,
+            timezone: None,
+            rrule: Some("FREQ=DAILY".into()),
+            exdates_json: "[]".into(),
+            source: "ics_import".into(),
+            synced_at: None,
+            deleted: false,
+            all_day: false,
+        }).unwrap();
+        let tomorrow = CalendarIntent::parse("Show my appointments tomorrow").unwrap();
+        let reply = tomorrow.reply_in_zone(&path, now, Utc).unwrap();
+        assert!(reply.contains("Recurring occurrences are not calculated here"));
+        assert!(!reply.contains("No appointments"));
+        assert!(!store.has_recurring_series_before(now, Some(uuid::Uuid::new_v4())).unwrap());
     }
 
     #[test]

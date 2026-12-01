@@ -234,6 +234,22 @@ impl ExternalCalendarStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Whether a stored series may overlap the requested window when expanded.
+    pub fn has_recurring_series_before(
+        &self,
+        before: DateTime<Utc>,
+        account_id: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
+        let present = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM external_calendar_events
+             WHERE deleted = 0 AND dtstart < ?1 AND trim(rrule) <> ''
+               AND (?2 IS NULL OR account_id = ?2))",
+            params![before.to_rfc3339(), account_id.map(|id| id.to_string())],
+            |row| row.get(0),
+        )?;
+        Ok(present)
+    }
+
     pub fn get_event(&self, id: Uuid) -> anyhow::Result<Option<ExternalCalendarEvent>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted, all_day

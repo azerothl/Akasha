@@ -1,7 +1,7 @@
 //! Exact recall for explicitly stated identifiers in the current conversation.
 use crate::memory::ConversationTurn;
 use regex::Regex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 pub(crate) fn is_query(message: &str) -> bool {
@@ -24,11 +24,28 @@ pub(crate) fn is_query(message: &str) -> bool {
 }
 
 fn words(text: &str) -> BTreeSet<String> {
-    text.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| word.len() > 2)
+    text.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty())
         .filter(|word| !matches!(*word, "for" | "the" | "you" | "this" | "what" | "only" | "ask" | "remember"
             | "est" | "cette" | "quel" | "quelle" | "dans" | "pour" | "pas" | "toi" | "moi" | "donne" | "donné"
-            | "conversation" | "discussion" | "after" | "restart" | "specific" | "reply" | "avec" | "uniquement"))
+            | "conversation" | "discussion" | "after" | "restart" | "specific" | "reply" | "avec" | "uniquement"
+            | "did" | "give" | "gave" | "remind" | "retiens" | "garde" | "note" | "rappelle" | "donnée"
+            | "retenu" | "vigueur" | "désormais" | "now" | "is" | "in" | "on" | "of" | "to" | "my" | "me"
+            | "i" | "an" | "as" | "it" | "le" | "la" | "les" | "du" | "des" | "de" | "en" | "ce" | "cet"
+            | "un" | "une" | "t" | "ai" | "je" | "qu" | "d" | "l"))
         .map(str::to_owned).collect()
+}
+
+fn subject(mut words: BTreeSet<String>) -> Option<(&'static str, BTreeSet<String>)> {
+    let mut kind = None;
+    for name in ["code", "référence", "repère", "passphrase", "reference", "identifier", "label"] {
+        if words.remove(name) {
+            if kind.is_some() {
+                return None;
+            }
+            kind = Some(name);
+        }
+    }
+    Some((kind?, words))
 }
 
 pub(crate) fn resolve<'a>(message: &str, turns: &'a [ConversationTurn]) -> Option<&'a str> {
@@ -41,27 +58,45 @@ pub(crate) fn resolve<'a>(message: &str, turns: &'a [ConversationTurn]) -> Optio
     static REMEMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?m)^\s*(?P<key>(?i:remember|retiens|garde|note)\s+[^\n.!?]{4,150}?)\s+(?P<value>[A-Z][A-Z0-9]{1,23}-[0-9]{2,16})\b"
     ).unwrap());
-    let keys = words(message.split('?').next().unwrap_or_default());
-    for turn in turns.iter().rev().filter(|turn| turn.role == "user") {
+    let (kind, requested) = subject(words(message.split('?').next().unwrap_or_default()))?;
+    let mut subjects = BTreeSet::new();
+    let mut values = BTreeMap::new();
+    for turn in turns.iter().filter(|turn| turn.role == "user") {
         let text = crate::consumer_workflow::user_text(&turn.content);
-        for part in text.split(['\n', '.', '!', '?']).rev() {
+        for part in text.split(['\n', '.', '!', '?']) {
             let statement = part.split_once(',').filter(|(_, suffix)| {
                 let suffix = suffix.trim_start().to_lowercase();
                 ["remember ", "retiens ", "garde ", "note "].iter().any(|lead| suffix.starts_with(lead))
             }).map_or(part, |(_, suffix)| suffix);
             if let Some(entry) = ASSIGNMENT.captures(part).or_else(|| REMEMBER.captures(statement)) {
-                let label = words(&entry["key"]);
-                let hits = label.intersection(&keys).count();
-                let short_passphrase = keys.contains("passphrase") && label.contains("passphrase")
-                    && (label.len() == 1 || keys.len() == 1);
-                if hits >= 2 || short_passphrase {
-                    // A more verbose historical label must not override a newer applicable value.
-                    return entry.name("value").map(|value| value.as_str());
+                let Some((statement_kind, label)) = subject(words(&entry["key"])) else {
+                    continue;
+                };
+                if statement_kind != kind {
+                    continue;
                 }
+                let label = if label.is_empty() {
+                    // A correction without a subject is only safe if there is at most one.
+                    if subjects.len() > 1 {
+                        values.clear();
+                        continue;
+                    }
+                    subjects.first().cloned().unwrap_or_default()
+                } else {
+                    subjects.insert(label.clone());
+                    label
+                };
+                values.insert(label, entry.name("value")?.as_str());
             }
         }
     }
-    None
+    if requested.is_empty() && subjects.len() <= 1 && values.len() == 1 {
+        return values.into_values().next();
+    }
+    if requested.is_empty() {
+        return None;
+    }
+    values.remove(&requested)
 }
 
 #[cfg(test)]
@@ -82,6 +117,34 @@ mod tests {
             resolve("What is the project passphrase for this conversation?", &turns),
             Some("FIR-6891")
         );
+    }
+
+    #[test]
+    fn recall_requires_the_same_subject_and_rejects_an_ambiguous_query() {
+        let turns = [
+            turn("The project alpha code is ALPHA-111."),
+            turn("The project beta code is BETA-222."),
+            turn("The project beta code is now BETA-333."),
+        ];
+        assert_eq!(
+            resolve("What is the project alpha code for this conversation?", &turns),
+            Some("ALPHA-111")
+        );
+        assert_eq!(
+            resolve("What is the project beta code for this conversation?", &turns),
+            Some("BETA-333")
+        );
+        assert_eq!(resolve("What is the code for this conversation?", &turns), None);
+        assert_eq!(resolve("What is the project gamma code for this conversation?", &turns), None);
+        let mut turns = Vec::from(turns);
+        turns.push(turn("The code is now OTHER-444."));
+        assert_eq!(resolve("What is the project alpha code for this conversation?", &turns), None);
+
+        let short = [
+            turn("The project A code is ALPHA-111."),
+            turn("The project B code is BETA-222."),
+        ];
+        assert_eq!(resolve("What is the project A code for this conversation?", &short), Some("ALPHA-111"));
     }
 
     #[tokio::test]
