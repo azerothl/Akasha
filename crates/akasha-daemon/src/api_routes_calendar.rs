@@ -425,6 +425,7 @@ pub async fn try_handle(
                 location: e.location.clone(),
                 dtstart: e.dtstart,
                 dtend: e.dtend,
+                all_day: e.all_day,
                 rrule: e.rrule.clone(),
             }
         }).collect();
@@ -488,6 +489,7 @@ pub async fn try_handle(
                 location: ev.location,
                 dtstart: ev.dtstart,
                 dtend: ev.dtend,
+                all_day: ev.all_day,
                 timezone: None,
                 rrule: ev.rrule,
                 exdates_json: "[]".to_string(),
@@ -566,6 +568,7 @@ pub async fn try_handle(
                         .map(String::from),
                     dtstart,
                     dtend,
+                    all_day: item.get("all_day").and_then(|v| v.as_bool()).unwrap_or(false),
                     timezone: item
                         .get("timezone")
                         .and_then(|v| v.as_str())
@@ -714,6 +717,7 @@ pub async fn try_handle(
             location: j.get("location").and_then(|v| v.as_str()).map(String::from),
             dtstart,
             dtend,
+            all_day: false,
             timezone: None,
             rrule: j.get("rrule").and_then(|v| v.as_str()).map(String::from),
             exdates_json: "[]".to_string(),

@@ -220,9 +220,12 @@ pub(crate) async fn run(
                 &Utc::now().to_rfc3339(),
             );
         }
+        let route = request.preferred_task_type.as_deref()
+            .and_then(|task_type| router.primary_route_for_task_type(task_type));
+        let startup = crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await;
         let completion = tokio::time::timeout(
-            Duration::from_secs(router.default_timeout_secs().max(1)),
-            router.complete_stream(&request, tx),
+            Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup),
+            router.complete_stream_with_startup(&request, tx, startup),
         );
         tokio::pin!(completion);
         let mut tick = tokio::time::interval(Duration::from_millis(100));

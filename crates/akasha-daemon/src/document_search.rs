@@ -8,6 +8,16 @@ const FULL_BUDGET: usize = 24_000;
 const FOCUSED_BUDGET: usize = 12_000;
 const SHORT_BUDGET: usize = 3_000;
 const CANDIDATE_LIMIT: usize = 64;
+const FULL_LIMIT: usize = 100_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RetrievalMode {
+    #[default]
+    Auto,
+    Focused,
+    Full,
+}
 
 impl UserRagStore {
     fn passage_index(&self) -> Result<Connection> {
@@ -46,6 +56,7 @@ impl UserRagStore {
         &self,
         ids: &[String],
         question: &str,
+        mode: RetrievalMode,
     ) -> Result<(Vec<RetrievedPassage>, Vec<UserDocMeta>, usize)> {
         // Lock the snapshot against deletion and reindexing. Only the derived
         // index is updated here. The JSON passages remain the source of truth.
@@ -108,7 +119,16 @@ impl UserRagStore {
         let total_passages: usize = sizes.iter().map(|(_, passages)| passages).sum();
         let mut results = Vec::new();
         let mut used = 0;
-        if total_chars <= FULL_BUDGET {
+        anyhow::ensure!(
+            mode != RetrievalMode::Full || total_chars <= FULL_LIMIT,
+            "Le texte intégral dépasse la limite de lecture. Choisissez Passages ciblés."
+        );
+        let read_all = match mode {
+            RetrievalMode::Auto => total_chars <= FULL_BUDGET,
+            RetrievalMode::Focused => false,
+            RetrievalMode::Full => true,
+        };
+        if read_all {
             for id in ids {
                 results.extend(read_document(&tx, id)?);
             }
@@ -210,6 +230,30 @@ mod tests {
     use super::*;
     use crate::document_worker::Page;
 
+    #[test]
+    fn modes_keep_document_scope_and_report_full_text_or_excerpts() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = UserRagStore::new(directory.path());
+        let short = add(&store, "short.txt", &[page(1, "Short source for the selected question.".into())]);
+        let medium = add(&store, "medium.txt", &[
+            page(1, "unrelated text ".repeat(1100)),
+            page(2, "Evidence for eligibility. ".repeat(600)),
+        ]);
+        let large = add(&store, "large.txt", &[page(1, "too much indexed content ".repeat(4900))]);
+        let scope = [short.clone(), medium.clone()];
+        let full = store.scoped_passages(&scope, "eligibility", RetrievalMode::Full).unwrap();
+        assert_eq!(full.2, 0);
+        assert!(full.0.iter().all(|passage| scope.contains(&passage.reference.document_id)));
+        let focused = store.scoped_passages(&scope, "eligibility", RetrievalMode::Focused).unwrap();
+        assert!(focused.2 > 0);
+        assert!(focused.0.iter().any(|passage| passage.reference.document_id == short));
+        assert!(focused.0.iter().any(|passage| passage.reference.document_id == medium && passage.reference.page == Some(2)));
+        let short_only = store.scoped_passages(&[short], "eligibility", RetrievalMode::Auto).unwrap();
+        assert_eq!(short_only.2, 0);
+        let error = store.scoped_passages(&[large], "eligibility", RetrievalMode::Full).unwrap_err();
+        assert!(error.to_string().contains("Passages ciblés"));
+    }
+
     fn page(page: u32, text: String) -> Page {
         Page { page, text, method: "utf8_text".into(), confidence: None, warning: None }
     }
@@ -229,23 +273,23 @@ mod tests {
         let long = add(&store, "long.txt", &pages);
         let short = add(&store, "short.txt", &[page(1, "Annexe sans rapport.".into())]);
         let unrelated = add(&store, "other.txt", &[page(1, "Échéance du contrat : le 6 mai.".into())]);
-        store.scoped_passages(&[unrelated.clone()], "échéance").unwrap();
+        store.scoped_passages(&[unrelated.clone()], "échéance", RetrievalMode::Auto).unwrap();
 
         let scope = [long.clone(), short.clone()];
-        let (passages, _, omitted) = store.scoped_passages(&scope, "echeance contrat 7").unwrap();
+        let (passages, _, omitted) = store.scoped_passages(&scope, "echeance contrat 7", RetrievalMode::Auto).unwrap();
         assert!(omitted > 0);
         assert!(passages.iter().any(|passage| passage.reference.document_id == short));
         assert!(passages.iter().all(|passage| passage.reference.document_id != unrelated));
         let exact = passages.iter().find(|passage| passage.content.contains("7 juin")).unwrap();
         assert_eq!(exact.reference.page, Some(17));
         assert_eq!(exact.reference.source_url, format!("/api/user-rag/documents/{long}/source"));
-        assert!(!store.scoped_passages(&scope, "paraphrase introuvable").unwrap().0.is_empty());
+        assert!(!store.scoped_passages(&scope, "paraphrase introuvable", RetrievalMode::Auto).unwrap().0.is_empty());
 
         store.save_extracted_pages(&long, &[page(1, "Nouvelle date : le 8 août.".into())]).unwrap();
-        let refreshed = store.scoped_passages(&[long.clone()], "date").unwrap().0;
+        let refreshed = store.scoped_passages(&[long.clone()], "date", RetrievalMode::Auto).unwrap().0;
         assert_eq!(refreshed[0].content, "Nouvelle date : le 8 août.");
         assert!(store.delete_document(&long).unwrap());
-        assert!(store.scoped_passages(&[long.clone()], "date").is_err());
+        assert!(store.scoped_passages(&[long.clone()], "date", RetrievalMode::Auto).is_err());
         assert!(read_document(&store.passage_index().unwrap(), &long).unwrap().is_empty());
     }
 }

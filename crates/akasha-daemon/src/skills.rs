@@ -349,6 +349,51 @@ impl SkillRegistry {
     }
 }
 
+const STARTER_LIMIT: usize = 12;
+
+fn starter_catalogue(skills: &[SkillDef]) -> String {
+    let names = skills.iter().take(STARTER_LIMIT).map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ");
+    if skills.len() > STARTER_LIMIT {
+        format!("{names} (+{} available via list_skills)", skills.len() - STARTER_LIMIT)
+    } else {
+        names
+    }
+}
+
+pub(crate) fn catalogue_prompt(skills: &[SkillDef]) -> (String, String) {
+    if skills.is_empty() {
+        return (String::new(), String::new());
+    }
+    let part = format!(" ; Installed skills: {}", starter_catalogue(skills));
+    let bankr_rule = if skills.iter().any(|skill| skill.name == "bankr") {
+        " Use bankr only for balance, wallet, portfolio, or Base requests. For an explicit balance or wallet request for bankr, use TOOL: bankr <args>."
+    } else {
+        ""
+    };
+    let rule = format!(
+        " Search installed skills by name or description with TOOL: list_skills <keywords>. Read instructions with TOOL: read_skill <name> or use the explicitly requested skill by name.{bankr_rule}\n"
+    );
+    (part, rule)
+}
+
+pub(crate) fn search_catalogue(skills: &[SkillDef], query: &str) -> String {
+    let words = query.to_lowercase();
+    let terms = words.split(|ch: char| !ch.is_alphanumeric()).filter(|term| !term.is_empty())
+        .take(8).collect::<Vec<_>>();
+    let mut matching = skills.iter().filter(|skill| {
+        let searchable = format!("{} {}", skill.name, skill.description).to_lowercase();
+        terms.iter().all(|term| searchable.contains(term))
+    });
+    let summaries: Vec<_> = matching.by_ref().take(STARTER_LIMIT)
+        .map(|skill| format!("{}: {}", skill.name, skill.description.chars().take(180).collect::<String>()))
+        .collect();
+    if summaries.is_empty() {
+        return "[list_skills] No matching skills.".into();
+    }
+    let more = if matching.next().is_some() { " More matches available. Use a narrower search." } else { "" };
+    format!("[list_skills] {} match(es): {}.{more}", summaries.len(), summaries.join(" ; "))
+}
+
 impl Default for SkillRegistry {
     fn default() -> Self {
         Self::new()
@@ -358,6 +403,47 @@ impl Default for SkillRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compact_catalogues_keep_bilingual_discovery_and_role_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = SkillRegistry::new();
+        let write = |name: &str, description: &str, agents: &str| {
+            let folder = root.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("SKILL.md"), format!(
+                "---\nname: {name}\ndescription: {description}\n{agents}---\n\nInstructions for {name}."
+            )).unwrap();
+        };
+        write("calendar", "Manage calendar events and upcoming appointments", "");
+        write("notes", "Préparer un résumé de réunions et partager les décisions", "");
+        write("restricted", "Private calendar details", "agents: [auditor]\n");
+        registry.load_from_dir(root.path()).await.unwrap();
+        for count in [2, 102] {
+            if count > 2 {
+                for index in 0..100 {
+                    write(&format!("utility-{index:03}"), "Handle work artifacts and prepare structured general reports", "");
+                }
+                registry.load_from_dir(root.path()).await.unwrap();
+            }
+            let skills = registry.for_agent("conversation").await;
+            assert_eq!(skills.len(), count);
+            let (names, rule) = catalogue_prompt(&skills);
+            let old = skills.iter().map(|skill| format!("{} ({})", skill.name, skill.description)).collect::<Vec<_>>().join(", ")
+                + &skills.iter().map(|skill| format!("{}: {}", skill.name, skill.description)).collect::<Vec<_>>().join(", ");
+            let estimate = crate::memory::ShortTermStore::estimate_tokens;
+            // Old production instructions additionally had at least 92 tokens of fixed guidance.
+            println!("skills={count} old_lower_bound={} new={} extra_search_calls=1", estimate(&old) + 92, estimate(&(names.clone() + &rule)));
+            assert!(estimate(&(names.clone() + &rule)) < estimate(&old) + 92);
+            assert_eq!(names.matches("calendar").count(), 1);
+            assert!(!names.contains("restricted"));
+            assert!(search_catalogue(&skills, "upcoming appointments").contains("calendar:"));
+            assert!(search_catalogue(&skills, "résumé réunions").contains("notes:"));
+            assert!(search_catalogue(&skills, "Private calendar").contains("No matching"));
+        }
+        assert!(registry.activate("notes", "conversation", None).await.is_some());
+        assert!(registry.activate("restricted", "conversation", None).await.is_none());
+    }
 
     #[test]
     fn dual_os_front_matter_loads_name_and_description() {

@@ -6,7 +6,7 @@ import { useFocusScope } from "../hooks/useFocusScope";
 export type UserRagDocument = { id:string; name:string; mime_type:string; added_at:string; index_status?:string; indexed_at?:string|null; index_error?:string|null; index_version?:number; pages?:number; warnings?:{page:number;message:string}[] };
 type Reference = { document_id:string;document_name:string;page:number|null;char_start:number|null;char_end:number|null;method:string;ocr_confidence:number|null;warning:string|null;source_sha256:string;source_url:string };
 const extractionLabels:Record<string,string>={utf8_text:"texte original",pdfium_text:"texte du PDF",tesseract_5_fra_eng:"OCR local"};
-type Report = { response:string;references?:{citation:number;reference:Reference;excerpt:string}[];warnings?:{page:number;message:string}[];missing?:string[];omitted_passages?:number;deliverables?:{url:string}[] };
+type Report = { response:string;references?:{citation:number;reference:Reference;excerpt:string}[];warnings?:{page:number;message:string}[];missing?:string[];omitted_passages?:number;source_coverage?:"full"|"excerpts";deliverables?:{url:string}[] };
 type Job = { id:string;documentId?:string;kind:"index"|"answer";label:string };
 type Props = { t:(key:string)=>string;locale:string;daemonPort:number|undefined;documents:UserRagDocument[];loading:boolean;error:string|null;onError:(message:string|null)=>void;onRefresh:()=>void;fetchEndpoint:PrivacyFetch;readFileAsBase64:(file:File)=>Promise<{content_base64:string;mime_type:string}> };
 
@@ -17,6 +17,7 @@ function SourceDialog({source,onClose}:{source:{name:string;image?:string;text?:
 export function UserRagPanel({t,locale,documents:initial,loading,error,onError,onRefresh,fetchEndpoint,readFileAsBase64}:Props) {
   const [documents,setDocuments]=useState(initial);const [selected,setSelected]=useState<string[]>([]);
   const [jobs,setJobs]=useState<Job[]>([]);const [progress,setProgress]=useState<Record<string,string>>({});
+  const [retrievalMode, setRetrievalMode] = useState<"auto" | "focused" | "full">("auto");
   const [uploading,setUploading]=useState(false);const [question,setQuestion]=useState("");const [report,setReport]=useState<Report|null>(null);
   const [source,setSource]=useState<{name:string;image?:string;text?:string}|null>(null);
   const [consents,setConsents]=useState<RemoteConsent[]>([]);const fileInput=useRef<HTMLInputElement>(null);
@@ -66,7 +67,7 @@ export function UserRagPanel({t,locale,documents:initial,loading,error,onError,o
   async function importDemo(){setUploading(true);onError(null);try{const value=await request("/api/consumer/demo");const files=(value.files??[]).map((file:{name:string;mime_type:string;content_base64:string})=>new File([Uint8Array.from(atob(file.content_base64),char=>char.charCodeAt(0))],file.name,{type:file.mime_type}));await upload(files);}catch(error){onError(String(error));}finally{setUploading(false);}}
   async function ask(){
     onError(null);setReport(null);
-    try{const result=await request("/api/message",{message:question.trim()||"Résume les informations importantes de ces documents et signale les informations manquantes.",document_ids:selected,composer_mode:"ask",incognito:true,remote_consents:consents});setConsents([]);localStorage.setItem("akasha_document_last_task",result.task_id);setLastTask(result.task_id);setJobs(current=>[...current,{id:result.task_id,kind:"answer",label:"Synthèse documentaire"}]);}
+    try{const result=await request("/api/message",{message:question.trim()||"Résume les informations importantes de ces documents et signale les informations manquantes.",document_ids:selected,document_retrieval_mode:retrievalMode,composer_mode:"ask",incognito:true,remote_consents:consents});setConsents([]);localStorage.setItem("akasha_document_last_task",result.task_id);setLastTask(result.task_id);setJobs(current=>[...current,{id:result.task_id,kind:"answer",label:"Synthèse documentaire"}]);}
     catch(error){onError(String(error));}
   }
   async function openSource(reference:Reference){
@@ -98,9 +99,18 @@ export function UserRagPanel({t,locale,documents:initial,loading,error,onError,o
       <button type="button" className="settings-doc-delete" aria-label={`Supprimer ${doc.name}`} onClick={()=>void request(`/api/user-rag/documents/${doc.id}`,{},"DELETE").then(()=>{setSelected(current=>current.filter(id=>id!==doc.id));return refresh();}).catch(error=>onError(String(error)))}>Supprimer</button>
     </li>)}</ul>}
     <label htmlFor="document-question">Votre question sur les documents sélectionnés</label><textarea id="document-question" className="onboarding-wizard-input" value={question} onChange={event=>setQuestion(event.target.value)} placeholder="Ex. Quel montant dois-je payer et à quelle date ?"/>
+    <label htmlFor="document-retrieval-mode">{locale === "en" ? "Reading mode" : "Mode de lecture"}</label>
+    <select id="document-retrieval-mode" className="onboarding-wizard-input" value={retrievalMode}
+      onChange={event => setRetrievalMode(event.target.value as typeof retrievalMode)}>
+      <option value="auto">{locale === "en" ? "Automatic" : "Automatique"}</option>
+      <option value="focused">{locale === "en" ? "Focused passages" : "Passages ciblés"}</option>
+      <option value="full">{locale === "en" ? "Full indexed text" : "Texte intégral indexé"}</option>
+    </select>
     <RemoteConsentPicker fetchEndpoint={fetchEndpoint} value={consents} onChange={setConsents} disabled={jobs.some(job=>job.kind==="answer")} locale={locale==="en"?"en":"fr"}/>
     <button type="button" className="btn-primary" disabled={!selected.length||jobs.some(job=>job.kind==="answer")||selected.some(id=>!documents.some(doc=>doc.id===id&&["ready","partial"].includes(doc.index_status??"")))} onClick={()=>void ask()}>Comprendre ces documents</button>
     {report?<article aria-label="Synthèse documentaire"><h4>Votre synthèse</h4><p className="document-answer">{report.response}</p><p>Vérifiez l’interprétation dans les sources originales.</p>
+      {report.source_coverage === "full" && <p>{locale === "en" ? "All indexed text was included." : "Tout le texte indexé a été fourni au modèle."}</p>}
+      {report.source_coverage === "excerpts" && <p>{locale === "en" ? "The answer uses selected passages." : "La réponse utilise des extraits ciblés."}</p>}
       {report.references?.map(({citation,reference,excerpt})=><details key={`${citation}:${reference.document_id}`}><summary>[{citation}] {reference.document_name} · page {reference.page??"inconnue"}</summary><blockquote>{excerpt}</blockquote><p>{reference.warning??`Extraction : ${extractionLabels[reference.method]??"méthode inconnue"}`}{reference.ocr_confidence!==null?` · confiance OCR ${reference.ocr_confidence} %`:""}</p><button type="button" className="btn-secondary" onClick={()=>void openSource(reference)}>Ouvrir la source [{citation}]</button></details>)}
       {report.missing?.map((message,index)=><p key={index}>Information absente ou incertaine : {message}</p>)}{report.warnings?.map((warning,index)=><p key={index}>Page {warning.page} : {warning.message}</p>)}{report.omitted_passages?<p>{report.omitted_passages} passages n’ont pas été utilisés. Posez une question plus précise pour les consulter.</p>:null}
       <button type="button" className="btn-secondary" onClick={()=>void exportReport(false)}>Exporter en Markdown</button><button type="button" className="btn-secondary" onClick={()=>void exportReport(true)}>Exporter en PDF</button>

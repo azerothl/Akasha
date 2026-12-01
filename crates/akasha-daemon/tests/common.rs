@@ -41,7 +41,8 @@ pub async fn spawn_daemon_ready(data_dir: &Path, port: u16) -> Option<DaemonChil
         eprintln!("Skip e2e: spec dir not found at {:?}", spec_dir);
         return None;
     }
-    let exe = std::env::var("CARGO_BIN_EXE_akasha_daemon").ok()?;
+    let exe = std::env::var("CARGO_BIN_EXE_akasha_daemon").ok()
+        .or_else(|| option_env!("CARGO_BIN_EXE_akasha-daemon").map(str::to_owned))?;
     let mut child = Command::new(exe)
         .env("AKASHA_DATA_DIR", data_dir.as_os_str())
         .env("AKASHA_PORT", port.to_string())

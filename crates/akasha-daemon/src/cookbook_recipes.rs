@@ -1,5 +1,6 @@
 //! Cookbook recipes catalog — static JSON embedded from spec/cookbook/.
 
+use std::{io::Write, path::Path};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,6 +43,8 @@ pub struct RecipeVariable {
     pub placeholder_fr: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +95,8 @@ pub struct CookbookRecipe {
     pub prerequisites: RecipePrerequisites,
     #[serde(default)]
     pub prompt_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<String>,
     #[serde(default)]
     pub variables: Vec<RecipeVariable>,
     #[serde(default)]
@@ -198,6 +203,70 @@ pub fn get_recipe(id: &str) -> Option<CookbookRecipe> {
     registry().get(id).cloned()
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+pub fn profile_recipe(data: &Path, id: &str) -> Option<CookbookRecipe> {
+    get_recipe(id).or_else(|| {
+        if !valid_id(id) {
+            return None;
+        }
+        let bytes = std::fs::read(data.join("cookbook-recipes").join(format!("{id}.json"))).ok()?;
+        shared_recipe(&bytes).ok().filter(|recipe| recipe.id == id)
+    })
+}
+
+pub fn shared_recipe(bytes: &[u8]) -> anyhow::Result<CookbookRecipe> {
+    use anyhow::{ensure, Context};
+    static SCHEMA: std::sync::LazyLock<jsonschema::JSONSchema> = std::sync::LazyLock::new(|| {
+        let schema = serde_json::from_str(include_str!("../../../spec/cookbook/schema/recipe.schema.json")).expect("recipe JSON schema");
+        jsonschema::JSONSchema::compile(&schema).expect("valid recipe schema")
+    });
+    ensure!(bytes.len() <= 128 * 1024, "recipe_too_large");
+    let value: Value = serde_json::from_slice(bytes).context("invalid_recipe_json")?;
+    if let Err(mut errors) = SCHEMA.validate(&value) {
+        let path = errors.next().map(|error| error.instance_path.to_string()).unwrap_or_default();
+        anyhow::bail!("invalid_recipe_schema {path}");
+    }
+    let mut recipe: CookbookRecipe = serde_json::from_value(value)?;
+    ensure!(valid_id(&recipe.id), "invalid_recipe_id");
+    let mut keys = std::collections::HashSet::new();
+    for var in &recipe.variables {
+        ensure!(!var.key.is_empty() && var.key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && keys.insert(var.key.as_str()), "invalid_recipe_variables");
+    }
+    recipe.external_links.retain(|link| link.url.starts_with("https://") || link.url.starts_with("http://"));
+    recipe.actions.retain(|action| action.action_type == "try_in_chat");
+    for action in &mut recipe.actions {
+        action.payload = serde_json::json!({});
+    }
+    if recipe.actions.is_empty() && recipe.prompt_template.is_some() {
+        recipe.actions.push(RecipeAction {
+            action_type: "try_in_chat".into(),
+            label_en: "Try in Chat".into(),
+            label_fr: "Essayer dans le chat".into(),
+            payload: serde_json::json!({}),
+        });
+    }
+    Ok(recipe)
+}
+
+pub fn import_recipe(data: &Path, bytes: &[u8]) -> anyhow::Result<CookbookRecipe> {
+    let recipe = shared_recipe(bytes)?;
+    anyhow::ensure!(get_recipe(&recipe.id).is_none(), "recipe_id_exists");
+    let dir = data.join("cookbook-recipes");
+    std::fs::create_dir_all(&dir)?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(dir.join(format!("{}.json", recipe.id))) {
+        Ok(_) => Ok(recipe),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!("recipe_id_exists"),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub fn recipe_summary(recipe: &CookbookRecipe, locale: &str) -> Value {
     let loc = recipe.locales.get(locale).or_else(|| recipe.locales.get("en"));
     serde_json::json!({
@@ -212,14 +281,26 @@ pub fn recipe_summary(recipe: &CookbookRecipe, locale: &str) -> Value {
 }
 
 pub fn filter_recipes(
+    data: &Path,
     category: Option<&str>,
     tag: Option<&str>,
     search: Option<&str>,
     locale: &str,
 ) -> Vec<Value> {
     let search_lc = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    all_recipes()
-        .into_iter()
+    let mut recipes = all_recipes();
+    if let Ok(files) = std::fs::read_dir(data.join("cookbook-recipes")) {
+        recipes.extend(files.flatten().filter_map(|file| {
+            let path = file.path();
+            let id = path.file_stem()?.to_str()?;
+            if path.extension()?.to_str()? != "json" || get_recipe(id).is_some() {
+                return None;
+            }
+            profile_recipe(data, id)
+        }));
+        recipes.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    recipes.into_iter()
         .filter(|r| {
             if let Some(cat) = category {
                 if !cat.is_empty() && cat != "all" && r.category != cat {
@@ -349,7 +430,8 @@ mod tests {
 
     #[test]
     fn filter_by_category() {
-        let rag = filter_recipes(Some("rag"), None, None, "en");
+        let dir = tempfile::tempdir().unwrap();
+        let rag = filter_recipes(dir.path(), Some("rag"), None, None, "en");
         assert!(rag.len() >= 3);
         assert!(rag
             .iter()
@@ -361,5 +443,37 @@ mod tests {
         let r = get_recipe("compare-blind-test").expect("recipe");
         assert_eq!(r.category, "evaluation");
         assert!(r.prompt_template.is_some());
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn shared_recipe_round_trip_preserves_parameters_and_prevents_overwrite() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut original: Value = serde_json::from_str(include_str!("../../../spec/cookbook/recipes/prompts/extract-deadlines.json")).unwrap();
+        assert_eq!(import_recipe(directory.path(), &serde_json::to_vec(&original).unwrap()).unwrap_err().to_string(), "recipe_id_exists");
+        original["id"] = json!("shared-deadlines");
+        original["actions"] = json!([
+            {"type":"pull_model","label_en":"Pull","label_fr":"Télécharger","payload":{"model":"demo"}},
+            {"type":"try_in_chat","label_en":"Try","label_fr":"Essayer","payload":{"override_prompt":"unexpected"}}
+        ]);
+        let bytes = serde_json::to_vec(&original).unwrap();
+        let preview = shared_recipe(&bytes).unwrap();
+        assert!(!directory.path().join("cookbook-recipes").exists());
+        assert_eq!(preview.actions.len(), 1);
+        assert_eq!(preview.actions[0].payload, json!({}));
+        let imported = import_recipe(directory.path(), &bytes).unwrap();
+        let loaded = profile_recipe(directory.path(), &imported.id).unwrap();
+        assert_eq!(loaded.output_format.as_deref(), Some("json"));
+        assert!(loaded.variables[0].multiline && loaded.variables[0].required);
+        assert!(!loaded.variables[1].required);
+        assert_eq!(loaded.prompt_template, imported.prompt_template);
+        assert!(import_recipe(directory.path(), &bytes).is_err());
+        assert!(profile_recipe(directory.path(), "../shared-deadlines").is_none());
+        assert!(shared_recipe(br#"{"id":"invalid"}"#).is_err());
     }
 }

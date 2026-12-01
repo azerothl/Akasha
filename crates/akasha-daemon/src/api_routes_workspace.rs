@@ -52,6 +52,7 @@ pub async fn handle_workspace_routes(
     query_str: Option<&str>,
     body: Option<&[u8]>,
     llm_router: &Arc<akasha_llm::LLMRouter>,
+    data_dir: &std::path::Path,
 ) -> Option<String> {
     if method == "GET" && path_only == "/api/cookbook/hardware" {
         return Some(json_response(
@@ -168,6 +169,31 @@ pub async fn handle_workspace_routes(
         return Some(json_response(status, &result.to_string()));
     }
 
+    if method == "POST" && matches!(path_only, "/api/cookbook/recipes/preview" | "/api/cookbook/recipes/import") {
+        let bytes = body.unwrap_or_default();
+        let importing = path_only.ends_with("/import");
+        let result = if importing {
+            crate::cookbook_recipes::import_recipe(data_dir, bytes)
+        } else {
+            crate::cookbook_recipes::shared_recipe(bytes)
+        };
+        let (status, payload) = match result {
+            Ok(recipe) if importing => ("201 Created", serde_json::json!({"recipe": recipe})),
+            Ok(recipe) => ("200 OK", serde_json::json!({
+                "collision": crate::cookbook_recipes::profile_recipe(data_dir, &recipe.id).is_some(),
+                "recipe": recipe,
+                "requested_actions": serde_json::from_slice::<serde_json::Value>(bytes).ok()
+                    .and_then(|value| value["actions"].as_array().cloned())
+                    .unwrap_or_default().into_iter()
+                    .filter_map(|action| action["type"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            })),
+            Err(err) if err.to_string() == "recipe_id_exists" => ("409 Conflict", serde_json::json!({"error": "recipe_id_exists"})),
+            Err(err) => ("400 Bad Request", serde_json::json!({"error": err.to_string()})),
+        };
+        return Some(json_response(status, &payload.to_string()));
+    }
+
     if method == "GET" && path_only == "/api/cookbook/recipes" {
         let q = query_str.unwrap_or("");
         let locale = crate::api_security::parse_query_param(q, "locale")
@@ -177,6 +203,7 @@ pub async fn handle_workspace_routes(
         let search = crate::api_security::parse_query_param(q, "search");
         let loc = if locale.starts_with("fr") { "fr" } else { "en" };
         let recipes = crate::cookbook_recipes::filter_recipes(
+            data_dir,
             category.as_deref(),
             tag.as_deref(),
             search.as_deref(),
@@ -206,13 +233,13 @@ pub async fn handle_workspace_routes(
                 r#"{"error":"invalid_recipe_id"}"#,
             ));
         }
-        let Some(recipe) = crate::cookbook_recipes::get_recipe(id) else {
+        let Some(recipe) = crate::cookbook_recipes::profile_recipe(data_dir, id) else {
             return Some(json_response("404 Not Found", r#"{"error":"recipe_not_found"}"#));
         };
-        if !is_context {
+        if !is_context || crate::cookbook_recipes::get_recipe(id).is_none() {
             return Some(json_response(
                 "200 OK",
-                &serde_json::json!({ "recipe": recipe, "locale": loc }).to_string(),
+                &serde_json::json!({ "recipe": recipe, "locale": loc, "recommended_models": [] }).to_string(),
             ));
         }
         let snap = hardware_snapshot_json();

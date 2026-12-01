@@ -97,3 +97,64 @@ async fn e2e_api_smoke_endpoints() {
     assert!(j.get("remote_version").is_some());
     assert!(j.get("download_url").is_some());
 }
+
+#[tokio::test]
+#[ignore]
+async fn local_intent_preview_and_calendar_run_without_model_calls() {
+    if !run_e2e() {
+        return;
+    }
+    use serde_json::{json, Value};
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for allowed in [true, false] {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join("tools_policy.yaml"), format!("calendar_read_enabled: {allowed}\n")).unwrap();
+        let port = pick_free_port();
+        let _guard = spawn_daemon_ready(data.path(), port).await.expect("daemon ready");
+        let base = format!("http://127.0.0.1:{port}");
+        let date = chrono::Local::now().date_naive().format("%Y%m%d").to_string();
+        let ics = format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:local-intent\r\nSUMMARY:Synthetic appointment\r\nDTSTART;VALUE=DATE:{date}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n");
+        let stored: Value = client.post(format!("{base}/api/calendar/ics"))
+            .json(&json!({"ics": ics})).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(stored["imported"], 1);
+
+        let command = "Quels sont mes rendez-vous aujourd’hui ?";
+        let preview = |command: String| client.post(format!("{base}/api/intents/preview")).json(&json!({"command": command}));
+        let intent: Value = preview(command.into()).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(intent["route"], "local");
+        assert_eq!(intent["parameters"]["period"], "today");
+        let file = data.path().join("file with spaces.txt");
+        let intent: Value = preview(format!("Read \"{}\".", file.display())).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(intent["parameters"]["path"], file.to_str().unwrap());
+        assert!(!file.exists());
+        let intent: Value = preview("Read a file and send it".into()).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(intent["status"], "unrecognized");
+
+        let submitted: Value = client.post(format!("{base}/api/message"))
+            .json(&json!({"message":command,"incognito":true,"composer_mode":"ask"})).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        let task_id = submitted["task_id"].as_str().unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+        let task = loop {
+            let task: Value = client.get(format!("{base}/api/tasks/{task_id}")).send().await.unwrap()
+                .error_for_status().unwrap().json().await.unwrap();
+            if matches!(task["status"].as_str(), Some("completed" | "failed")) {
+                break task;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "task still running: {task}");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let response = task["outcome"]["response"].as_str().unwrap();
+        if allowed {
+            assert!(response.contains("Synthetic appointment"), "{task}");
+        } else {
+            assert!(!response.contains("Synthetic appointment") && response.contains("calendar_read_enabled"), "{task}");
+        }
+        let history: Value = client.get(format!("{base}/api/tasks/{task_id}/events")).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert!(history["events"].as_array().unwrap().iter().all(|event| !matches!(
+            event["event_type"].as_str(), Some("llm_call_started" | "consumer_model_receipt")
+        )));
+    }
+}

@@ -66,6 +66,7 @@ impl CalendarEventDto {
             location: self.location.clone(),
             dtstart: self.dtstart,
             dtend: self.dtend,
+            all_day: false,
             rrule: self.rrule.clone(),
         }
     }

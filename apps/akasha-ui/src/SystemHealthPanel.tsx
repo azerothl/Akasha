@@ -396,6 +396,8 @@ export function SystemHealthPanel({ sessionId, fetchEndpoint, requestEndpoint, e
         </a>
       </p>
 
+      <LocalIntentPreview locale={locale} fetchEndpoint={fetchEndpoint} />
+
       {browserHint ? (
         <p className="settings-doc banner banner-warning" role="status">
           {browserHint}
@@ -492,4 +494,47 @@ export function SystemHealthPanel({ sessionId, fetchEndpoint, requestEndpoint, e
       </section>
     </div>
   );
+}
+
+function LocalIntentPreview({ locale, fetchEndpoint }: Pick<Props, "locale" | "fetchEndpoint">) {
+  const en = locale === "en";
+  const [command, setCommand] = useState("");
+  const [result, setResult] = useState<{ status: string; parameters?: Record<string, unknown>; missing?: string[] } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const preview = async () => {
+    setBusy(true);
+    setResult(null);
+    try {
+      const response = await fetchEndpoint("/api/intents/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command }),
+      });
+      if (!response.ok) throw new Error(String(response.status));
+      setResult(JSON.parse(response.text));
+    } catch {
+      setResult({ status: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <section className="settings-card">
+    <h4>{en ? "Local command preview" : "Aperçu de la commande locale"}</h4>
+    <form onSubmit={event => { event.preventDefault(); void preview(); }}>
+      <label htmlFor="local-intent-input">{en ? "Command to inspect" : "Commande à examiner"}</label>
+      <textarea id="local-intent-input" rows={3} value={command} disabled={busy} onChange={event => {
+        setCommand(event.target.value);
+        setResult(null);
+      }} />
+      <button type="submit" className="btn-secondary" disabled={busy || !command.trim()}>{en ? "Preview" : "Prévisualiser"}</button>
+    </form>
+    {result && <div role="status">
+      {result.status === "matched" && <><p>{en ? "Local command recognized" : "Commande locale reconnue"}</p>
+        <dl>{Object.entries(result.parameters ?? {}).filter(([, value]) => value != null).map(([field, value]) =>
+          <div key={field}><dt>{field}</dt><dd>{typeof value === "string" ? value : JSON.stringify(value)}</dd></div>)}</dl></>}
+      {result.status === "missing_parameters" && <p>{en ? "Missing parameters" : "Paramètres manquants"} · {result.missing?.join(", ")}</p>}
+      {result.status === "unrecognized" && <p>{en ? "No local command recognized." : "Aucune commande locale reconnue."}</p>}
+      {result.status === "error" && <p>{en ? "Preview unavailable." : "Aperçu indisponible."}</p>}
+    </div>}
+  </section>;
 }

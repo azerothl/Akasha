@@ -10,6 +10,7 @@ import {
   defaultVariableValues,
   difficultyLabel,
   filterRecipeSummaries,
+  exportRecipe,
   recipeLocale,
   RECIPE_CATEGORIES,
   type ComparePrefill,
@@ -76,6 +77,10 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
   const [err, setErr] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [sharedJson, setSharedJson] = useState("");
+  const [importPreview, setImportPreview] = useState<{ recipe: CookbookRecipe; collision: boolean; requested_actions: string[] } | null>(null);
+  const [importStatus, setImportStatus] = useState("");
+  const [importBusy, setImportBusy] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [contextLoading, setContextLoading] = useState(false);
   const recipeCacheRef = useRef(new Map<string, CookbookRecipe>());
@@ -183,12 +188,42 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
   const loc = recipe ? recipeLocale(recipe, locale) : null;
   const builtPrompt = recipe ? buildRecipePrompt(recipe, variableValues) : null;
 
+  const missingRequired = recipe?.variables?.some(v => v.required && !variableValues[v.key]?.trim());
+  const importRecipe = async (persist: boolean) => {
+    setImportBusy(true);
+    setImportStatus("");
+    if (!persist) setImportPreview(null);
+    try {
+      const endpoint = persist ? "import" : "preview";
+      const result = await fetchEndpoint(`/api/cookbook/recipes/${endpoint}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: sharedJson,
+      });
+      const value = JSON.parse(result.text);
+      if (!result.ok) throw new Error(value.error ?? `HTTP ${result.status}`);
+      if (persist) {
+        setImportPreview(null);
+        setSharedJson("");
+        setImportStatus(en ? "Recipe added to your catalog." : "Recette ajoutée à votre catalogue.");
+        await loadList();
+        await loadDetail(value.recipe.id);
+      } else {
+        setImportPreview(value);
+      }
+    } catch (error) {
+      setImportStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setImportBusy(false);
+    }
+  };
+
   const actionContext: CookbookRecipeActionContext | null = recipe
     ? { recipe, variableValues, prompt: builtPrompt }
     : null;
 
   const runAction = async (actionType: string, payload: Record<string, unknown> = {}) => {
-    if (!actionContext) return;
+    if (!actionContext || (missingRequired && actionType === "try_in_chat")) return;
     setActionBusy(true);
     setActionMsg(null);
     try {
@@ -259,6 +294,39 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
     <div className="cookbook-recipes-view">
       <div className="cookbook-recipes-layout">
         <aside className="cookbook-recipes-list-pane" aria-label={t("cookbook.recipes_list")}>
+          <details className="cookbook-recipe-variables">
+            <summary>{en ? "Import a shared recipe" : "Importer une recette partagée"}</summary>
+            <label className="cookbook-recipe-var-field">
+              {en ? "Recipe JSON" : "JSON de la recette"}
+              <textarea rows={5} value={sharedJson} disabled={importBusy} onChange={(event) => {
+                setSharedJson(event.target.value);
+                setImportPreview(null);
+                setImportStatus("");
+              }} />
+            </label>
+            <button type="button" className="btn-secondary" disabled={!sharedJson.trim() || importBusy} onClick={() => void importRecipe(false)}>
+              {en ? "Preview" : "Prévisualiser"}
+            </button>
+            {importPreview && <div>
+              <p>{recipeLocale(importPreview.recipe, locale).title} ({importPreview.recipe.id})</p>
+              <ul>
+                {importPreview.recipe.variables?.map(v => <li key={v.key}>
+                  {en ? v.label_en : v.label_fr}{v.required ? (en ? " (required)" : " (obligatoire)") : ""}
+                  {v.multiline ? (en ? " (multiline)" : " (multiligne)") : ""}
+                </li>)}
+                {importPreview.recipe.prerequisites?.skills?.map(skill => <li key={skill}>{skill}</li>)}
+                {importPreview.recipe.actions?.map((action, index) => <li key={index}>{actionLabel(action, locale)}</li>)}
+                {Array.from(new Set(importPreview.requested_actions)).filter(type => type !== "try_in_chat")
+                  .map(type => <li key={type}>{type} · {en ? "unavailable on imported recipes" : "indisponible sur les recettes importées"}</li>)}
+              </ul>
+              {importPreview.recipe.output_format && <p>{en ? "Output format" : "Format de sortie"} · {importPreview.recipe.output_format}</p>}
+              {importPreview.collision ? <p role="status">{en ? "This recipe ID is already in use." : "Cet identifiant de recette est déjà utilisé."}</p> :
+                <button type="button" className="btn-primary" disabled={importBusy} onClick={() => void importRecipe(true)}>
+                  {en ? "Save recipe locally" : "Enregistrer la recette localement"}
+                </button>}
+            </div>}
+            {importStatus && <p role="status">{importStatus}</p>}
+          </details>
           <div className="cookbook-recipes-filters">
             <label className="cookbook-filter-field">
               {t("cookbook.recipes_category")}
@@ -363,6 +431,7 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
                   <h5>{t("cookbook.recipes_variables")}</h5>
                   {recipe.variables!.map((v) => {
                     const input = {
+                      required: v.required,
                       value: variableValues[v.key] ?? "",
                       placeholder: locale === "fr" ? v.placeholder_fr : v.placeholder_en,
                       onChange: (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
@@ -372,7 +441,7 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
                     };
                     return (
                       <label key={v.key} className="cookbook-recipe-var-field">
-                        {locale === "fr" ? v.label_fr : v.label_en}
+                        {locale === "fr" ? v.label_fr : v.label_en}{v.required ? (en ? " (required)" : " (obligatoire)") : ""}
                         {v.multiline ? <textarea rows={4} {...input} /> : <input type="text" {...input} />}
                       </label>
                     );
@@ -380,16 +449,18 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
                 </section>
               ) : null}
 
+              <CopyButton
+                text={exportRecipe(recipe)}
+                en={en}
+                label={en ? "Copy recipe JSON" : "Copier la recette JSON"}
+              />
+
               {builtPrompt ? (
                 <section className="cookbook-recipe-prompt-block">
                   <div className="cookbook-recipe-block-head">
                     <h5>{t("cookbook.recipes_prompt")}</h5>
                     <CopyButton text={builtPrompt} en={en} />
-                    <CopyButton
-                      text={JSON.stringify(recipe, (_, value) => value === null ? undefined : value, 2)}
-                      en={en}
-                      label={en ? "Copy recipe JSON" : "Copier la recette JSON"}
-                    />
+
                   </div>
                   <pre className="cookbook-recipe-pre">{builtPrompt}</pre>
                 </section>
@@ -420,7 +491,7 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
 
               <section className="cookbook-recipe-steps">
                 <h5>{t("cookbook.recipes_steps")}</h5>
-                <Suspense fallback={<span role="status">…</span>}><MarkdownContent>{loc.steps_md}</MarkdownContent></Suspense>
+                <Suspense fallback={<span role="status">…</span>}><MarkdownContent allowEmbeddedMedia={false}>{loc.steps_md}</MarkdownContent></Suspense>
               </section>
 
               {(recipe.actions?.length ?? 0) > 0 ? (
@@ -430,7 +501,7 @@ export function CookbookRecipesView({ fetchEndpoint, locale, handlers }: Props) 
                       key={`${action.type}-${action.label_en}`}
                       type="button"
                       className="cookbook-recipe-action-btn"
-                      disabled={actionBusy}
+                      disabled={actionBusy || (action.type === "try_in_chat" && missingRequired)}
                       onClick={() => void runAction(action.type, action.payload ?? {})}
                     >
                       {actionLabel(action, locale)}

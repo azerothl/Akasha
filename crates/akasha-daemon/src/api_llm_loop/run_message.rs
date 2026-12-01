@@ -335,15 +335,86 @@ pub(crate) async fn run_message_via_llm(
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }
+    let task_snapshot = TaskStore::open(&store_path)
+        .ok()
+        .and_then(|s| s.get(task_id).ok().flatten());
+    let assigned_agent = task_snapshot
+        .as_ref()
+        .map(|t| t.assigned_agent.clone())
+        .unwrap_or_else(|| "conversation".to_string());
+    let is_subagent = task_snapshot
+        .as_ref()
+        .and_then(|t| t.parent_task_id)
+        .is_some();
+    let original = crate::consumer_workflow::user_text(&message);
+    let explicit = crate::direct_tool_task::named_tool(original);
+    let denial = if assigned_agent == "ask" {
+        crate::direct_tool_task::ask_denial(original)
+    } else {
+        None
+    }.or_else(|| {
+        (explicit == Some("memory_store") && (incognito || long_term_client.is_none()))
+            .then(|| if incognito {
+                "La mémoire longue est indisponible dans une conversation privée.".to_owned()
+            } else if cfg!(any(feature = "embeddings", feature = "embeddings-tract")) {
+                "Le service de mémoire longue est indisponible sur ce profil.".to_owned()
+            } else {
+                "La mémoire longue est désactivée dans cette installation.".to_owned()
+            })
+    });
+    if let Some(reason) = denial {
+        let result = Err(anyhow::anyhow!(reason));
+        if let Ok((_, outcome)) = crate::document_conversation::finish(&store_path, task_id, result) {
+            let _ = bus.send(EventEnvelope::new(EventType::TaskFailed, Some(serde_json::json!({
+                "task_id": task_id, "response": outcome["response"], "outcome": outcome
+            }))).with_correlation(task_id));
+        }
+        notify_task_completion(&task_completion_registry, task_id).await;
+        return;
+    }
+    if !incognito && !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
+        && crate::session_fact::is_query(original) {
+        if let Some(history) = short_term.as_ref() {
+            let turns = history.get_turns(&session_id).await;
+            let value = crate::session_fact::resolve(original, &turns);
+            insert_task_tracking_event(&store_path, task_id, "session_fact_lookup",
+                serde_json::json!({"turns_loaded":turns.len(),"matched":value.is_some()}));
+            if let Some(value) = value {
+                if let Ok((_, outcome)) = crate::document_conversation::finish(&store_path, task_id,
+                    Ok(serde_json::json!({"response":value,"session_fact_verified":true}))) {
+                    history.append(&session_id, "user", original.to_owned()).await;
+                    history.append(&session_id, "assistant", value.to_owned()).await;
+                    let _ = bus.send(EventEnvelope::new(EventType::TaskCompleted, Some(serde_json::json!({
+                        "task_id":task_id,"response":value,"outcome":outcome
+                    }))).with_correlation(task_id));
+                }
+                notify_task_completion(&task_completion_registry, task_id).await;
+                return;
+            }
+        }
+    }
     // Explicit consumer workflows keep the existing task, router, and privacy scope.
     // Only trusted persisted source snapshots select these read-only branches.
     let data=store_path.parent().unwrap_or(&store_path);
     let workflow_message=crate::consumer_workflow::user_text(&message);
-    if let Some(result)=crate::consumer_workflow::run(data,&store_path,task_id,workflow_message,&llm_router).await {
+    if let Some(result)=crate::consumer_workflow::run(&bus,data,&store_path,task_id,workflow_message,&llm_router).await {
         if let Ok((status,outcome))=crate::document_conversation::finish(&store_path,task_id,result) {
-            if status==TaskStatus::Completed&&outcome["runtime_metadata"].is_object()&&!incognito {
+            if status == TaskStatus::Completed
+                && !incognito
+                && (outcome["runtime_metadata"].is_object() || outcome["recipe_output_format"].is_string())
+            {
                 if let Some(ref memory)=short_term {
-                    let original=TaskStore::open(&store_path).and_then(|store|store.get(task_id)).ok().flatten().and_then(|task|task.initial_message).unwrap_or_else(||workflow_message.to_string());
+                    let original = if outcome["recipe_output_format"].is_string() {
+                        // Task metadata stores only a preview, which can omit the recipe inputs.
+                        workflow_message.to_owned()
+                    } else {
+                        TaskStore::open(&store_path)
+                            .and_then(|store| store.get(task_id))
+                            .ok()
+                            .flatten()
+                            .and_then(|task| task.initial_message)
+                            .unwrap_or_else(|| workflow_message.to_owned())
+                    };
                     memory.append(&session_id,"user",original).await;
                     memory.append(&session_id,"assistant",outcome["response"].as_str().unwrap_or_default().to_string()).await;
                 }
@@ -468,13 +539,6 @@ pub(crate) async fn run_message_via_llm(
         }
     };
     // NOTE: interpret_message is called below, after guardrail extraction, so it uses clean_message.
-    let task_snapshot = TaskStore::open(&store_path)
-        .ok()
-        .and_then(|s| s.get(task_id).ok().flatten());
-    let assigned_agent = task_snapshot
-        .as_ref()
-        .map(|t| t.assigned_agent.clone())
-        .unwrap_or_else(|| "conversation".to_string());
     let studio_initial_kanban_planning = code_studio_disk_task
         && assigned_agent.eq_ignore_ascii_case("studio_project_manager")
         && (crate::api_studio::studio_is_initial_backlog_planning_message(&message)
@@ -555,10 +619,6 @@ pub(crate) async fn run_message_via_llm(
         } else {
             assigned_agent.as_str()
         };
-    let is_subagent = task_snapshot
-        .as_ref()
-        .and_then(|t| t.parent_task_id)
-        .is_some();
     let router_task_type_early = if code_studio_disk_task && llm_router.primary_route_for_task_type("studio").is_some() {
         "studio".to_string()
     } else if preferred_task_type_override.as_deref()
@@ -637,7 +697,8 @@ pub(crate) async fn run_message_via_llm(
     // Whether this is an orchestrated subtask message (starts with "[Task]\n").
     // These messages must not pollute session goals, short-term history, or trigger full
     // memory context — they are internal planner artefacts, not real user messages.
-    let is_orchestrated_task_msg = clean_message.starts_with("[Task]\n");
+    let user_request = crate::consumer_workflow::user_text(clean_message);
+    let is_orchestrated_task_msg = user_request.starts_with("[Task]\n");
 
     // Anchor the CLEAN user goal (without guardrail prefix) in session state at task start.
     // Skip for orchestrated task messages — their [Task]\nObjective text is not a user goal.
@@ -672,26 +733,26 @@ pub(crate) async fn run_message_via_llm(
     let embedded_compact = embedded_primary_route && !code_studio_disk_task;
     // Code Studio tasks run on studio-projects/* disk roots: do not treat user prompts as
     // "small talk" or suppress tool-heavy LLM replies — that blocked write_file / TOOL lines.
-    let small_talk_intent = if code_studio_disk_task {
+    let small_talk_intent = if code_studio_disk_task || direct_tool.is_some() {
         None
     } else {
-        classify_small_talk_message(clean_message)
+        classify_small_talk_message(user_request)
     };
     // Never treat Code Studio disk tasks as « session recap » — injected prefixes can contain
     // words like « rappellent » (substring « rappel » used to trigger the recap fast path).
-    let session_recall_intent = if code_studio_disk_task {
+    let session_recall_intent = if code_studio_disk_task || incognito {
         None
     } else {
-        detect_session_recall_intent(clean_message)
+        detect_session_recall_intent(user_request)
     };
     tracing::debug!(
         ?session_recall_intent,
         "[RECALL_DEBUG] session_recall_intent"
     );
-    let is_small_talk_fast_lane = if code_studio_disk_task {
+    let is_small_talk_fast_lane = if code_studio_disk_task || direct_tool.is_some() {
         false
     } else {
-        small_talk_fast_lane(clean_message).is_some()
+        small_talk_fast_lane(user_request).is_some()
     };
     let is_session_recall = session_recall_intent.is_some();
     let mut memory_profile = if is_small_talk_fast_lane || is_session_recall {
@@ -975,25 +1036,7 @@ pub(crate) async fn run_message_via_llm(
         let (skills_part, skills_rule) = match &skill_registry {
             Some(reg) => {
                 let list = reg.for_agent(&assigned_agent).await;
-                if list.is_empty() {
-                    (String::new(), String::new())
-                } else {
-                    let skills_desc: Vec<String> = list
-                        .iter()
-                        .map(|s| format!("{} ({})", s.name, s.description))
-                        .collect();
-                    let names: Vec<String> = list.iter().map(|s| format!("{}: {}", s.name, s.description)).collect();
-                    let part = format!(
-                        " ; Skills (use skill name as tool): {}",
-                        skills_desc.join(", ")
-                    );
-                    let rule = format!(
-                        " INSTALLED SKILLS RULE: You have access to skills (extra capabilities). To see the list use TOOL: list_skills. To load full instructions for a skill use TOOL: read_skill <name> before invoking it by name. Currently installed: {}. Do NOT say they are not installed or suggest install_skill for them. Use bankr ONLY for balance/solde/wallet/portfolio/Base — never for weather, météo, or news (use web_search for those). For balance/solde/wallet/Base requests, if \"bankr\" is in the list, reply ONLY with TOOL: bankr <args> (e.g. TOOL: bankr portfolio 7d). Use the skill name as the tool name.\n\
-             ",
-                        names.join(", ")
-                    );
-                    (part, rule)
-                }
+                crate::skills::catalogue_prompt(&list)
             }
             None => (String::new(), String::new()),
         };
@@ -1958,7 +2001,7 @@ pub(crate) async fn run_message_via_llm(
         let mut chat_completion_repairs = 0u32;
         let mut chat_readback = crate::chat_contract::PostMutationRead::new(tool_disk_workspace_root.clone());
         let mut literal_file_task = if !code_studio_disk_task && !is_subagent
-            && assigned_agent == "conversation" && tools_executor_snapshot.is_some()
+            && matches!(assigned_agent.as_str(), "ask" | "conversation") && tools_executor_snapshot.is_some()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
             crate::direct_tool_task::LiteralFileTask::parse(clean_message)
@@ -2257,7 +2300,7 @@ pub(crate) async fn run_message_via_llm(
                         (!tools.is_empty()).then_some(tools)
                     })
             }else{None};
-            let mut native_tools=native_tools.or_else(||direct_tool.and_then(|name|tools_executor_snapshot.as_ref().and_then(|executor|crate::direct_tool_task::native_tools(&executor.policy,&assigned_agent,name))));
+            let mut native_tools=direct_tool.and_then(|name|tools_executor_snapshot.as_ref().and_then(|executor|crate::direct_tool_task::native_tools(&executor.policy,&assigned_agent,name))).or(native_tools);
             if stable_chat_prompt && scope_unchanged {
                 let discovered = run_outcome.checks.iter().rev()
                     .find(|check| check["kind"] == "native_catalogue_discovery")
@@ -2341,6 +2384,12 @@ pub(crate) async fn run_message_via_llm(
                 .or(recovered_model_route.as_ref())
                 .map(|route|(route.provider.clone(),route.model.clone()))
                 .or_else(||request.preferred_task_type.as_deref().and_then(|tt|llm_router.primary_route_for_task_type(tt)));
+            let startup = if code_studio_disk_task || selected_model_route.is_some() {
+                std::time::Duration::ZERO
+            } else {
+                crate::consumer_workflow::stream_startup(&llm_router, &bus, &store_path, task_id, planned_route.as_ref()).await
+            };
+            let first_chunk_timeout_secs = first_chunk_timeout_secs.saturating_add(startup.as_secs());
             insert_task_tracking_event(
                 &store_path, task_id, "llm_call_started",
                 serde_json::json!({
@@ -2382,7 +2431,7 @@ pub(crate) async fn run_message_via_llm(
             let router = llm_router.clone();
             let selected_route = selected_model_route.clone();
             let recovered_route = recovered_model_route.clone();
-            let turn_budget = std::time::Duration::from_secs(goal_tracker.as_ref().map(|goal|llm_timeout_secs.min(goal.goal.max_seconds.saturating_sub(goal.state.elapsed_ms/1000).max(1))).unwrap_or(llm_timeout_secs));
+            let turn_budget = std::time::Duration::from_secs(goal_tracker.as_ref().map(|goal|llm_timeout_secs.min(goal.goal.max_seconds.saturating_sub(goal.state.elapsed_ms/1000).max(1))).unwrap_or(llm_timeout_secs)).saturating_add(startup);
             let attempt_state = std::sync::Arc::new(std::sync::Mutex::new((serde_json::Value::Null, std::time::Instant::now())));
             let observer_state = attempt_state.clone();
             let observer_store = store_path.clone();
@@ -2404,7 +2453,7 @@ pub(crate) async fn run_message_via_llm(
                 if code_studio_disk_task {
                     router.complete_stream_bounded(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer).await
                 } else if let Some(route) = selected_route { router.complete_stream_for_entry(&request, &route, stream_tx).await }
-                else { router.complete_stream(&request, stream_tx).await }
+                else { router.complete_stream_with_startup(&request, stream_tx, startup).await }
             }));
             let mut accumulated = String::new();
             let mut visible_stream_bytes = 0usize;
@@ -2415,6 +2464,8 @@ pub(crate) async fn run_message_via_llm(
                     let state=attempt_state.lock().ok();
                     let route=state.as_ref().map(|state|format!("{} / {}",state.0["provider"].as_str().unwrap_or("inconnu"),state.0["model"].as_str().unwrap_or("inconnu"))).unwrap_or_else(||"fournisseur inconnu".into());
                     format!("provider_generation_failed: {route} : délai de génération dépassé après {} s. Vérifiez que le service répond et que la mémoire disponible suffit, puis reprenez cette tâche depuis son checkpoint. Les événements conservent les tentatives et les modèles appelés.",turn_budget.as_secs())
+                } else if !startup.is_zero() {
+                    format!("Ollama n’a pas répondu dans le délai de démarrage et de génération de {} s. Vérifiez le service et la mémoire disponible, puis réessayez.", turn_budget.as_secs())
                 } else {format!("LLM response timed out after {} seconds.",llm_timeout_secs)}
             };
             let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
@@ -2682,6 +2733,7 @@ pub(crate) async fn run_message_via_llm(
                             provider_parse_retry_count < 1
                         } else {
                             local_protocol_error && protocol_retry_count < 3
+                                && (code_studio_disk_task || !error_text.contains("Unadvertised Qwen function"))
                         };
                         if (code_studio_disk_task || durable_tool_task) && retry_allowed {
                             let failure_kind = if provider_parse_error { "provider_json_parse" } else { "native_tool_protocol" };
@@ -4383,19 +4435,7 @@ pub(crate) async fn run_message_via_llm(
                                 match &skill_registry {
                                     Some(reg) => {
                                         let list = reg.for_agent(invocation_role.as_deref().unwrap_or(&assigned_agent)).await;
-                                        let summary: Vec<String> = list
-                                            .iter()
-                                            .map(|s| format!("{}: {}", s.name, s.description))
-                                            .collect();
-                                        (
-                                            true,
-                                            format!(
-                                                "[list_skills] {} skill(s): {}",
-                                                list.len(),
-                                                summary.join(" ; ")
-                                            ),
-                                            None,
-                                        )
+                                        (true, crate::skills::search_catalogue(&list, &tool_args.join(" ")), None)
                                     }
                                     None => (
                                         false,
@@ -5548,7 +5588,7 @@ pub(crate) async fn run_message_via_llm(
     if !incognito && !is_small_talk_fast_lane && !is_orchestrated_task_msg {
         if let Some(ref st) = short_term {
             // Store the clean user message (without any guardrail prefix) so history is human-readable.
-            st.append(&session_id, "user", clean_message.to_string())
+            st.append(&session_id, "user", user_request.to_owned())
                 .await;
             let history_reply = if verified_read_for_history {
                 format!("[Exact file contents from the verified read, literal data]\n{reply_text}")

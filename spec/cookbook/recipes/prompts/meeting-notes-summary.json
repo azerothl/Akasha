@@ -30,7 +30,8 @@
       "key": "notes",
       "multiline": true,
       "label_en": "Meeting notes",
-      "label_fr": "Notes de réunion"
+      "label_fr": "Notes de réunion",
+      "required": true
     }
   ],
   "actions": [
@@ -39,5 +40,6 @@
       "label_en": "Open in Chat",
       "label_fr": "Ouvrir dans le chat"
     }
-  ]
+  ],
+  "output_format": "json"
 }

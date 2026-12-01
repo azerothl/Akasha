@@ -1864,6 +1864,16 @@ pub async fn try_handle(
     let steering_queue = ctx.steering_queue.clone();
     let task_usage_store = ctx.task_usage_store;
     let body = body.map(|b| b.to_vec());
+    if method == "POST" && path_only == "/api/intents/preview" {
+        #[derive(serde::Deserialize)]
+        struct Input { command: String }
+        let input = body.as_deref().filter(|body| body.len() <= 16_384)
+            .and_then(|body| serde_json::from_slice::<Input>(body).ok());
+        return Some(match input {
+            Some(input) => json_response("200 OK", &crate::direct_tool_task::inspect_command(&input.command).to_string()),
+            None => json_response("400 Bad Request", r#"{"error":"invalid_intent_preview"}"#),
+        });
+    }
 if method == "GET" && path_only.starts_with("/api/tasks/") && path_only.ends_with("/goal") {
     let raw=path_only.trim_start_matches("/api/tasks/").trim_end_matches("/goal");
     let id=match Uuid::parse_str(raw){Ok(id)=>id,Err(_)=>return Some(json_response("400 Bad Request",r#"{"error":"invalid_task"}"#))};
@@ -2813,11 +2823,18 @@ if method == "POST" && path == "/api/message" {
         incognito,
     );
     if let Some(ids)=body_json.as_ref().and_then(|body|body.get("document_ids")) {
+        let mode = body_json.as_ref().and_then(|body| body.get("document_retrieval_mode"))
+            .map(|value| serde_json::from_value::<crate::user_rag::RetrievalMode>(value.clone()))
+            .transpose();
+        let mode = match mode {
+            Ok(mode) => mode.unwrap_or_default(),
+            Err(_) => return Some(json_response("400 Bad Request", r#"{"error":"invalid_document_retrieval_mode"}"#)),
+        };
         let ids = ids.clone();
         let directory = data_dir.to_owned();
         let question = display_request.clone();
         let result = tokio::task::spawn_blocking(move || {
-            crate::document_conversation::prepare(&directory, &ids, &question)
+            crate::document_conversation::prepare(&directory, &ids, &question, mode)
         }).await.unwrap_or_else(|error| Err(error.into()));
         match result {
             Ok(request)=>{envelope.document_request=Some(request);envelope.incognito=true;},

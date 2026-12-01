@@ -12,6 +12,7 @@ const MANIFEST_FILENAME: &str = "index.json";
 const DOCUMENTS_DIR: &str = "documents";
 #[path = "document_search.rs"]
 mod document_search;
+pub(crate) use document_search::RetrievalMode;
 static MANIFEST_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub const INDEX_VERSION: u32 = 2;
 

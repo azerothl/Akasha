@@ -128,17 +128,6 @@ pub(crate) async fn execute_tool_call_impl(
     session_id: Option<&str>,
     approved_delivery_identity: Option<&str>,
 ) -> (bool, String, Option<String>) {
-    // The consumer package exposes only transports with a recipient-aware
-    // consent boundary. Shells and opaque connectors can bypass that boundary;
-    // they remain available in the separate developer distribution.
-    if cfg!(feature="consumer-beta") && !matches!(tool_name,
-        "read_file"|"search_files"|"file_search"|"grep"|"grep_content"|
-        "read_todos"|"write_todos"|"update_todo"|"merge_todos"|"web_search"|"web_fetch"|
-        "memory_search"|"memory_store"|"memory_delete"|"memory_update"|"memory_forget"|"memory_stats"|"memory_gc"|
-        "user_rag_search"|"notes_list"|"notes_read"|"notes_write"|"notes_search"|
-        "sessions_list"|"sessions_spawn"|"session_status"|"ask_user"|"list_tools"|"list_skills"|"read_skill"|"pdf"|"budget_status") {
-        return (false,"Ce connecteur avancé n’est pas disponible dans la bêta particuliers : son envoi de données ne dispose pas encore du contrôle de destinataire requis.".into(),None);
-    }
     let studio_project_id = store_path.and_then(|sp| TaskStore::open(sp).ok())
         .and_then(|store| store.lineage_root_studio_project_id(task_id).ok().flatten());
     let studio_ticket_workspace = studio_project_id.as_deref().and_then(|pid| {
@@ -150,6 +139,31 @@ pub(crate) async fn execute_tool_call_impl(
     let task_for_role = store_path
             .and_then(|sp| TaskStore::open(sp).ok())
             .and_then(|store| store.get(task_id).ok().flatten());
+    let local_calendar_intent = match (tool_name, args) {
+        ("calendar_query", [flag, payload]) if flag == "--local-intent" => {
+            use crate::calendar_intent::CalendarIntent;
+            let intended = task_for_role.as_ref().and_then(|task| task.initial_message.as_deref())
+                .and_then(CalendarIntent::parse);
+            let requested = serde_json::from_str::<CalendarIntent>(payload).ok();
+            if requested.is_some() && requested == intended {
+                requested
+            } else {
+                return (false, "[calendar_query] No matching local calendar intent".into(), None);
+            }
+        }
+        _ => None,
+    };
+    // The consumer package exposes only transports with a recipient-aware
+    // consent boundary. Shells and opaque connectors can bypass that boundary;
+    // they remain available in the separate developer distribution.
+    if cfg!(feature="consumer-beta") && local_calendar_intent.is_none() && !matches!(tool_name,
+        "read_file"|"search_files"|"file_search"|"grep"|"grep_content"|
+        "read_todos"|"write_todos"|"update_todo"|"merge_todos"|"web_search"|"web_fetch"|
+        "memory_search"|"memory_store"|"memory_delete"|"memory_update"|"memory_forget"|"memory_stats"|"memory_gc"|
+        "user_rag_search"|"notes_list"|"notes_read"|"notes_write"|"notes_search"|
+        "sessions_list"|"sessions_spawn"|"session_status"|"ask_user"|"list_tools"|"list_skills"|"read_skill"|"pdf"|"budget_status") {
+        return (false,"Ce connecteur avancé n’est pas disponible dans la bêta particuliers : son envoi de données ne dispose pas encore du contrôle de destinataire requis.".into(),None);
+    }
     if task_for_role.as_ref().is_some_and(|task| matches!(task.status,
         TaskStatus::Paused | TaskStatus::Cancelled | TaskStatus::Interrupted | TaskStatus::WaitingUserInput | TaskStatus::Failed)) {
         return (false, "[task] execution denied: task is stopped or waiting for input".into(), None);
@@ -1777,6 +1791,15 @@ pub(crate) async fn execute_tool_call_impl(
                     None,
                 );
             }
+            if let Some(intent) = local_calendar_intent {
+                let Some(path) = store_path else {
+                    return (false, "[calendar_query] store not available".into(), None);
+                };
+                return match intent.reply(path) {
+                    Ok(reply) => (true, reply, None),
+                    Err(error) => (false, error.to_string(), None),
+                };
+            }
             let from_s = args.first().map(String::as_str).unwrap_or("");
             let to_s = args.get(1).map(String::as_str).unwrap_or("");
             let account_id = args
@@ -1842,6 +1865,7 @@ pub(crate) async fn execute_tool_call_impl(
                         let id = Uuid::new_v4();
                         let uid = format!("akasha-{}", id);
                         let row = akasha_store::ExternalCalendarEvent {
+                            all_day: false,
                             id,
                             account_id,
                             uid,
