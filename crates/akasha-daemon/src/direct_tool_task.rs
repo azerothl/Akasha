@@ -146,6 +146,7 @@ pub(crate) enum LiteralFileTask {
     Search { path: String, query: String, french: bool },
     Calendar(crate::calendar_intent::CalendarIntent),
     MemoryStore { content: String, source: String },
+    Schedule { rrule: String, prompt: String, title: String },
     Preview(Box<Self>),
 }
 
@@ -181,6 +182,14 @@ impl LiteralFileTask {
                 return None;
             }
             Self::MemoryStore { content: content.to_owned(), source: source.to_owned() }
+        } else if !preview && command.to_ascii_lowercase().starts_with("use schedule_task with ") {
+            static SCHEDULE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+                r#"(?i)^Use schedule_task with `([^`]+)` as the exact scheduled prompt[.] Use RRULE (FREQ=[A-Za-z0-9=;,+-]+) and title ([^.!?\r\n]{1,120})[.]?$"#
+            ).expect("explicit literal schedule"));
+            let found = SCHEDULE.captures(command)?;
+            Self::Schedule {
+                rrule: found[2].to_owned(), prompt: found[1].to_owned(), title: found[3].trim().to_owned()
+            }
         } else if let Some(calendar) = crate::calendar_intent::CalendarIntent::parse(command) {
             Self::Calendar(calendar)
         } else {
@@ -206,6 +215,7 @@ impl LiteralFileTask {
             Self::Search { .. } => "literal_file_search",
             Self::Calendar(_) => "local_calendar_query",
             Self::MemoryStore { .. } => "literal_memory_store",
+            Self::Schedule { .. } => "literal_schedule",
             Self::Preview(_) => "literal_file_preview",
         }
     }
@@ -222,7 +232,7 @@ impl LiteralFileTask {
             Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
             Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
             Self::Calendar(calendar) => calendar.preview(),
-            Self::MemoryStore { .. } => return None,
+            Self::MemoryStore { .. } | Self::Schedule { .. } => return None,
             Self::Preview(_) => return None,
         })
     }
@@ -234,6 +244,7 @@ impl LiteralFileTask {
                 Some(("read_file".into(), vec![path.clone(), "--exact-utf8".into()]))
             }
             Self::MemoryStore { content, source } => Some(("memory_store".into(), vec![content.clone(), source.clone()])),
+            Self::Schedule { rrule, prompt, title } => Some(("schedule_task".into(), vec![rrule.clone(), prompt.clone(), "--title".into(), title.clone()])),
             Self::Calendar(calendar) => Some(("calendar_query".into(), vec![
                 "--local-intent".into(), serde_json::to_string(calendar).ok()?,
             ])),
@@ -261,7 +272,7 @@ impl LiteralFileTask {
             Self::Search { query, french, .. } => {
                 Ok(Some(search_lines(exact_read_body(result)?, query, *french)))
             }
-            Self::Calendar(_) | Self::MemoryStore { .. } => Ok(Some(result.to_owned())),
+            Self::Calendar(_) | Self::MemoryStore { .. } | Self::Schedule { .. } => Ok(Some(result.to_owned())),
             Self::Preview(_) => Ok(None),
         }
     }
@@ -326,6 +337,15 @@ fn exact_read_body(result: &str) -> Result<&str, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn explicit_schedule_preserves_complete_payload_and_denies_ask() {
+        let prompt = "Use schedule_task with `Say PLAN-PASS` as the exact scheduled prompt. Use RRULE FREQ=DAILY;BYHOUR=3;BYMINUTE=17 and title Qualification Polaris.";
+        let operation = LiteralFileTask::parse(prompt).unwrap();
+        let (_, arguments) = operation.call().unwrap();
+        assert_eq!(crate::scheduler::tool_arguments(&arguments).1, "Say PLAN-PASS");
+        assert!(ask_denial(prompt).is_some());
+        assert!(LiteralFileTask::parse(&format!("{prompt} Then list the schedules.")).is_none());
+    }
     #[test]
     fn memory_write_binds_content_and_source_without_exposing_a_preview() {
         let prompt = "Use memory_store with content `Archive tag ORBIT-9155.` and source `qualification`.";
