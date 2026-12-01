@@ -399,7 +399,10 @@ pub(crate) async fn run_message_via_llm(
     let workflow_message=crate::consumer_workflow::user_text(&message);
     if let Some(result)=crate::consumer_workflow::run(&bus,data,&store_path,task_id,workflow_message,&llm_router).await {
         if let Ok((status,outcome))=crate::document_conversation::finish(&store_path,task_id,result) {
-            if status==TaskStatus::Completed&&outcome["runtime_metadata"].is_object()&&!incognito {
+            if status == TaskStatus::Completed
+                && !incognito
+                && (outcome["runtime_metadata"].is_object() || outcome["recipe_output_format"].is_string())
+            {
                 if let Some(ref memory)=short_term {
                     let original=TaskStore::open(&store_path).and_then(|store|store.get(task_id)).ok().flatten().and_then(|task|task.initial_message).unwrap_or_else(||workflow_message.to_string());
                     memory.append(&session_id,"user",original).await;
