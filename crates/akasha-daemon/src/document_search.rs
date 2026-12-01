@@ -13,6 +13,7 @@ impl UserRagStore {
     fn passage_index(&self) -> Result<Connection> {
         let db = Connection::open(self.base_dir.join(INDEX_FILE))?;
         db.busy_timeout(Duration::from_secs(3))?;
+        db.pragma_update(None, "secure_delete", true)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS indexed_documents(
                 id TEXT PRIMARY KEY, revision TEXT NOT NULL, characters INTEGER NOT NULL,
@@ -23,17 +24,6 @@ impl UserRagStore {
                 tokenize='unicode61 remove_diacritics 2'
             );",
         )?;
-        let enabled: Option<i64> = db.query_row(
-            "SELECT v FROM searchable_passages_config WHERE k = 'secure-delete'",
-            [],
-            |row| row.get(0),
-        ).optional()?;
-        if enabled != Some(1) {
-            db.execute(
-                "INSERT INTO searchable_passages(searchable_passages, rank) VALUES('secure-delete', 1)",
-                [],
-            )?;
-        }
         Ok(db)
     }
 
@@ -43,8 +33,11 @@ impl UserRagStore {
         }
         let mut db = self.passage_index()?;
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM searchable_passages WHERE id = ?1", [id])?;
+        let deleted = tx.execute("DELETE FROM searchable_passages WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM indexed_documents WHERE id = ?1", [id])?;
+        if deleted > 0 {
+            rebuild_index(&tx)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -72,6 +65,7 @@ impl UserRagStore {
         let mut db = self.passage_index()?;
         let tx = db.transaction()?;
         let mut sizes = Vec::with_capacity(docs.len());
+        let mut removed_passages = false;
         for doc in &docs {
             let version = doc.indexed_at.as_deref().unwrap_or("legacy");
             let cached: Option<(usize, usize)> = tx.query_row(
@@ -84,7 +78,8 @@ impl UserRagStore {
             } else {
                 let passages = self.passages_for_document(doc)?;
                 let mut characters = 0;
-                tx.execute("DELETE FROM searchable_passages WHERE id = ?1", [&doc.id])?;
+                removed_passages |=
+                    tx.execute("DELETE FROM searchable_passages WHERE id = ?1", [&doc.id])? > 0;
                 {
                     let mut insert = tx.prepare(
                         "INSERT INTO searchable_passages(content, id, position, reference)
@@ -104,6 +99,9 @@ impl UserRagStore {
                 (characters, passages.len())
             };
             sizes.push(size);
+        }
+        if removed_passages {
+            rebuild_index(&tx)?;
         }
 
         let total_chars: usize = sizes.iter().map(|(characters, _)| characters).sum();
@@ -168,6 +166,16 @@ impl UserRagStore {
         let omitted = total_passages.saturating_sub(results.len());
         Ok((results, docs, omitted))
     }
+}
+
+fn rebuild_index(db: &Connection) -> rusqlite::Result<()> {
+    // Rebuild postings after deletion using the format shared with SQLCipher's
+    // SQLite 3.39, which predates the FTS5-specific secure-delete option.
+    db.execute(
+        "INSERT INTO searchable_passages(searchable_passages) VALUES ('rebuild')",
+        [],
+    )?;
+    Ok(())
 }
 
 fn read_passage(row: &Row<'_>) -> rusqlite::Result<RetrievedPassage> {
