@@ -364,3 +364,8 @@ qu’une métrique est indisponible. Le premier texte visible est relevé côté
 Les jetons lus dans le cache et le temps de traitement du prompt viennent du
 fournisseur quand il les renvoie. Interpréter le p95 par scénario avec le compte
 d’essais réussis, et examiner aussi les échecs et le nombre d’appels.
+
+Le relais du benchmark relève aussi les compteurs d’Ollama pour les deux
+binaires, y compris si le daemon de référence n’enregistre pas sa télémétrie.
+Son délai au premier fragment inclut le trajet via le relais et le délai
+d’acheminement du premier fragment de texte du fournisseur.

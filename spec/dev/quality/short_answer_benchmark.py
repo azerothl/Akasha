@@ -32,6 +32,28 @@ DISCOUNT = (
 REFERENCE_CASES = ("question", "calcul", "ambigu", "lecture", "plusieurs_etapes")
 CASES = (*REFERENCE_CASES, "recherche", "document_long", "plusieurs_tours", "action_ambigue")
 TERMINAL = {"completed", "failed", "cancelled", "paused", "interrupted", "waiting_user_input"}
+OLLAMA_TIMINGS = ("total_duration", "load_duration", "prompt_eval_duration", "eval_duration",
+                  "prompt_eval_count", "prompt_eval_cached_count", "eval_count")
+
+
+def observe_provider_frame(raw, call, started):
+    line = raw.strip()
+    if line.startswith(b"data:"):
+        line = line.removeprefix(b"data:").strip()
+    try:
+        frame = json.loads(line)
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(frame, dict):
+        return
+    for metric in OLLAMA_TIMINGS:
+        value = frame.get(metric)
+        if type(value) is int:
+            call["metrics"][metric] = value
+    message = frame.get("message") or {}
+    text = frame.get("response") or (message.get("content") if isinstance(message, dict) else None)
+    if isinstance(text, str) and text.strip() and "first_fragment_ms" not in call:
+        call["first_fragment_ms"] = round((time.monotonic() - started) * 1000, 1)
 
 
 @contextmanager
@@ -41,11 +63,15 @@ def count_generations(upstream, timeout):
     class Relay(BaseHTTPRequestHandler):
         def relay(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0"))) or None
+            call = None
             if self.command == "POST" and urlsplit(self.path).path in {
                 "/api/generate", "/api/chat", "/v1/chat/completions",
             }:
-                calls.append(self.path)
+                call = {"path": self.path, "metrics": {}}
+                calls.append(call)
             connection = HTTPConnection(upstream.hostname, upstream.port or 80, timeout=timeout + 5)
+            started = time.monotonic()
+            pending = b""
             try:
                 connection.request(self.command, self.path, body, {"Content-Type": "application/json"})
                 response = connection.getresponse()
@@ -56,6 +82,15 @@ def count_generations(upstream, timeout):
                 while chunk := response.read1(8192):
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    if call is not None:
+                        pieces = (pending + chunk).split(b"\n")
+                        pending = pieces.pop()
+                        for line in pieces:
+                            observe_provider_frame(line, call, started)
+                        if len(pending) > 1024 * 1024:
+                            pending = b""
+                if call is not None and pending:
+                    observe_provider_frame(pending, call, started)
             except (ConnectionError, TimeoutError):
                 self.close_connection = True
             finally:
@@ -228,7 +263,9 @@ def run_case(case, root, base, calls, timeout, index):
         error = str(exc)
     elapsed = elapsed if elapsed is not None else time.monotonic() - start
     # A timed-out workflow can already have performed some of its operations.
-    generation_requests = calls[previous:]
+    generation_requests = [
+        {**call, "metrics": call["metrics"].copy()} for call in calls[previous:]
+    ]
     event_error = None
     for task_id in task_ids:
         try:
@@ -257,7 +294,9 @@ def run_case(case, root, base, calls, timeout, index):
         "correct": (status == "completed" or (case in {"ambigu", "action_ambigue"} and status == "waiting_user_input"))
         and document_verified and len(task_ids) == len(initial_prompts) + 1 and bool(verify(answer, tools)),
         "latency_ms": round(elapsed * 1000, 1), "model_calls": len(generation_requests),
-        "generation_requests": generation_requests, "task_id": task_ids[-1] if task_ids else None, "prompt": prompt,
+        "generation_requests": [call["path"] for call in generation_requests],
+        "provider_performance": generation_requests,
+        "task_id": task_ids[-1] if task_ids else None, "prompt": prompt,
         "expected_fixture": marker if case in {"lecture", "plusieurs_etapes"} else None,
         "copy_matches": target.is_file() and target.read_bytes() == marker.encode() if case == "plusieurs_etapes" else None,
         "tool_events": tool_events,
