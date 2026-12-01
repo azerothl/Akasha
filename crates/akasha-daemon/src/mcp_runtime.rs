@@ -764,10 +764,25 @@ pub async fn tools_list() -> Result<Value, String> {
 }
 
 pub async fn tools_call(tool_name: &str, arguments: Value) -> Result<Value, String> {
+    call_operator_tool(None, tool_name, arguments).await
+}
+
+pub async fn tools_call_on(server: &str, tool_name: &str, arguments: Value) -> Result<Value, String> {
+    call_operator_tool(Some(server), tool_name, arguments).await
+}
+
+async fn call_operator_tool(
+    expected_server: Option<&str>,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
     let mut slot = cell().lock().await;
     let Some(state) = slot.as_mut() else {
         return Err("no stdio MCP server attached".to_string());
     };
+    if expected_server.is_some_and(|server| server != state.server.as_str()) {
+        return Err("MCP server changed; reconnect the configured server".into());
+    }
     let descriptor = discovered_tools()
         .into_iter()
         .find(|tool| tool.server == state.server && tool.tool == tool_name)

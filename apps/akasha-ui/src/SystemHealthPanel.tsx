@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNotifyOnMessage } from "./notifications/useNotifyOnMessage";
 import { PermissionsQueuePanel } from "./PermissionsQueuePanel";
+import { BrainPilotPanel } from "./components/BrainPilotPanel";
 
 type LocaleId = "fr" | "en";
 
@@ -446,6 +447,7 @@ export function SystemHealthPanel({ sessionId, fetchEndpoint, requestEndpoint, e
         expert={expert}
         detailsLabel={labels.detailsToggle}
       />
+      {expert && requestEndpoint && <BrainPilotPanel request={requestEndpoint} locale={locale} />}
       <HealthCard
         title={labels.terminalHeading}
         lines={terminalLines}

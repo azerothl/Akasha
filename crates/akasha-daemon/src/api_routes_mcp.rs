@@ -89,7 +89,15 @@ data: {}\n\n",
             return Some(json_response("400 Bad Request", r#"{"error":"missing_name"}"#));
         }
         let args = v.get("arguments").cloned().unwrap_or(serde_json::json!({}));
-        match crate::mcp_runtime::tools_call(tool, args).await {
+        let result = if let Some(server) = v.get("server") {
+            let Some(server) = server.as_str().filter(|name| !name.is_empty()) else {
+                return Some(json_response("400 Bad Request", r#"{"error":"invalid_server"}"#));
+            };
+            crate::mcp_runtime::tools_call_on(server, tool, args).await
+        } else {
+            crate::mcp_runtime::tools_call(tool, args).await
+        };
+        match result {
             Ok(j) => return Some(json_response("200 OK", &j.to_string())),
             Err(e) => {
                 return Some(json_response(

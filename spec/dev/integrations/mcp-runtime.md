@@ -35,6 +35,27 @@ Full HTTP/SSE client pooling and provider OAuth exchange remain stretch — see 
 
 ## UI
 
+### Pilote Akasha Brain
+
+Sous Windows, configurez le serveur `akasha_brain` dans `mcp.json` d'après le
+[scénario commun](https://github.com/azerothl/akasha-brain/blob/main/docs/mcp-host-pilot.md).
+Utilisez le profil Brain `--host-pilot`, un projet de confiance et un dossier de propositions indépendant.
+Dans `tools_policy.yaml`, activez explicitement le serveur et limitez les outils à ceux du pilote.
+
+```yaml
+mcp_servers:
+  akasha_brain:
+    enabled: true
+    allowed_tools: [project_inspect, project_prepare, project_status]
+```
+
+Ouvrez **Santé du système** en mode expert, puis **Akasha Brain**. Connectez Brain,
+préparez un changement et actualisez le statut avec son identifiant. Le diff et le
+verdict sont lisibles sur place. Ouvrez le chemin affiché dans **Proposition du
+projet** du bureau Brain pour examiner et approuver l'application. L'identifiant
+permet de reprendre la consultation après reconnexion. Pour désactiver le
+connecteur, passez `enabled` à `false` pour ce serveur.
+
 Desktop **System health** (expert): fetches `/api/mcp/status` + `/api/mcp/runtime`.
 
 ## Tests
