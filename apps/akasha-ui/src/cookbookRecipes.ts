@@ -31,6 +31,7 @@ export type RecipeVariable = {
   placeholder_en?: string;
   placeholder_fr?: string;
   multiline?: boolean;
+  required?: boolean;
 };
 
 export type RecipeAction = {
@@ -62,6 +63,7 @@ export type CookbookRecipe = {
     gpu_hint?: string;
   };
   prompt_template?: string;
+  output_format?: "json" | "text" | "markdown";
   variables?: RecipeVariable[];
   config_snippet?: { language: string; content: string };
   commands?: Array<{ label_en: string; label_fr: string; command: string }>;
@@ -130,7 +132,7 @@ export function difficultyLabel(d: CookbookRecipe["difficulty"], locale: "fr" | 
 }
 
 export function defaultVariableValues(recipe: CookbookRecipe): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const v of recipe.variables ?? []) {
     out[v.key] = v.default ?? "";
   }
@@ -138,12 +140,17 @@ export function defaultVariableValues(recipe: CookbookRecipe): Record<string, st
 }
 
 export function substitutePromptTemplate(template: string, values: Record<string, string>): string {
-  return template.replace(/\{(\w+)\}/g, (_, key: string) => values[key] ?? `{${key}}`);
+  return template.replace(/\{(\w+)\}/g, (_, key: string) => Object.prototype.hasOwnProperty.call(values, key) ? values[key] : `{${key}}`);
+}
+
+export function exportRecipe(recipe: CookbookRecipe): string {
+  return JSON.stringify(recipe, (_, value) => value === null ? undefined : value, 2);
 }
 
 export function buildRecipePrompt(recipe: CookbookRecipe, values: Record<string, string>): string | null {
   if (!recipe.prompt_template) return null;
-  return substitutePromptTemplate(recipe.prompt_template, values);
+  const prompt = substitutePromptTemplate(recipe.prompt_template, values);
+  return recipe.output_format ? `${prompt}\n\nOutput format: ${recipe.output_format}.` : prompt;
 }
 
 export function filterRecipeSummaries(

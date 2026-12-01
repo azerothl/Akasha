@@ -135,6 +135,7 @@ pub(crate) enum LiteralFileTask {
     Copy(VerifiedCopy),
     Read { path: String, french: bool },
     Search { path: String, query: String, french: bool },
+    Calendar(crate::calendar_intent::CalendarIntent),
     Preview(Box<Self>),
 }
 
@@ -159,6 +160,8 @@ impl LiteralFileTask {
                 path: literal_path(&found[2])?,
                 french: found[1].eq_ignore_ascii_case("lis"),
             }
+        } else if let Some(calendar) = crate::calendar_intent::CalendarIntent::parse(command) {
+            Self::Calendar(calendar)
         } else {
             let found = SEARCH.captures(command)?;
             let query = &found[2];
@@ -180,20 +183,25 @@ impl LiteralFileTask {
             Self::Copy(_) => "verified_file_copy",
             Self::Read { .. } => "literal_file_read",
             Self::Search { .. } => "literal_file_search",
+            Self::Calendar(_) => "local_calendar_query",
             Self::Preview(_) => "literal_file_preview",
         }
     }
 
     pub(crate) fn preview(&self) -> Option<String> {
         let Self::Preview(task) = self else { return None };
-        let intent = task.reason();
-        let result = match task.as_ref() {
+        Some(task.describe()?.to_string())
+    }
+
+    fn describe(&self) -> Option<serde_json::Value> {
+        let intent = self.reason();
+        Some(match self {
             Self::Copy(copy) => serde_json::json!({"intent": intent, "source": copy.source, "destination": copy.target}),
             Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
             Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
+            Self::Calendar(calendar) => calendar.preview(),
             Self::Preview(_) => return None,
-        };
-        Some(result.to_string())
+        })
     }
 
     pub(crate) fn call(&self) -> Option<(String, Vec<String>)> {
@@ -202,6 +210,9 @@ impl LiteralFileTask {
             Self::Read { path, .. } | Self::Search { path, .. } => {
                 Some(("read_file".into(), vec![path.clone(), "--exact-utf8".into()]))
             }
+            Self::Calendar(calendar) => Some(("calendar_query".into(), vec![
+                "--local-intent".into(), serde_json::to_string(calendar).ok()?,
+            ])),
             Self::Preview(_) => None,
         }
     }
@@ -226,8 +237,28 @@ impl LiteralFileTask {
             Self::Search { query, french, .. } => {
                 Ok(Some(search_lines(exact_read_body(result)?, query, *french)))
             }
+            Self::Calendar(_) => Ok(Some(result.to_owned())),
             Self::Preview(_) => Ok(None),
         }
+    }
+}
+
+pub(crate) fn inspect_command(command: &str) -> serde_json::Value {
+    use serde_json::json;
+    if let Some(parameters) = LiteralFileTask::parse(command).and_then(|task| task.describe()) {
+        return json!({"status": "matched", "route": "local", "parameters": parameters});
+    }
+    let normalized = command.trim().trim_end_matches(['?', '.', '!']).trim().to_lowercase();
+    let missing: &[&str] = match normalized.as_str() {
+        "lis" | "lis le fichier" | "read" | "read the file" => &["path"],
+        "cherche" | "recherche" | "search for" | "find" => &["query", "path"],
+        "mes rendez-vous" | "affiche mes rendez-vous" | "show my appointments" => &["period"],
+        _ => &[],
+    };
+    if missing.is_empty() {
+        json!({"status": "unrecognized"})
+    } else {
+        json!({"status": "missing_parameters", "missing": missing})
     }
 }
 
@@ -292,6 +323,21 @@ mod tests {
         assert!(LiteralFileTask::parse(&format!("{read} Puis copie le fichier.")).is_none());
         assert!(LiteralFileTask::parse(r#"Lis le fichier "notes.txt"."#).is_none());
         assert!(LiteralFileTask::parse(r#"Search for "" in "notes.txt"."#).is_none());
+    }
+
+    #[test]
+    fn intent_inspection_returns_only_parse_data_for_files_and_calendar() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("requested file.txt");
+        let preview = inspect_command(&format!("Read \"{}\".", path.display()));
+        assert_eq!(preview["status"], "matched");
+        assert_eq!(preview["parameters"]["path"], path.to_string_lossy().as_ref());
+        assert_eq!(inspect_command("Qu’ai-je demain ?")["parameters"]["period"], "tomorrow");
+        assert_eq!(inspect_command("show my appointments")["missing"][0], "period");
+        assert_eq!(inspect_command("cherche")["status"], "missing_parameters");
+        assert_eq!(inspect_command("Read something and send it.")["status"], "unrecognized");
+        assert!(!path.exists());
+        assert!(directory.path().read_dir().unwrap().next().is_none());
     }
 
     #[test]

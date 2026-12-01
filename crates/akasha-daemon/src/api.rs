@@ -1443,7 +1443,7 @@ pub const AVAILABLE_TOOLS: &[(&str, &str)] = &[
     ("list_tools", "list_tools [name] — current task capabilities: permissions, availability, argument schemas. Refresh after MCP or policy changes."),
     ("modules_list", "modules_list [id] — liste les modules applicatifs Akasha connus et leur état en cours, avec leur source, prérequis et étapes sûres d'installation/lancement. Outil de découverte en lecture seule ; n'installe et ne lance rien."),
     ("module_launch", "module_launch <id> — lance uniquement un module first-party déjà installé, en local sur son port répertorié, et retourne son URL. N'accepte aucune commande libre. À appeler quand l'utilisateur demande à ouvrir le module."),
-    ("list_skills", "list_skills — retourne la liste des skills installés (nom et description). Utiliser avant read_skill pour charger le détail d'un skill."),
+    ("list_skills", "list_skills [mots-clés] - recherche les compétences installées par nom ou description. read_skill charge les instructions."),
     ("search_skills_catalog", "search_skills_catalog <query> [max] — rechercher dans la galerie Akasha_skills (skills.json distant)"),
     ("read_skill", "read_skill <name> — charge le contenu (instructions, usage) du skill. À utiliser quand tu as besoin du détail d'un skill avant de l'invoquer par son nom."),
     ("github_repo_info", "github_repo_info <owner> <repo> — métadonnées GitHub (stars, langue, licence, activité)"),
@@ -5098,6 +5098,7 @@ pub async fn handle_api(
         Some(query_str),
         body.as_deref(),
         &llm_router,
+        &data_dir,
     )
     .await
     {

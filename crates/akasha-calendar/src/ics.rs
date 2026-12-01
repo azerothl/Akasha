@@ -19,6 +19,7 @@ pub struct IcsEvent {
     pub location: Option<String>,
     pub dtstart: DateTime<Utc>,
     pub dtend: Option<DateTime<Utc>>,
+    pub all_day: bool,
     pub rrule: Option<String>,
 }
 
@@ -30,6 +31,7 @@ struct PartialEvent {
     location: Option<String>,
     dtstart: Option<DateTime<Utc>>,
     dtend: Option<DateTime<Utc>>,
+    all_day: bool,
     rrule: Option<String>,
 }
 
@@ -51,6 +53,7 @@ impl PartialEvent {
             location: self.location,
             dtstart,
             dtend: self.dtend,
+            all_day: self.all_day,
             rrule: self.rrule,
         })
     }
@@ -122,7 +125,10 @@ pub fn parse_ics(input: &str) -> Result<Vec<IcsEvent>, IcsError> {
             "SUMMARY" => p.summary = val,
             "DESCRIPTION" => p.description = Some(val),
             "LOCATION" => p.location = Some(val),
-            "DTSTART" => p.dtstart = Some(parse_ics_datetime(&val)?),
+            "DTSTART" => {
+                p.dtstart = Some(parse_ics_datetime(&val)?);
+                p.all_day = val.len() == 8;
+            }
             "DTEND" => p.dtend = Some(parse_ics_datetime(&val)?),
             "RRULE" => p.rrule = Some(val),
             _ => {}
@@ -131,8 +137,8 @@ pub fn parse_ics(input: &str) -> Result<Vec<IcsEvent>, IcsError> {
     Ok(events)
 }
 
-fn format_ics_dt(dt: DateTime<Utc>) -> String {
-    dt.format("%Y%m%dT%H%M%SZ").to_string()
+fn format_ics_dt(dt: DateTime<Utc>, all_day: bool) -> String {
+    dt.format(if all_day { "%Y%m%d" } else { "%Y%m%dT%H%M%SZ" }).to_string()
 }
 
 fn escape_ics(s: &str) -> String {
@@ -151,12 +157,12 @@ pub fn serialize_ics(events: &[IcsEvent], prodid: &str) -> String {
         out.push_str("BEGIN:VEVENT\r\n");
         out.push_str("UID:");
         out.push_str(&escape_ics(&ev.uid));
-        out.push_str("\r\nDTSTART:");
-        out.push_str(&format_ics_dt(ev.dtstart));
+        out.push_str(if ev.all_day { "\r\nDTSTART;VALUE=DATE:" } else { "\r\nDTSTART:" });
+        out.push_str(&format_ics_dt(ev.dtstart, ev.all_day));
         out.push_str("\r\n");
         if let Some(end) = ev.dtend {
-            out.push_str("DTEND:");
-            out.push_str(&format_ics_dt(end));
+            out.push_str(if ev.all_day { "DTEND;VALUE=DATE:" } else { "DTEND:" });
+            out.push_str(&format_ics_dt(end, ev.all_day));
             out.push_str("\r\n");
         }
         out.push_str("SUMMARY:");

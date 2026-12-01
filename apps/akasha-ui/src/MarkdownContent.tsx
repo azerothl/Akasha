@@ -198,7 +198,7 @@ function MarkdownDataImage({ src, alt }: { src: string; alt: string }) {
   );
 }
 
-type MarkdownContentProps = { children?: string; className?: string; onPathClick?: (path: string, openFolder?: boolean) => void };
+type MarkdownContentProps = { allowEmbeddedMedia?: boolean; children?: string; className?: string; onPathClick?: (path: string, openFolder?: boolean) => void };
 
 /** Server-side HTML for research export / preview windows (same pipeline as chat markdown). */
 export function renderMarkdownStaticHtml(children: string): string {
@@ -230,7 +230,7 @@ export function renderMarkdownStaticHtml(children: string): string {
 }
 
 /** Lazy-loaded markdown renderer to reduce initial bundle (react-markdown + remark-gfm in separate chunk). */
-export default function MarkdownContent({ children = "", className, onPathClick }: MarkdownContentProps) {
+export default function MarkdownContent({ children = "", className, onPathClick, allowEmbeddedMedia = true }: MarkdownContentProps) {
   const { t } = useI18n();
   const processed = preprocessDataUrlAudio(preprocessDataUrlImages(children));
   const pretty = autoFormatLongUnstructuredPlainText(processed);
@@ -242,6 +242,7 @@ export default function MarkdownContent({ children = "", className, onPathClick 
         urlTransform={markdownUrlTransform}
         components={{
           img: ({ src, alt, ...props }) => {
+            if (!allowEmbeddedMedia) return alt ?? null;
             if (!src || src.trim() === "") return null;
             // Reject data: URLs that don't match a safe image pattern to prevent XSS.
             if (src.startsWith("data:") && !SAFE_DATA_IMAGE_RE.test(src)) {
@@ -253,6 +254,7 @@ export default function MarkdownContent({ children = "", className, onPathClick 
             return <img src={src} alt={alt ?? ""} className="markdown-data-image markdown-data-image-remote" {...props} />;
           },
           audio: ({ src, ...props }) => {
+            if (!allowEmbeddedMedia) return null;
             if (!src || src.trim() === "") return null;
             // Only allow safe data:audio/* or https sources.
             if (src.startsWith("data:") && !SAFE_DATA_AUDIO_RE.test(src)) return null;

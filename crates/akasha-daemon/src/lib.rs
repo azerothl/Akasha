@@ -50,6 +50,7 @@ pub mod api_routes_channels;
 pub mod api_routes_ops;
 pub mod api_routes_calendar;
 pub mod calendar_oauth;
+mod calendar_intent;
 pub mod api_tool_parser;
 pub mod api_tool_dispatch;
 pub mod api_llm_loop;

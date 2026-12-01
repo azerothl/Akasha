@@ -7,6 +7,7 @@ import {
   categoryLabel,
   defaultVariableValues,
   filterRecipeSummaries,
+  exportRecipe,
   substitutePromptTemplate,
   type CookbookRecipe,
   type RecipeSummary,
@@ -42,6 +43,16 @@ describe("cookbookRecipes", () => {
       }),
     );
     expect(prompt).toBe("Do something");
+  });
+
+  it("exports the template and format without filled private values", () => {
+    const recipe = extractDeadlines as CookbookRecipe;
+    const values = { source: "secret line one\nsecret line two", reference_date: "" };
+    expect(buildRecipePrompt(recipe, values)).toContain(values.source);
+    const shared = exportRecipe(recipe);
+    expect(shared).not.toContain("secret line");
+    expect(JSON.parse(shared).prompt_template).toContain("{source}");
+    expect(JSON.parse(shared).output_format).toBe("json");
   });
 
   it("filters summaries by category and search", () => {

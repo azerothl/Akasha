@@ -30,7 +30,8 @@
       "key": "source",
       "multiline": true,
       "label_en": "Source text",
-      "label_fr": "Texte source"
+      "label_fr": "Texte source",
+      "required": true
     },
     {
       "key": "reference_date",
@@ -44,5 +45,6 @@
       "label_en": "Open in Chat",
       "label_fr": "Ouvrir dans le chat"
     }
-  ]
+  ],
+  "output_format": "json"
 }

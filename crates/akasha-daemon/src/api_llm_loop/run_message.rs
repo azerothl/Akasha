@@ -975,25 +975,7 @@ pub(crate) async fn run_message_via_llm(
         let (skills_part, skills_rule) = match &skill_registry {
             Some(reg) => {
                 let list = reg.for_agent(&assigned_agent).await;
-                if list.is_empty() {
-                    (String::new(), String::new())
-                } else {
-                    let skills_desc: Vec<String> = list
-                        .iter()
-                        .map(|s| format!("{} ({})", s.name, s.description))
-                        .collect();
-                    let names: Vec<String> = list.iter().map(|s| format!("{}: {}", s.name, s.description)).collect();
-                    let part = format!(
-                        " ; Skills (use skill name as tool): {}",
-                        skills_desc.join(", ")
-                    );
-                    let rule = format!(
-                        " INSTALLED SKILLS RULE: You have access to skills (extra capabilities). To see the list use TOOL: list_skills. To load full instructions for a skill use TOOL: read_skill <name> before invoking it by name. Currently installed: {}. Do NOT say they are not installed or suggest install_skill for them. Use bankr ONLY for balance/solde/wallet/portfolio/Base — never for weather, météo, or news (use web_search for those). For balance/solde/wallet/Base requests, if \"bankr\" is in the list, reply ONLY with TOOL: bankr <args> (e.g. TOOL: bankr portfolio 7d). Use the skill name as the tool name.\n\
-             ",
-                        names.join(", ")
-                    );
-                    (part, rule)
-                }
+                crate::skills::catalogue_prompt(&list)
             }
             None => (String::new(), String::new()),
         };
@@ -4383,19 +4365,7 @@ pub(crate) async fn run_message_via_llm(
                                 match &skill_registry {
                                     Some(reg) => {
                                         let list = reg.for_agent(invocation_role.as_deref().unwrap_or(&assigned_agent)).await;
-                                        let summary: Vec<String> = list
-                                            .iter()
-                                            .map(|s| format!("{}: {}", s.name, s.description))
-                                            .collect();
-                                        (
-                                            true,
-                                            format!(
-                                                "[list_skills] {} skill(s): {}",
-                                                list.len(),
-                                                summary.join(" ; ")
-                                            ),
-                                            None,
-                                        )
+                                        (true, crate::skills::search_catalogue(&list, &tool_args.join(" ")), None)
                                     }
                                     None => (
                                         false,

@@ -30,13 +30,15 @@
       "key": "document_a",
       "multiline": true,
       "label_en": "Document A excerpt",
-      "label_fr": "Extrait du document A"
+      "label_fr": "Extrait du document A",
+      "required": true
     },
     {
       "key": "document_b",
       "multiline": true,
       "label_en": "Document B excerpt",
-      "label_fr": "Extrait du document B"
+      "label_fr": "Extrait du document B",
+      "required": true
     }
   ],
   "actions": [
@@ -45,5 +47,6 @@
       "label_en": "Open in Chat",
       "label_fr": "Ouvrir dans le chat"
     }
-  ]
+  ],
+  "output_format": "json"
 }

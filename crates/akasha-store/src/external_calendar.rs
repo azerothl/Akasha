@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS external_calendar_events (
     source TEXT NOT NULL DEFAULT 'ics_import',
     synced_at TEXT,
     deleted INTEGER NOT NULL DEFAULT 0,
+    all_day INTEGER NOT NULL DEFAULT 0,
     UNIQUE(account_id, uid)
 );
 CREATE INDEX IF NOT EXISTS idx_ext_cal_account_start ON external_calendar_events(account_id, dtstart);
@@ -76,6 +77,8 @@ pub struct ExternalCalendarEvent {
     pub source: String,
     pub synced_at: Option<DateTime<Utc>>,
     pub deleted: bool,
+    #[serde(default)]
+    pub all_day: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +124,10 @@ impl ExternalCalendarStore {
         );
         let _ = conn.execute(
             "ALTER TABLE caldav_accounts ADD COLUMN auth_method TEXT NOT NULL DEFAULT 'app_password'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE external_calendar_events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(Self { conn })
@@ -209,7 +216,7 @@ impl ExternalCalendarStore {
         let to_s = to.to_rfc3339();
         if let Some(aid) = account_id {
             let mut stmt = self.conn.prepare(
-                "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted
+                "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted, all_day
                  FROM external_calendar_events
                  WHERE deleted = 0 AND account_id = ?3 AND dtstart <= ?2 AND (dtend IS NULL OR dtend >= ?1)
                  ORDER BY dtstart",
@@ -218,7 +225,7 @@ impl ExternalCalendarStore {
             return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted
+            "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted, all_day
              FROM external_calendar_events
              WHERE deleted = 0 AND dtstart <= ?2 AND (dtend IS NULL OR dtend >= ?1)
              ORDER BY dtstart",
@@ -229,7 +236,7 @@ impl ExternalCalendarStore {
 
     pub fn get_event(&self, id: Uuid) -> anyhow::Result<Option<ExternalCalendarEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted
+            "SELECT id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted, all_day
              FROM external_calendar_events WHERE id = ?1",
         )?;
         let mut rows = stmt.query(params![id.to_string()])?;
@@ -241,14 +248,14 @@ impl ExternalCalendarStore {
 
     pub fn upsert_event(&self, e: &ExternalCalendarEvent) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT INTO external_calendar_events (id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+            "INSERT INTO external_calendar_events (id, account_id, uid, href, etag, summary, description, location, dtstart, dtend, timezone, rrule, exdates_json, source, synced_at, deleted, all_day)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
              ON CONFLICT(account_id, uid) DO UPDATE SET
                href=excluded.href, etag=excluded.etag, summary=excluded.summary,
                description=excluded.description, location=excluded.location,
                dtstart=excluded.dtstart, dtend=excluded.dtend, timezone=excluded.timezone,
                rrule=excluded.rrule, exdates_json=excluded.exdates_json, source=excluded.source,
-               synced_at=excluded.synced_at, deleted=excluded.deleted",
+               synced_at=excluded.synced_at, deleted=excluded.deleted, all_day=excluded.all_day",
             params![
                 e.id.to_string(),
                 e.account_id.to_string(),
@@ -266,6 +273,7 @@ impl ExternalCalendarStore {
                 e.source,
                 e.synced_at.map(|t| t.to_rfc3339()),
                 e.deleted as i32,
+                e.all_day,
             ],
         )?;
         Ok(())
@@ -391,6 +399,7 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalCalendarEve
             .get::<_, Option<String>>(14)?
             .and_then(|s| parse_ts(&s).ok()),
         deleted: row.get::<_, i32>(15)? != 0,
+        all_day: row.get(16)?,
     })
 }
 
@@ -451,6 +460,7 @@ mod tests {
             source: "ics_import".into(),
             synced_at: None,
             deleted: false,
+            all_day: false,
         };
         store.upsert_event(&event).expect("upsert");
 
@@ -494,6 +504,7 @@ mod tests {
                 source: "local".into(),
                 synced_at: None,
                 deleted: false,
+                all_day: false,
             })
             .expect("upsert");
         assert!(store.soft_delete_event(id).expect("delete"));

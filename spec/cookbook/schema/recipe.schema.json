@@ -25,6 +25,7 @@
     },
     "prerequisites": { "$ref": "#/$defs/prerequisites" },
     "prompt_template": { "type": "string" },
+    "output_format": { "type": "string", "enum": ["json", "text", "markdown"] },
     "variables": {
       "type": "array",
       "items": {
@@ -37,7 +38,8 @@
           "default": { "type": "string" },
           "placeholder_en": { "type": "string" },
           "placeholder_fr": { "type": "string" },
-          "multiline": { "type": "boolean" }
+          "multiline": { "type": "boolean" },
+          "required": { "type": "boolean" }
         }
       }
     },
