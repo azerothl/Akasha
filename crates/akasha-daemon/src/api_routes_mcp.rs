@@ -76,6 +76,27 @@ data: {}\n\n",
             }
         }
     }
+    if method == "POST" && path_only == "/api/mcp/runtime/brain/status" {
+        use serde_json::json;
+        let id = body
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+            .and_then(|value| uuid::Uuid::parse_str(value["proposal_id"].as_str()?).ok());
+        let Some(id) = id else {
+            return Some(json_response("400 Bad Request", r#"{"error":"invalid_proposal_id"}"#));
+        };
+        let response = crate::mcp_runtime::tools_call_on(
+            Some(crate::mcp_runtime::BRAIN_PILOT_SERVER),
+            "project_status",
+            json!({"proposal_id": id}),
+        ).await;
+        return Some(match response {
+            Ok(envelope) => json_response("200 OK", &envelope.to_string()),
+            Err(detail) => json_response(
+                "503 Service Unavailable",
+                &json!({"error":"brain_unavailable","detail":detail}).to_string(),
+            ),
+        });
+    }
     if method == "POST" && path_only == "/api/mcp/runtime/tools/call" {
         let Some(b) = body.as_deref() else {
             return Some(json_response("400 Bad Request", r#"{"error":"body_required"}"#));
