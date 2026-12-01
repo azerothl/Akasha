@@ -35,7 +35,7 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         // transaction protocol belongs to registered project tasks only.
         if let Some(properties) = schema["properties"].as_object_mut() { properties.remove("expected_version"); }
         let description = if name == "list_tools" {
-            "Discover MCP tools: argv [\"mcp\"] lists permitted tools, [\"mcp:search terms\"] filters them, and [\"mcp_server_tool\"] loads one schema.".into()
+            "Discover MCP tools: argv [] lists permitted tools, [\"search terms\"] filters them, and [\"mcp_server_tool\"] loads one schema.".into()
         } else {
             format!("Execute {name} with the current permissions. Wait for the result before answering.")
         };

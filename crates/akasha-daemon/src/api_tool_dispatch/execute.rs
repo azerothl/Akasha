@@ -294,9 +294,12 @@ pub(crate) async fn execute_tool_call_impl(
         "list_tools" => {
             let Some(role) = assigned_agent_for_task.as_deref() else { return (false, "[list_tools] task role unavailable".into(), None); };
             if !is_studio_workspace && role == "conversation" {
-                if let Some(query) = args.first().filter(|query| {
-                    *query == "mcp" || query.starts_with("mcp:") || query.starts_with("mcp_")
-                }) {
+                let query = args.first().map_or("", |query| query.trim());
+                let explicitly_mcp = query == "mcp"
+                    || query.starts_with("mcp:")
+                    || crate::mcp_runtime::parse_mcp_tool_name(query).is_some();
+                let builtin = crate::api::AVAILABLE_TOOLS.iter().any(|(name, _)| *name == query);
+                if explicitly_mcp || (!builtin && crate::mcp_runtime::has_chat_tools(&executor.policy, role)) {
                     return match crate::mcp_runtime::chat_discovery(&executor.policy, role, query) {
                         Ok(value) => (true, value.to_string(), None),
                         Err(error) => (false, error, None),

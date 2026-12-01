@@ -111,7 +111,7 @@ fn discover_chat_tools(
     query: &str,
 ) -> Result<Value, String> {
     let allowed = |tool: &&DiscoveredTool| chat_tool_allowed(policy, role, tool);
-    if query.starts_with("mcp_") {
+    if parse_mcp_tool_name(query).is_some() {
         let tool = tools.iter().filter(allowed).find(|tool| tool.name == query)
             .ok_or("MCP tool unavailable under the current policy")?;
         let value = serde_json::to_value(tool).map_err(|error| error.to_string())?;
@@ -121,7 +121,8 @@ fn discover_chat_tools(
         return Ok(value);
     }
 
-    let terms = query.strip_prefix("mcp:").unwrap_or("").trim().to_lowercase();
+    let terms = if query == "mcp" { "" } else { query.strip_prefix("mcp:").unwrap_or(query) }
+        .trim().to_lowercase();
     let terms: Vec<_> = terms.split_whitespace().take(8).collect();
     let mut matched: Vec<_> = tools.iter().filter(allowed).filter(|tool| {
         if terms.is_empty() {
@@ -842,6 +843,7 @@ mod native_catalogue_regressions {
         let small = discover_chat_tools(&tools[..3], &policy, "conversation", "mcp").unwrap();
         assert_eq!(small["total"], 3);
         let listed = discover_chat_tools(&tools, &policy, "conversation", "mcp").unwrap();
+        assert_eq!(discover_chat_tools(&tools, &policy, "conversation", "").unwrap(), listed);
         assert_eq!(listed["total"], 60);
         assert_eq!(listed["tools"].as_array().unwrap().len(), 24);
         assert_eq!(listed["tools"][0]["name"], "mcp_fixture_lookup_00");
@@ -849,6 +851,7 @@ mod native_catalogue_regressions {
         assert!(listed.to_string().len() * 10 < serde_json::to_string(&tools).unwrap().len());
         let filtered = discover_chat_tools(&tools, &policy, "conversation", "mcp:lookup 42").unwrap();
         assert_eq!(filtered["total"], 1);
+        assert_eq!(discover_chat_tools(&tools, &policy, "conversation", "lookup 42").unwrap(), filtered);
         let exact = discover_chat_tools(&tools, &policy, "conversation", "mcp_fixture_lookup_42").unwrap();
         assert_eq!(exact["input_schema"]["type"], "object");
         assert!(discover_chat_tools(&tools, &policy, "ask", "mcp_fixture_lookup_42").is_err());
