@@ -58,7 +58,15 @@ pub(crate) fn resolve<'a>(message: &str, turns: &'a [ConversationTurn]) -> Optio
     static REMEMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r"(?m)^\s*(?P<key>(?i:remember|retiens|garde|note)\s+[^\n.!?]{4,150}?)\s+(?P<value>[A-Z][A-Z0-9]{1,23}-[0-9]{2,16})\b"
     ).unwrap());
-    let (kind, requested) = subject(words(message.split('?').next().unwrap_or_default()))?;
+    let question = crate::consumer_workflow::user_text(message)
+        .split('?').next().unwrap_or_default().to_lowercase().replace('’', "'");
+    let question = question
+        .replace("que je t'ai donné", "")
+        .replace("que je t'ai donne", "")
+        .replace("au début de cette conversation", "")
+        .replace("au début de cette discussion", "")
+        .replace("at the start of this conversation", "");
+    let (kind, requested) = subject(words(&question))?;
     let mut subjects = BTreeSet::new();
     let mut values = BTreeMap::new();
     for turn in turns.iter().filter(|turn| turn.role == "user") {
@@ -162,6 +170,10 @@ mod tests {
         let a = reopened.get_turns("a").await;
         let b = reopened.get_turns("b").await;
         assert_eq!(resolve("Quel est le code en vigueur du dossier courant ?", &a), Some("LUCIOLE-492"));
+        assert_eq!(
+            resolve("Quel est le code du dossier courant que je t’ai donné au début de cette conversation ?",
+                &a[..1]), Some("LUCIOLE-391")
+        );
         assert_eq!(resolve("After the restart, what is the passphrase for this specific conversation?", &b), Some("PINE-674"));
         assert_eq!(resolve("Quel est le code en vigueur du dossier courant ?", &b), None);
         assert!(resolve("List a deployment label?", &[turn("The deployment label is FIR-6891.")]).is_none());

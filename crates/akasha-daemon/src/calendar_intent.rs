@@ -134,7 +134,6 @@ impl CalendarIntent {
                 account_id,
             )?
             .into_iter()
-            .filter(|event| event.rrule.as_ref().is_none_or(|rule| rule.trim().is_empty()))
             .filter_map(|event| {
                 let (start, end) = if event.all_day {
                     let date = event.dtstart.date_naive();
@@ -363,6 +362,9 @@ mod tests {
         let reply = tomorrow.reply_in_zone(&path, now, Utc).unwrap();
         assert!(reply.contains("Recurring occurrences are not calculated here"));
         assert!(!reply.contains("No appointments"));
+        let today = CalendarIntent::parse("Show my appointments today").unwrap();
+        let initial_day = today.reply_in_zone(&path, start, Utc).unwrap();
+        assert!(initial_day.contains("Daily review") && initial_day.contains("Recurring occurrences"));
         assert!(!store.has_recurring_series_before(now, Some(uuid::Uuid::new_v4())).unwrap());
     }
 
