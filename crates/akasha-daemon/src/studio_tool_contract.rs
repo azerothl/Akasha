@@ -497,6 +497,25 @@ pub(crate) fn decode(text: &str) -> Result<Decoded, String> {
             vec![arg.url]
             }
         }
+        "list_skills" if envelope.arguments.get("argv").is_none() => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Search { query: Option<String> }
+            let input: Search = serde_json::from_value(envelope.arguments.clone())
+                .map_err(|_| "list_skills accepts an optional query")?;
+            input.query.into_iter().collect()
+        }
+        "read_skill" if envelope.arguments.get("argv").is_none() => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Read { name: String, resource: Option<String> }
+            let input: Read = serde_json::from_value(envelope.arguments.clone())
+                .map_err(|_| "read_skill requires the skill name")?;
+            if input.name.trim().is_empty() {
+                return Err("read_skill requires the skill name".into());
+            }
+            std::iter::once(input.name).chain(input.resource).collect()
+        }
         _ => {
             let arg: Argv = serde_json::from_value(envelope.arguments.clone())
                 .map_err(|_| "this tool requires {argv:[string,...]}")?;
@@ -524,6 +543,15 @@ pub(crate) fn decode(text: &str) -> Result<Decoded, String> {
 #[cfg(test)]
 mod read_window_tests {
     use super::*;
+
+    #[test]
+    fn decodes_native_skill_search_and_activation() {
+        let search = decode(&json!({"schema_version":1,"tool":"list_skills","arguments":{"query":"astronomic inventory"}}).to_string()).unwrap();
+        assert_eq!(search.argv, ["astronomic inventory"]);
+        let read = decode(&json!({"schema_version":1,"tool":"read_skill","arguments":{"name":"stellar-audit"}}).to_string()).unwrap();
+        assert_eq!(read.argv, ["stellar-audit"]);
+        assert!(decode(&json!({"schema_version":1,"tool":"read_skill","arguments":{}}).to_string()).is_err());
+    }
 
     #[test]
     fn project_manager_delegation_is_a_typed_native_call() {
@@ -630,12 +658,19 @@ pub(crate) fn supports_typed(tool: &str) -> bool {
             | "merge_todos"
             | "read_todos"
             | "update_todo"
-            | "list_skills"
-            | "read_skill"
     )
 }
 
 pub(crate) fn argument_schema(tool: &str) -> Value {
+    if tool == "list_skills" {
+        return json!({"type":"object","additionalProperties":false,
+            "properties":{"query":{"type":"string","description":"Search keywords for the skill name or description. Omit to list permitted skills."}}});
+    }
+    if tool == "read_skill" {
+        return json!({"type":"object","additionalProperties":false,"required":["name"],
+            "properties":{"name":{"type":"string","minLength":1,"description":"Exact registered skill name."},
+            "resource":{"type":"string","description":"Optional relative resource path inside this skill."}}});
+    }
     if tool == "schedule_task" {return json!({"type":"object","additionalProperties":false,"required":["rrule","prompt"],"properties":{"rrule":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1,"description":"Exact message to execute later; preserve its complete literal text."},"title":{"type":"string"}}});}
     if tool == "cancel_scheduled_task" {return json!({"type":"object","additionalProperties":false,"required":["schedule_id"],"properties":{"schedule_id":{"type":"string","format":"uuid"}}});}
     if tool == "web_search" {

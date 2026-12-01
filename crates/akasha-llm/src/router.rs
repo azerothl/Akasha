@@ -356,6 +356,32 @@ impl LLMRouter {
             .and_then(|c| c.base_url.clone()).filter(|url|!url.trim().is_empty())
     }
 
+    /// Report a cold local Ollama model using only server status metadata.
+    pub async fn ollama_model_is_cold(&self, provider: &str, model: &str) -> bool {
+        if provider != "ollama" || model.is_empty() || model.ends_with(":cloud") {
+            return false;
+        }
+        let Some(endpoint) = self.ollama_base_url() else { return false };
+        let Ok(url) = reqwest::Url::parse(&endpoint) else { return false };
+        if !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1")) {
+            return false;
+        }
+        let probe = async {
+            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
+            let mut response = client.get(format!("{}/api/ps", endpoint.trim_end_matches('/')))
+                .send().await.ok()?.error_for_status().ok()?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > 1024 * 1024 { return None; }
+                bytes.extend_from_slice(&chunk);
+            }
+            let metadata: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let entries = metadata["models"].as_array()?;
+            Some(ollama_model_missing(entries, model))
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(300), probe).await.ok().flatten().unwrap_or(false)
+    }
+
     /// Returns true when the primary provider for `task_type` is Ollama.
     /// Used to inflate per-operation timeouts and account for Ollama model loading time.
     pub fn is_ollama_primary(&self, task_type: &str) -> bool {
@@ -803,6 +829,17 @@ impl LLMRouter {
         request: &CompletionRequest,
         chunk_tx: std::sync::mpsc::Sender<String>,
     ) -> Result<CompletionResponse, String> {
+        self.complete_stream_with_startup(request, chunk_tx, std::time::Duration::ZERO).await
+    }
+
+    /// Give a confirmed cold local model a bounded startup allowance in the
+    /// same streaming request, before any tool can be executed.
+    pub async fn complete_stream_with_startup(
+        &self,
+        request: &CompletionRequest,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        startup: std::time::Duration,
+    ) -> Result<CompletionResponse, String> {
         let preferred = request
             .preferred_task_type
             .as_deref()
@@ -866,7 +903,9 @@ impl LLMRouter {
                         .global
                         .default_timeout_secs
                         .unwrap_or(300);
-                    let timeout = std::time::Duration::from_secs(timeout);
+                    let timeout = std::time::Duration::from_secs(timeout).saturating_add(
+                        if entry.provider == "ollama" { startup } else { std::time::Duration::ZERO }
+                    );
                     // Apply route config + Ollama num_ctx (stream path previously skipped this).
                     let mut stream_req = request.clone();
                     prepare_ollama_request(entry, &mut stream_req, &model_options);
@@ -1270,3 +1309,33 @@ mod tests {
 
 #[path = "free_routing.rs"]
 mod free_routing;
+
+fn ollama_model_missing(entries: &[serde_json::Value], model: &str) -> bool {
+    fn normalized(name: &str) -> String {
+        let name = name.strip_prefix("registry.ollama.ai/library/").unwrap_or(name);
+        if name.rsplit('/').next().is_some_and(|tail| tail.contains(':')) {
+            name.to_owned()
+        } else {
+            format!("{name}:latest")
+        }
+    }
+    let requested = normalized(model);
+    !entries.iter().any(|entry| {
+        entry["name"].as_str().or_else(|| entry["model"].as_str())
+            .is_some_and(|name| normalized(name) == requested)
+    })
+}
+
+#[cfg(test)]
+mod ollama_startup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn startup_probe_distinguishes_the_requested_model_from_other_loaded_models() {
+        let loaded = [json!({"model":"registry.ollama.ai/library/qwen3:latest"}), json!({"name":"nomic-embed-text:latest"})];
+        assert!(!ollama_model_missing(&loaded, "qwen3"));
+        assert!(ollama_model_missing(&loaded, "qwen3:8b"));
+        assert!(ollama_model_missing(&[], "qwen3"));
+    }
+}

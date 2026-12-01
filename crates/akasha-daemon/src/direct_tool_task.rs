@@ -19,7 +19,7 @@ pub(crate) fn named_tool(message: &str) -> Option<&'static str> {
     let name=captures.get(1)?.as_str();
     // Only qualified primitive operations use this shortcut. Asynchronous
     // workflows (crawl start/status, etc.) keep the ordinary tool catalogue.
-    if !matches!(name,"memory_store"|"memory_search"|"schedule_task"|"cancel_scheduled_task"|"read_file"|"write_file"|"web_fetch"|"web_search") {return None;}
+    if !matches!(name,"memory_store"|"memory_search"|"schedule_task"|"cancel_scheduled_task"|"read_file"|"write_file"|"web_fetch"|"web_search"|"notes_read"|"notes_search"|"notes_list"|"list_skills"|"read_skill") {return None;}
     if name!="web_fetch" && crate::chat_contract::requires_source_fetch(&text) {return None;}
     let positive=text.split("do not").next()?.split("n'appelle").next()?.split("n'utilise").next()?;
     let followup=regex::Regex::new(r"\b(then|and|puis|et)\s+(?:(use|call|utilise|appelle)\s+)?([a-z][a-z0-9_]+)\b").expect("tool follow-up");
@@ -54,10 +54,19 @@ pub(crate) fn schedule_literal_error(message: &str, tool: &str, args: &[String])
 }
 
 pub(crate) fn native_tools(policy: &akasha_tools::ToolsPolicy, role: &str, name: &str) -> Option<Vec<serde_json::Value>> {
-    (matches!(name,"schedule_task"|"cancel_scheduled_task") && policy.can_use_tool(name) && crate::studio_role_policy::allows_tool(role,name)).then(||{
+    (matches!(name,"schedule_task"|"cancel_scheduled_task"|"notes_read"|"notes_search"|"notes_list"|"list_skills"|"read_skill"|"memory_search"|"memory_store") && policy.can_use_tool(name) && crate::studio_role_policy::allows_tool(role,name)).then(||{
         let schema=crate::studio_tool_contract::argument_schema(name);
-        vec![serde_json::json!({"type":"function","function":{"name":name,"description":"Execute the explicitly requested scheduled operation, preserving its literal arguments, and wait for its receipt.","parameters":schema}})]
+        vec![serde_json::json!({"type":"function","function":{"name":name,"description":crate::api::AVAILABLE_TOOLS.iter().find(|(tool,_)|*tool==name).map(|(_,description)|*description).unwrap_or(name),"parameters":schema}})]
     })
+}
+
+pub(crate) fn ask_denial(message: &str) -> Option<String> {
+    let name = if matches!(LiteralFileTask::parse(message), Some(LiteralFileTask::Copy(_))) {
+        "write_file"
+    } else {
+        named_tool(message)?
+    };
+    crate::studio_role_policy::check("ask", name, &[], None).err()
 }
 
 pub(crate) struct VerifiedCopy {
@@ -136,6 +145,7 @@ pub(crate) enum LiteralFileTask {
     Read { path: String, french: bool },
     Search { path: String, query: String, french: bool },
     Calendar(crate::calendar_intent::CalendarIntent),
+    MemoryStore { content: String, source: String },
     Preview(Box<Self>),
 }
 
@@ -160,6 +170,17 @@ impl LiteralFileTask {
                 path: literal_path(&found[2])?,
                 french: found[1].eq_ignore_ascii_case("lis"),
             }
+        } else if !preview && command.to_ascii_lowercase().contains(" memory_store ") && named_tool(command) == Some("memory_store") {
+            static MEMORY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+                r#"(?is)^(?:use|utilise|appelle) memory_store (?:with content|avec le contenu) `([^`]+)` (?:and source|et la source) `([^`]+)`[.]?$"#
+            ).expect("literal memory write"));
+            let found = MEMORY.captures(command)?;
+            let content = found[1].trim();
+            let source = found[2].trim();
+            if content.is_empty() || content.len() > 16_384 || source.is_empty() || source.len() > 120 || source.chars().any(char::is_control) {
+                return None;
+            }
+            Self::MemoryStore { content: content.to_owned(), source: source.to_owned() }
         } else if let Some(calendar) = crate::calendar_intent::CalendarIntent::parse(command) {
             Self::Calendar(calendar)
         } else {
@@ -184,6 +205,7 @@ impl LiteralFileTask {
             Self::Read { .. } => "literal_file_read",
             Self::Search { .. } => "literal_file_search",
             Self::Calendar(_) => "local_calendar_query",
+            Self::MemoryStore { .. } => "literal_memory_store",
             Self::Preview(_) => "literal_file_preview",
         }
     }
@@ -200,6 +222,7 @@ impl LiteralFileTask {
             Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
             Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
             Self::Calendar(calendar) => calendar.preview(),
+            Self::MemoryStore { .. } => return None,
             Self::Preview(_) => return None,
         })
     }
@@ -210,6 +233,7 @@ impl LiteralFileTask {
             Self::Read { path, .. } | Self::Search { path, .. } => {
                 Some(("read_file".into(), vec![path.clone(), "--exact-utf8".into()]))
             }
+            Self::MemoryStore { content, source } => Some(("memory_store".into(), vec![content.clone(), source.clone()])),
             Self::Calendar(calendar) => Some(("calendar_query".into(), vec![
                 "--local-intent".into(), serde_json::to_string(calendar).ok()?,
             ])),
@@ -237,7 +261,7 @@ impl LiteralFileTask {
             Self::Search { query, french, .. } => {
                 Ok(Some(search_lines(exact_read_body(result)?, query, *french)))
             }
-            Self::Calendar(_) => Ok(Some(result.to_owned())),
+            Self::Calendar(_) | Self::MemoryStore { .. } => Ok(Some(result.to_owned())),
             Self::Preview(_) => Ok(None),
         }
     }
@@ -301,6 +325,24 @@ fn exact_read_body(result: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_write_binds_content_and_source_without_exposing_a_preview() {
+        let prompt = "Use memory_store with content `Archive tag ORBIT-9155.` and source `qualification`.";
+        let mut operation = LiteralFileTask::parse(prompt).unwrap();
+        assert_eq!(operation.call().unwrap(), ("memory_store".into(), vec!["Archive tag ORBIT-9155.".into(), "qualification".into()]));
+        assert!(operation.describe().is_none());
+        assert!(operation.observe(false, "Store unavailable").is_err());
+    }
+    #[test]
+    fn ask_denies_explicit_mutations_and_preserves_read_operations() {
+        for command in ["Use memory_store to save this fact.", "Use schedule_task now.", "Use write_file to save a note."] {
+            assert!(ask_denial(command).is_some(), "{command}");
+        }
+        for command in ["Use notes_read for this note.", "Use read_skill for reporting.", "Quels sont mes rendez-vous demain ?"] {
+            assert!(ask_denial(command).is_none(), "{command}");
+        }
+    }
 
     #[test]
     fn literal_file_read_search_and_preview_are_bounded_and_unambiguous() {

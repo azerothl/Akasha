@@ -533,6 +533,8 @@ User message:\n{}",
             && !is_session_recall_message(message)
             && !is_external_info_request(message)
             && !crate::consumer_workflow::runtime_version_request(message)
+            && crate::consumer_workflow::recipe_prompt(message).is_none()
+            && !crate::session_fact::is_query(message)
         {
             crate::short_answer::route_reason(message)
         } else {
@@ -659,6 +661,7 @@ User message:\n{}",
             // Run the LLM selector after the task is safely persisted.
             // Use the original (unprefixed) message so studio prefixes don't break recall detection.
             let skip_selector_for_recall = forward_to_orchestrator && is_session_recall_message(original_message);
+            let scoped_fact = crate::session_fact::is_query(original_message);
             let selector_result = if let Some(reason) = short_answer {
                 SelectorRunResult {
                     decision: Some(SelectorDecision {
@@ -671,6 +674,10 @@ User message:\n{}",
                     timed_out: false,
                     elapsed_ms: 0,
                 }
+            } else if !has_source_workflow && crate::consumer_workflow::recipe_prompt(original_message).is_some() {
+                SelectorRunResult { decision: Some(SelectorDecision { answer_mode: SelectorAnswerMode::Direct,
+                    task_type: Some("conversation".into()), target_agent: Some("ask".into()), reason: Some("cookbook_text_recipe".into())
+                }), enabled: false, timed_out: false, elapsed_ms: 0 }
             } else if !has_source_workflow&&crate::consumer_workflow::runtime_version_request(original_message) {
                 SelectorRunResult{decision:Some(SelectorDecision{answer_mode:SelectorAnswerMode::Direct,task_type:Some("conversation".into()),target_agent:Some("ask".into()),reason:Some("runtime_metadata".into())}),enabled:false,timed_out:false,elapsed_ms:0}
             } else if let Some(agent) = studio_forced_spawn
@@ -705,13 +712,13 @@ User message:\n{}",
                     timed_out: false,
                     elapsed_ms: 0,
                 }
-            } else if forward_to_orchestrator && !has_source_workflow && (web_account_operation || single_tool_operation || literal_file_route.is_some()) {
+            } else if forward_to_orchestrator && !has_source_workflow && (web_account_operation || single_tool_operation || literal_file_route.is_some() || scoped_fact) {
                 SelectorRunResult {
                     decision: Some(SelectorDecision {
                         answer_mode: SelectorAnswerMode::Direct,
                         task_type: Some("conversation".into()),
                         target_agent: None,
-                        reason: Some(if web_account_operation {"single_web_account_operation"}else{literal_file_route.unwrap_or("explicit_single_tool_operation")}.into()),
+                        reason: Some(if web_account_operation {"single_web_account_operation"}else if scoped_fact {"session_fact_recall"}else{literal_file_route.unwrap_or("explicit_single_tool_operation")}.into()),
                     }),
                     enabled: false,
                     timed_out: false,

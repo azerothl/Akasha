@@ -10,6 +10,12 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         "search_files",
         "grep_content",
         "list_tools",
+        "notes_read",
+        "notes_list",
+        "notes_search",
+        "list_skills",
+        "read_skill",
+        "memory_search",
         "run_command",
         "web_search",
         "web_fetch",
@@ -37,7 +43,9 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         let description = if name == "list_tools" {
             "Discover MCP tools: argv [] lists permitted tools, [\"search terms\"] filters them, and [\"mcp_server_tool\"] loads one schema.".into()
         } else {
-            format!("Execute {name} with the current permissions. Wait for the result before answering.")
+            let usage = crate::api::AVAILABLE_TOOLS.iter().find(|(tool, _)| *tool == name)
+                .map(|(_, description)| *description).unwrap_or(name.as_str());
+            format!("{usage}. Wait for the actual result before answering.")
         };
         serde_json::json!({"type":"function","function":{"description":description,"name":name,"parameters":schema}})
     }).collect())

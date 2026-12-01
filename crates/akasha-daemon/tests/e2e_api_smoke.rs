@@ -132,7 +132,7 @@ async fn local_intent_preview_and_calendar_run_without_model_calls() {
         assert_eq!(intent["status"], "unrecognized");
 
         let submitted: Value = client.post(format!("{base}/api/message"))
-            .json(&json!({"message":command,"incognito":true})).send().await.unwrap()
+            .json(&json!({"message":command,"incognito":true,"composer_mode":"ask"})).send().await.unwrap()
             .error_for_status().unwrap().json().await.unwrap();
         let task_id = submitted["task_id"].as_str().unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);

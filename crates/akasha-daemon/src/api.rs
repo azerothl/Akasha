@@ -3886,10 +3886,10 @@ pub(crate) fn progress_message_for_tool(tool: &str, args: &[String]) -> String {
 }
 
 /// Extract a short name (how to call the user) from a message during onboarding.
-/// Simple heuristic: first word, or first two words if the message is very short. Skips common prefixes.
+/// Accept an explicit introduction or a short standalone name during onboarding.
 pub(crate) fn extract_how_to_call_from_message(msg: &str) -> Option<String> {
     let msg = msg.trim();
-    if msg.is_empty() || msg.len() > 80 {
+    if msg.is_empty() || msg.len() > 80 || msg.contains(['?', '\n']) {
         return None;
     }
     if classify_small_talk_message(msg).is_some() {
@@ -3907,14 +3907,20 @@ pub(crate) fn extract_how_to_call_from_message(msg: &str) -> Option<String> {
         "moi c'est",
     ];
     let mut text = msg;
+    let mut introduced = false;
     for prefix in skip_prefixes {
         if lower.starts_with(prefix) {
             text = msg[prefix.len()..].trim();
+            introduced = true;
             if text.is_empty() {
                 return None;
             }
             break;
         }
+    }
+    if !introduced && (text.split_whitespace().count() > 2
+        || !text.chars().all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | '-' | '\'' | '’'))) {
+        return None;
     }
     let words: Vec<&str> = text.split_whitespace().take(2).collect();
     let name = if words.len() == 1 {
@@ -5593,6 +5599,9 @@ mod tests {
     fn extract_how_to_call_ignores_greetings() {
         assert!(extract_how_to_call_from_message("salut").is_none());
         assert!(extract_how_to_call_from_message("bonjour").is_none());
+        assert!(extract_how_to_call_from_message("Quels sont mes rendez-vous aujourd’hui ?").is_none());
+        assert!(extract_how_to_call_from_message("What appointments do I have tomorrow?").is_none());
+        assert_eq!(extract_how_to_call_from_message("Loïc").as_deref(), Some("Loïc"));
     }
 
     #[test]

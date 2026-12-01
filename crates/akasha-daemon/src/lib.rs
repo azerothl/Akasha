@@ -122,6 +122,7 @@ pub(crate) mod chat_contract;
 pub(crate) mod web_account_task;
 pub(crate) mod direct_tool_task;
 mod short_answer;
+mod session_fact;
 pub mod dashboards;
 pub mod inter_agent;
 pub mod memory_consolidation;

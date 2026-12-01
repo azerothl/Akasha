@@ -1809,8 +1809,9 @@ function App() {
   const tryCookbookRecipeInChat = useCallback(
     (ctx: CookbookRecipeActionContext) => {
       const title = recipeLocale(ctx.recipe, locale).title;
-      const prefix =
-        locale === "en"
+      const prefix = ctx.recipe.output_format
+        ? `[Cookbook text recipe: ${ctx.recipe.output_format}]\n`
+        : locale === "en"
           ? `[Cookbook recipe: ${title}]\n`
           : `[Recette cookbook : ${title}]\n`;
       setChatResearchContext(null);
