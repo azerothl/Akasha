@@ -37,6 +37,8 @@ Full HTTP/SSE client pooling and provider OAuth exchange remain stretch — see 
 
 Desktop **System health** (expert): fetches `/api/mcp/status` + `/api/mcp/runtime`.
 
+See the [Akasha Brain local pilot](akasha-brain-pilot.md) for the optional project proposal profile.
+
 ## Tests
 
 Prefer `cargo test -p akasha-daemon --lib --no-default-features --features embedded mcp` if default features hit ONNX/CRT link issues (see `mcp-mvp.md`).

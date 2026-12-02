@@ -197,6 +197,13 @@ pub fn validate_arguments(tool: &DiscoveredTool, arguments: &Value) -> Result<()
     }
 }
 
+pub(crate) const BRAIN_PILOT_SERVER: &str = "akasha_brain";
+
+fn allowed_for_server(server: &str, tool: &str) -> bool {
+    server != BRAIN_PILOT_SERVER
+        || matches!(tool, "project_inspect" | "project_prepare" | "project_status")
+}
+
 fn cache_tools(server: &str, response: &Value) -> Result<usize, String> {
     let list = response
         .pointer("/result/tools")
@@ -212,6 +219,9 @@ fn cache_tools(server: &str, response: &Value) -> Result<usize, String> {
             .as_str()
             .filter(|name| !name.is_empty() && name.len() <= 128)
             .ok_or("invalid MCP tool name")?;
+        if !allowed_for_server(server, bare) {
+            continue;
+        }
         let name = mcp_namespaced_tool(server, bare);
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || !names.insert(name.clone())
@@ -764,10 +774,21 @@ pub async fn tools_list() -> Result<Value, String> {
 }
 
 pub async fn tools_call(tool_name: &str, arguments: Value) -> Result<Value, String> {
+    tools_call_on(None, tool_name, arguments).await
+}
+
+pub(crate) async fn tools_call_on(
+    server: Option<&str>,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, String> {
     let mut slot = cell().lock().await;
     let Some(state) = slot.as_mut() else {
         return Err("no stdio MCP server attached".to_string());
     };
+    if server.is_some_and(|expected| state.server != expected) {
+        return Err("requested stdio MCP server is unavailable".into());
+    }
     let descriptor = discovered_tools()
         .into_iter()
         .find(|tool| tool.server == state.server && tool.tool == tool_name)
@@ -828,6 +849,17 @@ pub async fn stop_stdio_server() -> Value {
 #[cfg(test)]
 mod native_catalogue_regressions {
     use super::*;
+
+    #[test]
+    fn brain_pilot_allows_only_the_project_review_tools() {
+        for tool in ["project_inspect", "project_prepare", "project_status"] {
+            assert!(allowed_for_server(BRAIN_PILOT_SERVER, tool));
+        }
+        for tool in ["project_apply", "notes_start", "image_start"] {
+            assert!(!allowed_for_server(BRAIN_PILOT_SERVER, tool));
+            assert!(allowed_for_server("another_server", tool));
+        }
+    }
 
     #[test]
     #[cfg(not(feature = "consumer-beta"))]
