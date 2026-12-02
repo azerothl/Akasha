@@ -15,6 +15,7 @@ Ajoutez cette entrée à `mcpServers` dans le fichier `mcp.json` du répertoire 
       "command": "C:/apps/akasha-brain/.venv/Scripts/python.exe",
       "args": [
         "C:/apps/akasha-brain/scripts/akasha-mcp.py",
+        "--host-pilot",
         "--project", "C:/pilot/project",
         "--runs", "C:/pilot/proposals",
         "--python-runtime", "C:/apps/akasha-brain/python-portable"
@@ -24,7 +25,7 @@ Ajoutez cette entrée à `mcpServers` dans le fichier `mcp.json` du répertoire 
 }
 ```
 
-Si `tools_policy.yaml` contient déjà une section `mcp_servers`, autorisez explicitement cette clé dans la section existante. Akasha restreint cette clé aux trois outils projet du pilote.
+Si `tools_policy.yaml` contient déjà une section `mcp_servers`, autorisez explicitement cette clé dans la section existante. Utilisez une version de Brain qui prend en charge `--host-pilot`. Brain publie alors uniquement les trois outils projet et Akasha limite aussi le catalogue de cette clé à ces outils.
 
 ```yaml
 mcp_servers:
