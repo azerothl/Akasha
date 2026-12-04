@@ -50,10 +50,10 @@ def verify_outputs(directory):
         entries = [line.split(":", 1) for line in report.splitlines() if line.strip()]
         fields = {key.strip(): value.strip() for key, value in entries}
         keys = ("commande_eur", "reception_eur", "manque_eur", "manque_unites")
-        refs = {ref.strip() for ref in fields.get("references_en_ecart", "").split(",")}
+        refs = [ref.strip() for ref in fields.get("references_en_ecart", "").split(",")]
         report_passed = (
             len(entries) == len(fields) == 5
-            and refs == {line["ref"] for line in expected["lignes"] if line["manque"]}
+            and sorted(refs) == sorted(line["ref"] for line in expected["lignes"] if line["manque"])
             and all(fields.get(key) == str(expected[key]) for key in keys)
         )
     except (OSError, UnicodeError, ValueError):
