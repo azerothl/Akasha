@@ -14,6 +14,40 @@ eval_runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(eval_runner)
 
 
+class TaskReliabilityTests(unittest.TestCase):
+    def test_exact_reconciliation_and_a_wrong_report(self):
+        from task_reliability_eval import expected_reconciliation, verify_outputs
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            self.assertFalse(any(verify_outputs(output).values()))
+            expected = expected_reconciliation()
+            self.assertEqual(expected["commande_eur"], 1570)
+            self.assertEqual(expected["reception_eur"], 1390)
+            self.assertEqual(expected["manque_eur"], 180)
+            self.assertEqual(expected["manque_unites"], 6)
+            (output / "rapprochement.json").write_text(json.dumps(expected), encoding="utf-8")
+            report = output / "rapport.txt"
+            summary = (
+                "references_en_ecart: N02, S01, S03\ncommande_eur: 1570\n"
+                "reception_eur: 1390\nmanque_eur: 180\nmanque_unites: 6\n"
+            )
+            report.write_text(summary, encoding="utf-8")
+            self.assertTrue(all(verify_outputs(output).values()))
+            for refs, valid in (
+                ("S03, N02, S01", True),
+                ("N02, N02, S01, S03", False),
+                ("N02, S01", False),
+                ("N02, S01, S03, X01", False),
+                ("N02, S01, S03,", False),
+            ):
+                with self.subTest(refs=refs):
+                    report.write_text(summary.replace("N02, S01, S03", refs), encoding="utf-8")
+                    self.assertEqual(verify_outputs(output)["report_totals_and_refs"], valid)
+            report.write_text(summary.replace("manque_eur: 180", "manque_eur: 181"), encoding="utf-8")
+            self.assertFalse(verify_outputs(output)["report_totals_and_refs"])
+
+
 class RealAgenticEvalTests(unittest.TestCase):
     def test_per_call_provider_receipt_survives_a_router_metrics_reset(self):
         self.assertEqual(eval_runner.provider_model_evidence("test:1b","test:1b",["test:1b"],[],[{"model":"test:1b","provider":"ollama"}]),(True,"ollama"))

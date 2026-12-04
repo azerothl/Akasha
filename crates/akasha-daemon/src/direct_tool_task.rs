@@ -92,9 +92,15 @@ impl VerifiedCopy {
         static EN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
             r#"(?i)^read (?:the file )?"([^"\r\n]+)"(?: (?:with|using) read_file)?\s*[,;]\s*copy (?:its exact contents|its contents|the file) (?:to|into) "([^"\r\n]+)"(?: (?:with|using) write_file)?\s*[,;]?\s+then (?:re-?read|read) (?:the copy|the destination)(?: (?:with|using) read_file)? to verify (?:that it is identical|the contents)\.?$"#,
         ).expect("English verified copy"));
+        static COPY_FR: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^copie (?:le fichier )?"([^"\r\n]+)" (?:vers|dans) "([^"\r\n]+)"\.?$"#,
+        ).expect("French literal copy"));
+        static COPY_EN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^copy (?:the file )?"([^"\r\n]+)" (?:to|into) "([^"\r\n]+)"\.?$"#,
+        ).expect("English literal copy"));
         let message = crate::consumer_workflow::user_text(message).trim();
-        let (matches, french) = FR.captures(message).map(|m| (m, true))
-            .or_else(|| EN.captures(message).map(|m| (m, false)))?;
+        let (matches, french) = FR.captures(message).or_else(|| COPY_FR.captures(message)).map(|m| (m, true))
+            .or_else(|| EN.captures(message).or_else(|| COPY_EN.captures(message)).map(|m| (m, false)))?;
         let source = &matches[1];
         let target = &matches[2];
         if [source, target].iter().any(|path| {
@@ -156,6 +162,9 @@ impl LiteralFileTask {
         static READ: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
             r#"(?i)^(lis|read) (?:(?:le fichier|the file) )?"([^"\r\n]+)"(?: (?:avec|with|using) read_file)?(?: puis renvoie uniquement son contenu| and return only its contents)?\.?$"#,
         ).expect("literal file read"));
+        static VERBATIM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^(reproduis mot pour mot le contenu du fichier|quote the contents of the file verbatim) "([^"\r\n]+)"(?: (?:dans le chat|in chat))?\.?$"#,
+        ).expect("verbatim file read"));
         static SEARCH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
             r#"(?i)^(cherche|recherche|search for|find) "([^"\r\n]+)" (?:dans|in) (?:(?:le fichier|the file) )?"([^"\r\n]+)"\.?$"#,
         ).expect("literal file search"));
@@ -166,10 +175,10 @@ impl LiteralFileTask {
             .map_or((message, false), |command| (command, true));
         let task = if let Some(copy) = VerifiedCopy::parse(command) {
             Self::Copy(copy)
-        } else if let Some(found) = READ.captures(command) {
+        } else if let Some(found) = READ.captures(command).or_else(|| VERBATIM.captures(command)) {
             Self::Read {
                 path: literal_path(&found[2])?,
-                french: found[1].eq_ignore_ascii_case("lis"),
+                french: !found[1].eq_ignore_ascii_case("read") && !found[1].eq_ignore_ascii_case("quote the contents of the file verbatim"),
             }
         } else if !preview && command.to_ascii_lowercase().contains(" memory_store ") && named_tool(command) == Some("memory_store") {
             static MEMORY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
@@ -400,6 +409,20 @@ mod tests {
         assert_eq!(inspect_command("Read something and send it.")["status"], "unrecognized");
         assert!(!path.exists());
         assert!(directory.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn qualification_prompts_route_to_exact_file_access() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("contrat test.txt");
+        let target = root.path().join("contrat copie.txt");
+        let copy = format!(r#"Copie le fichier "{}" vers "{}"."#, source.display(), target.display());
+        let task = LiteralFileTask::parse(&copy).unwrap();
+        assert_eq!(task.reason(), "verified_file_copy");
+        assert!(LiteralFileTask::parse(&format!("{copy} Puis envoie-le.")).is_none());
+        let read = format!(r#"Reproduis mot pour mot le contenu du fichier "{}"."#, source.display());
+        let task = LiteralFileTask::parse(&read).unwrap();
+        assert_eq!(task.call().unwrap(), ("read_file".into(), vec![source.to_string_lossy().into_owned(), "--exact-utf8".into()]));
     }
 
     #[test]
