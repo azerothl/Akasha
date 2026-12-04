@@ -65,7 +65,7 @@ pub fn build_task_prompt(
         );
     }
     out.push_str("You may list internal substeps (bullet list) before executing work, as long as you stay aligned with the shared plan and your step_id; complete those substeps in your response or tools.\n");
-    out.push_str("Self-check before finishing: (1) does your response directly answer the objective? (2) are all required deliverables created on disk? (3) if files were required, confirm TOOL: write_file was used for each one.\n");
+    out.push_str("Self-check before finishing: (1) does your response directly answer the objective? (2) are all required deliverables created on disk? (3) if files were required, confirm the tools reported successful writes for each one.\n");
     if let Some(fmt) = output_format_hint {
         if !fmt.trim().is_empty() {
             out.push_str("Output format: ");
@@ -92,7 +92,7 @@ fn is_production_or_qa_agent(agent_type: &str) -> bool {
 pub const ORCHESTRATOR_SOFT_OUTPUT_HINT: &str = "Use TOOL: lines when the user needs concrete actions. Plain narrative is fine; no mandatory trailing ```json``` contract block unless your agent profile already requires it.";
 
 /// Stricter hint when the plan lists mandatory workspace deliverables (disk check by orchestrator).
-pub const ORCHESTRATOR_DELIVERABLES_TOOL_HINT: &str = "This step lists mandatory workspace paths: you MUST issue TOOL: write_file and/or edit_file/search_replace so each file exists. Start tool rounds with file creation — plain narrative or code blocks alone are insufficient. After files exist you may summarize; no mandatory trailing ```json``` contract unless your agent profile requires it.";
+pub const ORCHESTRATOR_DELIVERABLES_TOOL_HINT: &str = "This step lists mandatory workspace paths: you MUST issue TOOL: write_file and/or edit_file/search_replace so each file exists. Gather required inputs first, then write each requested output using its exact path — plain narrative or code blocks alone are insufficient. After files exist you may summarize; no mandatory trailing ```json``` contract unless your agent profile requires it.";
 
 /// Build the full message for a sub-agent: shared plan as Context, objective = sub-message (+ contract rules by agent kind).
 /// When `deliverables_required`, prepends a hard requirement block and tightens success criteria so models do not stop without `write_file`.
@@ -106,7 +106,7 @@ pub fn compose_orchestrated_child_message(
         format!(
             "[Orchestrated — disk deliverables REQUIRED]\n\
 This subtask lists mandatory `workspace:/…` paths. You MUST run tools (`write_file`, or `edit_file` / `search_replace`) so each path exists on disk before you finish. Text-only or JSON summaries without those files will cause this step to be marked **failed** by the orchestrator.\n\
-Recommended order: `read_file` on the shared plan if needed → create/update every deliverable with tools → optional short summary.\n\n\
+Use the supplied plan and dependency outputs. Read only missing inputs, write the required deliverables, and verify them before reporting success.\n\n\
 {}",
             sub_message.trim_start()
         )

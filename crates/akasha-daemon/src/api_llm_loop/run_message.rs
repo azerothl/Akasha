@@ -5195,7 +5195,7 @@ pub(crate) async fn run_message_via_llm(
                     if !disk_write_attempted && orch_disk_write_nags < MAX_ORCH_DISK_WRITE_NAGS {
                         orch_disk_write_nags += 1;
                         current_prompt = format!(
-                        "{}\n\n[Orchestrator — disk deliverables] Your last assistant message did not include any executable TOOL: lines (or they were not parsed). This step MUST call tools: use TOOL: read_file on the shared plan trace if needed, then TOOL: write_code / write_file / edit_file / search_replace for every mandatory workspace path and update the plan sections **Fait (agent)** / **Reste (agent)**. Do not finish with prose-only or ```json``` — emit TOOL lines now.",
+                        "{}\n\n[Orchestrator — disk deliverables] Your last assistant message did not include any executable TOOL: lines (or they were not parsed). This step MUST call tools: use the available file tools to read missing inputs and produce each mandatory workspace path listed in the assignment. The execution journal is maintained by Akasha. Do not finish with prose-only or ```json``` — emit TOOL lines now.",
                         current_prompt
                     );
                         continue;

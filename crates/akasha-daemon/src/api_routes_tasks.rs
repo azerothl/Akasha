@@ -1002,7 +1002,12 @@ pub(crate) async fn resume_task(store_path: &Path, id: Uuid, main_agent: &crate:
             json_response("200 OK", &body.to_string())
         }
         Err(e) => {
-            let body = serde_json::json!({ "error": "resume_failed", "detail": e.to_string() });
+            let detail = e.to_string();
+            if let Some(message) = detail.strip_prefix("orchestration_checkpoint_required: ") {
+                let body = serde_json::json!({ "error": "orchestration_checkpoint_required", "detail": message });
+                return json_response("409 Conflict", &body.to_string());
+            }
+            let body = serde_json::json!({ "error": "resume_failed", "detail": detail });
             json_response("500 Internal Server Error", &body.to_string())
         }
     }
