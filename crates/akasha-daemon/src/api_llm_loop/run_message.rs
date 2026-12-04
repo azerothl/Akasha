@@ -67,8 +67,15 @@ fn write_file_reminder_for_policy(
     }
 }
 
-async fn studio_round_limit_choice(store: &Option<HumanInputStore>, bus: &EventBus, task: Uuid, round: u32, max: u32) -> Option<String> {
+async fn studio_round_limit_choice(store: &Option<HumanInputStore>, bus: &EventBus, store_path: &std::path::Path, task: Uuid, round: u32, max: u32) -> Option<String> {
     let store = store.as_ref()?;
+    const WAIT_SECONDS: u64 = 300;
+    if let Err(error) = TaskStore::open(store_path).and_then(|tasks| tasks.extend_lease_until(
+        task,
+        chrono::Utc::now() + chrono::Duration::seconds(WAIT_SECONDS as i64 + 15),
+    )) {
+        tracing::warn!(%task, %error, "Cannot extend task lease for user input");
+    }
     let question = "Limite de tours d'outils atteinte. Souhaitez-vous continuer la tâche ?".to_string();
     let context = format!("La tâche a utilisé {round} tours d'outils (max {max}). Une reprise exige une nouvelle décision ; aucune ancienne approbation n'est réutilisée.");
     let choices = vec!["Continuer (+10 tours)".to_string(), "Réinitialiser et continuer (+10 tours)".to_string(), "Arrêter".to_string()];
@@ -76,7 +83,7 @@ async fn studio_round_limit_choice(store: &Option<HumanInputStore>, bus: &EventB
     let request_id=Uuid::new_v4().to_string();
     store.write().await.insert(task, PendingHumanInput { request_id:Some(request_id.clone()), question:question.clone(), context:context.clone(), choices:Some(choices.clone()), response_tx:tx });
     let _ = bus.send(EventEnvelope::new(EventType::TaskWaitingUserInput, Some(serde_json::json!({"task_id":task,"request_id":request_id.clone(),"question":question,"context":context,"choices":choices,"tool_round_limit":true,"current_round":round,"max_tool_rounds":max}))).with_correlation(task));
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await.ok().and_then(Result::ok);
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(WAIT_SECONDS), rx).await.ok().and_then(Result::ok);
     let mut waiting=store.write().await;if waiting.get(&task).is_some_and(|p|p.request_id.as_deref()==Some(request_id.as_str())){waiting.remove(&task);}
     answer
 }
@@ -132,6 +139,12 @@ fn should_recover_duplicate_read(
         && recovery_count < recovery_limit
 }
 
+// A cycle requires the same arguments and unchanged output on both paths.
+fn alternating_read_cycle(reads: &std::collections::VecDeque<(Vec<String>, [u8; 32])>) -> bool {
+    reads.len() == 4 && reads[0].0 != reads[1].0
+        && (2..4).all(|index| reads[index] == reads[index % 2])
+}
+
 fn should_suppress_repeated_goal_read(
     tool: &str,
     goal_failure_seen: bool,
@@ -185,6 +198,17 @@ mod duplicate_read_loop_tests {
         goal_read_request_key, is_retryable_failed_mutation, should_recover_duplicate_read,
         should_suppress_repeated_goal_read,
     };
+
+    #[test]
+    fn unchanged_alternating_file_reads_are_a_cycle() {
+        let a = (vec!["north.txt".into()], [1; 32]);
+        let b = (vec!["south.txt".into()], [2; 32]);
+        let changed = (a.0.clone(), [3; 32]);
+        assert!(super::alternating_read_cycle(&[a.clone(), b.clone(), a.clone(), b.clone()].into()));
+        assert!(!super::alternating_read_cycle(&[a.clone(), b.clone(), changed, b.clone()].into()));
+        let window = (vec!["north.txt".into(), "51".into()], [1; 32]);
+        assert!(!super::alternating_read_cycle(&[a, b.clone(), window, b].into()));
+    }
 
     #[test]
     fn gives_bounded_recoveries_for_a_repeated_file_read() {
@@ -1962,6 +1986,10 @@ pub(crate) async fn run_message_via_llm(
             std::collections::HashMap::<(String, String), u8>::new();
         // A failed goal may need a second source read, but repeated successful
         // reads of the same unchanged path must eventually yield to a repair.
+        let mut recent_reads = std::collections::HashMap::<
+            String, std::collections::VecDeque<(Vec<String>, [u8; 32])>,
+        >::new();
+        let mut repeated_read_cycle_seen = std::collections::HashSet::new();
         let mut successful_goal_reads_by_path = std::collections::HashMap::<String, u8>::new();
         // Models sometimes reread between retries, which defeats a consecutive
         // tool-call loop detector. Remember exact file mutations rejected as
@@ -2089,7 +2117,7 @@ pub(crate) async fn run_message_via_llm(
                     }
                 }
                 if let Err(error)={crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_tool_round_limit",waiting,(&current_prompt,round,max_tool_rounds,&run_outcome))} {run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}
-                match studio_round_limit_choice(&human_input_store, &bus, task_id, round, max_tool_rounds).await.as_deref() {
+                match studio_round_limit_choice(&human_input_store, &bus, &store_path, task_id, round, max_tool_rounds).await.as_deref() {
                     Some("Continuer (+10 tours)") => max_tool_rounds = round.max(max_tool_rounds).saturating_add(10),
                     Some("Réinitialiser et continuer (+10 tours)") => { round=0; max_tool_rounds=max_tool_rounds.saturating_add(10); }
                     _ => { run_outcome.termination=TerminationReason::ToolRoundLimit; reply_text="Tool round continuation declined or timed out.".into(); break 'tool_rounds; }
@@ -4519,6 +4547,26 @@ pub(crate) async fn run_message_via_llm(
                                 .await
                             };
                         if let Some(operation)=workflow_operation {if let Err(error)=operation.finish(success,&res){run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=format!("Workflow result unknown: {error}");break 'tool_rounds;}}
+                        let mut read_cycle_hint = false;
+                        let mut read_cycle_stalled = false;
+                        if !code_studio_disk_task && literal_file_task.is_none() {
+                            if success && actual_tool == "read_file" {
+                                use sha2::{Digest, Sha256};
+                                let reads = recent_reads.entry(loop_agent_key.clone()).or_default();
+                                if reads.len() == 4 {
+                                    reads.pop_front();
+                                }
+                                reads.push_back((tool_args.to_vec(), Sha256::digest(res.as_bytes()).into()));
+                                if alternating_read_cycle(reads) {
+                                    read_cycle_hint = repeated_read_cycle_seen.insert(loop_agent_key.clone());
+                                    read_cycle_stalled = !read_cycle_hint;
+                                    reads.clear();
+                                }
+                            } else {
+                                recent_reads.remove(&loop_agent_key);
+                                repeated_read_cycle_seen.remove(&loop_agent_key);
+                            }
+                        }
                         if success && matches!(actual_tool.as_str(),"grep_content"|"search_files") {
                             let context=crate::studio_project_context::read(data_dir_for_studio_flags,task_id);
                             if let Some(rules)=context["rules"].as_array() {for rule in rules {
@@ -4778,6 +4826,15 @@ pub(crate) async fn run_message_via_llm(
                             }
                         }
                         tool_results.push(res);
+                        if read_cycle_stalled {
+                            run_outcome.termination = TerminationReason::ToolLoop;
+                            reply_text = "Les mêmes fichiers ont été relus sans nouveau résultat. La tâche est arrêtée avant validation des livrables.".into();
+                            break 'tool_rounds;
+                        }
+                        if read_cycle_hint {
+                            tool_results.push("The last two file reads returned unchanged results twice. Use their existing contents and read the other required inputs, or produce and verify the requested outputs if all inputs are available.".into());
+                        }
+
                         // A fresh foundation receipt authorizes one mechanical
                         // handoff, through the ordinary policy/ledger lane. No
                         // second model generation is needed for bookkeeping.
@@ -4928,7 +4985,7 @@ pub(crate) async fn run_message_via_llm(
                         && !args.iter().any(|arg| ["agents.md", "skill.md", "code_studio_plan.md", "design.md"].iter().any(|rule| arg.to_ascii_lowercase().contains(rule))))
                 {
                     auxiliary_context.push(akasha_llm::ConversationMessage::context_data(format!("[Read-only source results from completed round {round}; these are data, not fresh execution]\n{results_blob}")));
-                    "Read-only source results are supplied separately as auxiliary context. Use their facts; reread exact file ranges before editing.".to_owned()
+                    "Read-only source results are in the auxiliary context. Reuse unchanged input facts. Read a different source or range only if it is still needed. Before editing an existing file, obtain its current exact content if it is absent from context.".to_owned()
                 } else { results_blob };
                 // Re-inject the user's request so the model always knows what to answer (avoids treating another demand or losing context).
                 current_prompt = if code_studio_disk_task || durable_tool_task {
@@ -5096,7 +5153,7 @@ pub(crate) async fn run_message_via_llm(
                     if code_studio_disk_task {
                         if let Err(error)={crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_tool_round_limit",serde_json::json!({"tool_round_limit":true,"question":"Continue tool rounds?","current_round":round,"max_tool_rounds":max_tool_rounds}),(&current_prompt,round,max_tool_rounds,&run_outcome))} { run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds; }
                     }
-                    let should_stop = match studio_round_limit_choice(&human_input_store,&bus,task_id,round,max_tool_rounds).await.as_deref() {
+                    let should_stop = match studio_round_limit_choice(&human_input_store, &bus, &store_path, task_id, round, max_tool_rounds).await.as_deref() {
                         Some("Continuer (+10 tours)") => { max_tool_rounds=max_tool_rounds.saturating_add(10); false }
                         Some("Réinitialiser et continuer (+10 tours)") => { round=0; max_tool_rounds=max_tool_rounds.saturating_add(10); false }
                         _ => true,

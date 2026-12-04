@@ -589,6 +589,37 @@ fn compute_root_status(
     }
 }
 
+fn root_failure_message(
+    any_failed: bool,
+    completed_steps: usize,
+    missing_deliverables: &[String],
+    french: bool,
+) -> String {
+    let mut message = match (french, any_failed) {
+        (true, true) => "La tâche n’a pas abouti. Au moins une étape requise a échoué ou n’a pas été validée.".to_owned(),
+        (false, true) => "The task did not succeed. At least one required step failed or could not be verified.".to_owned(),
+        (true, false) => "La tâche n’a pas fourni de résultat complet exploitable.".to_owned(),
+        (false, false) => "The task did not produce a complete usable result.".to_owned(),
+    };
+    if completed_steps > 0 {
+        let detail = if french {
+            format!("Étapes terminées : {completed_steps}.")
+        } else {
+            format!("Completed steps: {completed_steps}.")
+        };
+        message.push_str("\n\n");
+        message.push_str(&detail);
+    }
+    if !missing_deliverables.is_empty() {
+        message.push_str(if french { "\n\nLivrables requis manquants ou invalides :" } else { "\n\nMissing or invalid required deliverables:" });
+        for path in missing_deliverables {
+            message.push_str("\n- ");
+            message.push_str(path);
+        }
+    }
+    message
+}
+
 fn root_work_failed(children: &[Task], step_states: &std::collections::HashMap<String, String>) -> bool {
     children.iter().any(|task| task.status != TaskStatus::Completed)
         || step_states.values().any(|state| state != "done")
@@ -865,12 +896,23 @@ fn workspace_deliverable_satisfied(workspace_root: &Path, raw: &str) -> bool {
         return false;
     }
     let norm = deliverable_rel_normalized_dir(&rel);
-    let path = workspace_root.join(&norm);
-    if deliverable_targets_directory(raw, &rel) {
-        path.is_dir()
-    } else {
-        path.exists()
+    let Ok(root) = workspace_root.canonicalize() else { return false };
+    let Ok(path) = root.join(&norm).canonicalize() else { return false };
+    if !path.starts_with(&root) {
+        return false;
     }
+    if deliverable_targets_directory(raw, &rel) {
+        return path.is_dir();
+    }
+    if !path.is_file() {
+        return false;
+    }
+    if Path::new(&norm).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+        return std::fs::File::open(&path).ok().is_some_and(|file| {
+            serde_json::from_reader::<_, serde::de::IgnoredAny>(std::io::BufReader::new(file)).is_ok()
+        });
+    }
+    true
 }
 
 /// Deduplicated missing deliverable paths from the plan (first spelling wins); keys normalized for case-insensitive dedup.
@@ -2776,7 +2818,6 @@ Do not only describe the files — execute the tools."#,
         }
         let raw_responses = parts.join("\n\n");
         // Kept for later UI failure context building (raw_responses might be moved into synthesis closures).
-        let raw_responses_for_failure = raw_responses.clone();
         let mut synthesis_model_used: Option<String> = None;
         let aggregated = if raw_responses.is_empty() || raw_responses.trim() == "(No response)" {
             "No response from sub-agents.".to_string()
@@ -3011,76 +3052,20 @@ Formatting rules (Markdown):
                 final_aggregated.push_str(verdict);
             }
         }
-        // Ensure the UI receives a readable message (never raw JSON): extract summary or strip trailing contract.
-        let display_message_original = user_facing_message(&final_aggregated);
+        let synthesis = user_facing_message(&final_aggregated);
         let any_failed = root_work_failed(&children, &step_states);
-
-        // If the root fails because we have "No response..." (often after long-running work), provide a richer
-        // progress message for the UI so the user is not stuck with a generic "Tâche en échec".
-        let msg_trim_original = display_message_original.trim();
-        let mut display_message = display_message_original.clone();
-        if any_failed && (msg_trim_original.is_empty() || msg_trim_original == "No response from sub-agents.") {
-            let failure_context_max_chars = std::env::var("AKASHA_FAILURE_CONTEXT_MAX_CHARS")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(2000);
-
-            let likely_french = user_message
-                .chars()
-                .any(|c| matches!(c, 'é' | 'è' | 'ê' | 'à' | 'ç' | 'ù' | 'î' | 'ô' | 'â' | 'É' | 'È' | 'Ê' | 'À' | 'Ç' | 'Ù' | 'Î' | 'Ô' | 'Â'));
-
-            let header = if likely_french {
-                "Échec de la tâche (aucune réponse exploitable synthétisée)."
-            } else {
-                "Task failed (no usable synthesized response)."
-            };
-
-            let user_snip: String = user_message.trim().chars().take(240).collect();
-
-            let raw_clean = raw_responses_for_failure.trim();
-            let mut iter = raw_clean.chars();
-            let mut raw_snip: String = iter.by_ref().take(failure_context_max_chars).collect();
-            if iter.next().is_some() {
-                raw_snip.push('…');
-            }
-            if raw_snip.is_empty() {
-                raw_snip = String::from("(empty sub-agent replies)");
-            }
-
-            display_message = if likely_french {
-                format!(
-                    "{header}\n\nDemande utilisateur: « {user_snip} »\n\nDerniers retours des sous-agents (troncation <= {failure_context_max_chars} caractères):\n{raw_snip}"
-                )
-            } else {
-                format!(
-                    "{header}\n\nUser request: \"{user_snip}\"\n\nLast sub-agent replies (truncated <= {failure_context_max_chars} chars):\n{raw_snip}"
-                )
-            };
-        }
-
-        let _ = bus.send(
-            EventEnvelope::new(
-                EventType::ProgressUpdate,
-                Some(serde_json::json!({
-                    "task_id": root_task_id.to_string(),
-                    "progress_pct": 100,
-                    "message": display_message
-                })),
-            )
-            .with_correlation(root_task_id),
-        );
-        // Keep the synthesis available, while preserving an explicit partial/failed outcome.
         let deliverables_still_missing = !missing_deliverables.is_empty();
-        if deliverables_still_missing {
-            let missing_list = missing_deliverables
-                .iter()
-                .map(|d| format!("- {}", d))
-                .collect::<Vec<_>>()
-                .join("\n");
-            display_message.push_str("\n\nMissing required deliverables:\n");
-            display_message.push_str(&missing_list);
-        }
-        let proposed = compute_root_status(any_failed, deliverables_still_missing, msg_trim_original);
+        let proposed = compute_root_status(any_failed, deliverables_still_missing, synthesis.trim());
+        let display_message = if proposed == TaskStatus::Completed {
+            synthesis
+        } else {
+            root_failure_message(
+                any_failed,
+                step_states.values().filter(|state| state.as_str() == "done").count(),
+                &missing_deliverables,
+                matches!(crate::api::studio_verify_detect_user_language(&user_message), crate::api::StudioVerifyUserLanguage::French),
+            )
+        };
         let reason = if deliverables_still_missing { "missing_deliverables" }
             else if any_failed { "subtask_failed" }
             else if proposed == TaskStatus::Failed { "model_empty" } else { "success" };
@@ -3102,6 +3087,19 @@ Formatting rules (Markdown):
                 return;
             }
         };
+        if let Some(response) = outcome.get("response").and_then(serde_json::Value::as_str) {
+            let _ = bus.send(
+                EventEnvelope::new(
+                    EventType::ProgressUpdate,
+                    Some(serde_json::json!({
+                        "task_id": root_task_id,
+                        "progress_pct": 100,
+                        "message": response,
+                    })),
+                )
+                .with_correlation(root_task_id),
+            );
+        }
         let status_str = root_status.as_str();
         let event_type = match root_status {
             TaskStatus::Completed => EventType::TaskCompleted,
@@ -3142,7 +3140,10 @@ Formatting rules (Markdown):
                 "qa_gate_failed": !qa_gate_passed(&user_message, &final_aggregated),
             })),
         );
-        let summary_preview: String = display_message.chars().take(300).collect();
+        let summary_preview: String = outcome.get("response")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .chars().take(300).collect();
         let sid_merge = session_id_aggregator.clone();
         let plan_id_merge = root_plan_id.clone();
         if let Ok(st) = session_state::merge(&data_dir_buf, &sid_merge, |s| {
@@ -3177,7 +3178,7 @@ Formatting rules (Markdown):
         // Persist user-visible exchange for session reload (sub-agent turns skip short_term in run_message_via_llm).
         if let Some(ref st) = short_term_aggregator {
             let u = user_message.trim().to_string();
-            let a = display_message.trim().to_string();
+            let a = outcome["response"].as_str().unwrap_or_default().trim().to_string();
             if !u.is_empty() && !a.is_empty() {
                 st.append(&session_id_aggregator, "user", u).await;
                 st.append(&session_id_aggregator, "assistant", a).await;
@@ -3209,6 +3210,14 @@ mod tests {
 
     fn step(agent: &str, msg: &str) -> Subtask {
         (agent.to_string(), msg.to_string())
+    }
+
+    #[test]
+    fn failed_root_reports_verified_progress_and_missing_output() {
+        let response = super::root_failure_message(true, 1, &["report.txt".into()], false);
+        assert!(response.starts_with("The task did not succeed."));
+        assert!(response.contains("Completed steps: 1."));
+        assert!(response.contains("Missing or invalid required deliverables:\n- report.txt"));
     }
 
     #[test]
@@ -3547,6 +3556,19 @@ mod tests {
             Path::new("/nonexistent_workspace_root_xyz"),
             "output/report.md"
         ));
+    }
+
+    #[test]
+    fn workspace_json_deliverable_requires_a_parseable_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rapport.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(!super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "invented response").unwrap();
+        assert!(!super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
+        std::fs::write(&path, r#"{"missing":180}"#).unwrap();
+        assert!(super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
     }
 
     #[test]
