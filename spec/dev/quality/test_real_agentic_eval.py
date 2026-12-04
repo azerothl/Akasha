@@ -34,6 +34,16 @@ class TaskReliabilityTests(unittest.TestCase):
             )
             report.write_text(summary, encoding="utf-8")
             self.assertTrue(all(verify_outputs(output).values()))
+            for refs, valid in (
+                ("S03, N02, S01", True),
+                ("N02, N02, S01, S03", False),
+                ("N02, S01", False),
+                ("N02, S01, S03, X01", False),
+                ("N02, S01, S03,", False),
+            ):
+                with self.subTest(refs=refs):
+                    report.write_text(summary.replace("N02, S01, S03", refs), encoding="utf-8")
+                    self.assertEqual(verify_outputs(output)["report_totals_and_refs"], valid)
             report.write_text(summary.replace("manque_eur: 180", "manque_eur: 181"), encoding="utf-8")
             self.assertFalse(verify_outputs(output)["report_totals_and_refs"])
 
