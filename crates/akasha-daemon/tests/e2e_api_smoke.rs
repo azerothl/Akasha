@@ -188,3 +188,62 @@ async fn run_local_message(
     )), "{history}");
     task["outcome"]["response"].as_str().unwrap().to_owned()
 }
+
+#[tokio::test]
+#[ignore]
+async fn orchestrated_restart_preserves_partial_artifact_and_refuses_replay() {
+    if !run_e2e() {
+        return;
+    }
+    use akasha_store::{Task, TaskStatus, TaskStore};
+    use serde_json::Value;
+
+    let data = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let root = uuid::Uuid::new_v4();
+    let child = uuid::Uuid::new_v4();
+    let port = pick_free_port();
+    let before = format!("http://127.0.0.1:{port}");
+    let daemon = spawn_daemon_ready(data.path(), port).await.expect("daemon ready");
+    {
+        let store = TaskStore::open(data.path().join("akasha.db")).unwrap();
+        let now = chrono::Utc::now();
+        for (id, parent_task_id, agent) in [(root, None, "orchestrator"), (child, Some(root), "documentalist")] {
+            store.insert(&Task {
+                id,
+                parent_task_id,
+                assigned_agent: agent.into(),
+                status: TaskStatus::Running,
+                created_at: now,
+                updated_at: now,
+                initial_message: Some("Produce the report".into()),
+                studio_project_id: None,
+            }).unwrap();
+            let url = format!("{before}/api/tasks/{id}");
+            assert_eq!(get_task_status(&client, &url).await, "running");
+        }
+    }
+    let partial = data.path().join("partial.txt");
+    std::fs::write(&partial, b"saved before interruption").unwrap();
+
+    drop(daemon);
+    let port = pick_free_port();
+    let _daemon = spawn_daemon_ready(data.path(), port).await.expect("daemon ready after restart");
+
+    for id in [root, child] {
+        let url = format!("http://127.0.0.1:{port}/api/tasks/{id}");
+        assert_eq!(get_task_status(&client, &url).await, "interrupted");
+        let reply = client.post(format!("{url}/resume")).send().await.unwrap();
+        assert_eq!(reply.status(), reqwest::StatusCode::CONFLICT);
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["error"], "orchestration_checkpoint_required");
+        assert_eq!(get_task_status(&client, &url).await, "interrupted");
+    }
+    assert_eq!(std::fs::read(&partial).unwrap(), b"saved before interruption");
+}
+
+async fn get_task_status(client: &reqwest::Client, url: &str) -> String {
+    let task: serde_json::Value = client.get(url).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    task["status"].as_str().unwrap().to_owned()
+}
