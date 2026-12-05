@@ -48,6 +48,35 @@ class TaskReliabilityTests(unittest.TestCase):
             self.assertFalse(verify_outputs(output)["report_totals_and_refs"])
 
 
+    def test_reconciliation_rejects_repeated_json_keys_and_wrong_totals(self):
+        from task_reliability_eval import expected_reconciliation, verify_outputs
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            artifact = output / "rapprochement.json"
+            original = json.dumps(expected_reconciliation())
+            (output / "rapport.txt").write_text(
+                "references_en_ecart: N02, S01, S03\ncommande_eur: 1570\n"
+                "reception_eur: 1390\nmanque_eur: 180\nmanque_unites: 6\n",
+                encoding="utf-8",
+            )
+            artifact.write_text(original, encoding="utf-8")
+            self.assertTrue(all(verify_outputs(output).values()))
+            for field, altered in (
+                ('"commande_eur": 1570', '"commande_eur": 999, "commande_eur": 1570'),
+                ('"ref": "N01"', '"ref": "wrong", "ref": "N01"'),
+                ('"manque_unites": 6', '"manque_unites": 6, "manque_unites": 6'),
+                ('"reception_eur": 1390', '"reception_eur": 1391'),
+            ):
+                with self.subTest(field=field):
+                    self.assertIn(field, original)
+                    artifact.write_text(original.replace(field, altered, 1), encoding="utf-8")
+                    self.assertEqual(
+                        verify_outputs(output),
+                        {"json_exact": False, "report_totals_and_refs": True},
+                    )
+
+
 class RealAgenticEvalTests(unittest.TestCase):
     def test_per_call_provider_receipt_survives_a_router_metrics_reset(self):
         self.assertEqual(eval_runner.provider_model_evidence("test:1b","test:1b",["test:1b"],[],[{"model":"test:1b","provider":"ollama"}]),(True,"ollama"))

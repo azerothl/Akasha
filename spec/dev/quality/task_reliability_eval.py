@@ -33,11 +33,24 @@ def expected_reconciliation():
             "manque_eur": ordered - received, "manque_unites": sum(line["manque"] for line in lines)}
 
 
+def unique_json_object(pairs):
+    """Reject ambiguous reconciliation objects instead of accepting the last value."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 def verify_outputs(directory):
     expected = expected_reconciliation()
     json_passed = report_passed = False
     try:
-        actual = json.loads((directory / "rapprochement.json").read_text(encoding="utf-8-sig"))
+        actual = json.loads(
+            (directory / "rapprochement.json").read_text(encoding="utf-8-sig"),
+            object_pairs_hook=unique_json_object,
+        )
         actual["lignes"] = sorted(actual["lignes"], key=lambda line: line["ref"])
         keys = ("commande_eur", "reception_eur", "manque_eur", "manque_unites")
         json_passed = (actual == expected and all(type(actual[key]) is int for key in keys)
