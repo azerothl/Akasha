@@ -14,6 +14,179 @@ eval_runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(eval_runner)
 
 
+class TaskReliabilityTests(unittest.TestCase):
+    def test_exact_reconciliation_and_a_wrong_report(self):
+        from task_reliability_eval import expected_reconciliation, verify_outputs
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            self.assertFalse(any(verify_outputs(output).values()))
+            expected = expected_reconciliation()
+            self.assertEqual(expected["commande_eur"], 1570)
+            self.assertEqual(expected["reception_eur"], 1390)
+            self.assertEqual(expected["manque_eur"], 180)
+            self.assertEqual(expected["manque_unites"], 6)
+            (output / "rapprochement.json").write_text(json.dumps(expected), encoding="utf-8")
+            report = output / "rapport.txt"
+            summary = (
+                "references_en_ecart: N02, S01, S03\ncommande_eur: 1570\n"
+                "reception_eur: 1390\nmanque_eur: 180\nmanque_unites: 6\n"
+            )
+            report.write_text(summary, encoding="utf-8")
+            self.assertTrue(all(verify_outputs(output).values()))
+            for refs, valid in (
+                ("S03, N02, S01", True),
+                ("N02, N02, S01, S03", False),
+                ("N02, S01", False),
+                ("N02, S01, S03, X01", False),
+                ("N02, S01, S03,", False),
+            ):
+                with self.subTest(refs=refs):
+                    report.write_text(summary.replace("N02, S01, S03", refs), encoding="utf-8")
+                    self.assertEqual(verify_outputs(output)["report_totals_and_refs"], valid)
+            report.write_text(summary.replace("manque_eur: 180", "manque_eur: 181"), encoding="utf-8")
+            self.assertFalse(verify_outputs(output)["report_totals_and_refs"])
+
+
+    def test_reconciliation_rejects_repeated_json_keys_and_wrong_totals(self):
+        from task_reliability_eval import expected_reconciliation, verify_outputs
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            artifact = output / "rapprochement.json"
+            original = json.dumps(expected_reconciliation())
+            (output / "rapport.txt").write_text(
+                "references_en_ecart: N02, S01, S03\ncommande_eur: 1570\n"
+                "reception_eur: 1390\nmanque_eur: 180\nmanque_unites: 6\n",
+                encoding="utf-8",
+            )
+            artifact.write_text(original, encoding="utf-8")
+            self.assertTrue(all(verify_outputs(output).values()))
+            for field, altered in (
+                ('"commande_eur": 1570', '"commande_eur": 999, "commande_eur": 1570'),
+                ('"ref": "N01"', '"ref": "wrong", "ref": "N01"'),
+                ('"manque_unites": 6', '"manque_unites": 6, "manque_unites": 6'),
+                ('"reception_eur": 1390', '"reception_eur": 1391'),
+            ):
+                with self.subTest(field=field):
+                    self.assertIn(field, original)
+                    artifact.write_text(original.replace(field, altered, 1), encoding="utf-8")
+                    self.assertEqual(
+                        verify_outputs(output),
+                        {"json_exact": False, "report_totals_and_refs": True},
+                    )
+
+
+    def test_quote_requires_one_exact_numeric_answer(self):
+        from task_reliability_eval import verify_amount
+
+        self.assertTrue(verify_amount('```json\n{"montant_eur":288.00}\n```', "montant_eur", 288))
+        for response in (
+            '{"montant_eur":2880}',
+            '{"montant_eur":"288"}',
+            '{"montant_eur":288,"montant_eur":288}',
+            '{"montant_eur":288,"total":290}',
+            "Le montant n'est pas de 288 EUR.",
+        ):
+            with self.subTest(response=response):
+                self.assertFalse(verify_amount(response, "montant_eur", 288))
+
+    def test_citation_requires_exact_quote_and_selected_document(self):
+        from task_reliability_eval import PENALTY_QUOTE, verify_citation
+
+        result = {
+            "response": json.dumps({"penalite_eur_par_jour": 75, "citation": PENALTY_QUOTE}),
+            "references": [{"reference": {"document_id": "selected"}, "excerpt": PENALTY_QUOTE}],
+        }
+        self.assertTrue(all(verify_citation(result, "selected").values()))
+        self.assertFalse(verify_citation(result, "other")["right_document_and_passage"])
+        result["references"][0]["excerpt"] = "La somme de 75 EUR correspond au prix de livraison."
+        self.assertFalse(verify_citation(result, "selected")["right_document_and_passage"])
+        result["response"] = json.dumps({"penalite_eur_par_jour": 75, "citation": "75 EUR"})
+        self.assertFalse(verify_citation(result, "selected")["rate_and_verbatim_quote"])
+
+    def test_terminal_verdict_requires_matching_event_from_root(self):
+        from task_reliability_eval import terminal_event_matches
+
+        outcome = {"result": "success", "response": "Verified."}
+        root = {"task_id": "root", "event_type": "task_completed", "payload": {"outcome": outcome}}
+        unrelated = {"task_id": "child", "event_type": "task_failed", "payload": {}}
+        self.assertTrue(terminal_event_matches("root", "completed", outcome, [unrelated, root]))
+        self.assertFalse(terminal_event_matches("root", "completed", outcome, [unrelated]))
+        self.assertFalse(terminal_event_matches("root", "failed", outcome, [root]))
+        self.assertFalse(terminal_event_matches(
+            "root", "completed", {**outcome, "response": "Wrong."}, [root],
+        ))
+        self.assertFalse(terminal_event_matches(
+            "root", "completed", outcome, [root, {**unrelated, "task_id": "root"}],
+        ))
+        self.assertIsNone(terminal_event_matches("root", "waiting_user_input", outcome, []))
+
+    def test_session_probes_use_distinct_sessions_and_reject_leaks(self):
+        from task_reliability_eval import session_checks
+
+        token = "FICHE-4D8AAB62"
+        def fake_case(_base, _name, prompt, _timeout, **options):
+            self.assertNotIn(token, prompt)
+            self.assertFalse(options["incognito"])
+            return {"status": "completed", "response": token}
+
+        with patch("task_reliability_eval.run_case", side_effect=fake_case) as send:
+            results = list(session_checks("http://127.0.0.1:8080", 10, token, "apres-redemarrage"))
+        self.assertTrue(results[0]["passed"])
+        self.assertFalse(results[1]["passed"])
+        self.assertEqual([call.kwargs["session_id"] for call in send.call_args_list], ["contexte-a", "contexte-b"])
+
+
+    def test_operator_only_matches_live_child_round_limit_with_bound_request(self):
+        from task_reliability_eval import ROUND_LIMIT_CHOICES, verified_round_limit_wait
+
+        child = "4496f1c1-5d4d-448f-99cc-b7b270f1de00"
+        item = {
+            "task_id": child, "request_id": "72e796d5-0d8c-4968-a811-a6e3253ea86d",
+            "choices": ROUND_LIMIT_CHOICES, "question": "Round limit", "context": "Tool budget",
+        }
+        live = {"status": "waiting_user_input", "pending_human_input": [item]}
+        event = {"event_type": "task_waiting_user_input", "task_id": child,
+                 "payload": {**item, "tool_round_limit": True}}
+        self.assertEqual(verified_round_limit_wait("root", live, [event]), item)
+        self.assertIsNone(verified_round_limit_wait(child, live, [event]))
+        self.assertIsNone(verified_round_limit_wait("root", {**live, "pending_human_input": [item, item]}, [event]))
+        for changes in ({"tool_round_limit": False}, {"tool_approval": True},
+                        {"tool": "ask_user"}, {"request_id": "wrong"}, {"choices": ["Continue"]}):
+            with self.subTest(changes=changes):
+                wrong = {**event, "payload": {**event["payload"], **changes}}
+                self.assertIsNone(verified_round_limit_wait("root", live, [wrong]))
+
+    def test_operator_does_not_post_to_unverified_request(self):
+        from task_reliability_eval import exercise_round_limit
+
+        result = {"task_id": "root", "status": "waiting_user_input"}
+        waiting = {"status": "waiting_user_input", "pending_human_input": []}
+        with patch("task_reliability_eval.http_json", side_effect=[waiting, {"events": []}]) as api:
+            _, activity = exercise_round_limit("http://127.0.0.1:8080", result, 10)
+        self.assertEqual(activity["status"], "not_exercised")
+        self.assertTrue(all(call.args[1] == "GET" for call in api.call_args_list))
+
+    def test_operator_replays_stop_only_if_child_is_terminal_without_pending_input(self):
+        from task_reliability_eval import replay_consumed_stop
+
+        base = "http://127.0.0.1:8080"
+        child = "4496f1c1-5d4d-448f-99cc-b7b270f1de00"
+        body = {"request_id": "72e796d5-0d8c-4968-a811-a6e3253ea86d", "response": "Arrêter"}
+        path = f"/api/tasks/{child}"
+        with patch("task_reliability_eval.http_json", side_effect=[
+            {"status": "failed"}, RuntimeError(f"HTTP 404 for GET {path}/human-input"),
+            RuntimeError(f"HTTP 404 for POST {path}/human-reply"),
+        ]) as api:
+            self.assertTrue(replay_consumed_stop(base, child, body))
+            api.assert_called_with(base, "POST", path + "/human-reply", body)
+        for replies in ([{"status": "running"}], [{"status": "failed"}, {"request_id": "another-request"}]):
+            with self.subTest(replies=replies), patch("task_reliability_eval.http_json", side_effect=replies) as api:
+                self.assertFalse(replay_consumed_stop(base, child, body))
+                self.assertTrue(all(call.args[1] == "GET" for call in api.call_args_list))
+
+
 class RealAgenticEvalTests(unittest.TestCase):
     def test_per_call_provider_receipt_survives_a_router_metrics_reset(self):
         self.assertEqual(eval_runner.provider_model_evidence("test:1b","test:1b",["test:1b"],[],[{"model":"test:1b","provider":"ollama"}]),(True,"ollama"))

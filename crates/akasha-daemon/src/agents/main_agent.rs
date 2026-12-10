@@ -927,6 +927,12 @@ User message:\n{}",
             anyhow::bail!("task not resumable (status: {})", task.status.as_str());
         }
         if crate::studio_recovery::is_active(task_id){anyhow::bail!("task execution is still stopping; retry resume when it is inactive");}
+        if !studio {
+            let root = store.lineage_root_task_id(task_id)?;
+            if store.get(root)?.is_some_and(|task| task.assigned_agent == "orchestrator") {
+                anyhow::bail!("orchestration_checkpoint_required: la tâche orchestrée a été interrompue sans point de reprise vérifiable. Examinez les livrables déjà produits et soumettez une demande pour les étapes restantes.");
+            }
+        }
         let checkpoint=if studio {Some(crate::studio_recovery::request_resume(store_path,task_id).map_err(anyhow::Error::msg)?)}else{None};
         // Remember the original status so we can roll back on channel closure.
         let original_status = task.status;
@@ -1008,6 +1014,37 @@ mod tests {
         let agent=super::MainAgent::new(bus,super::OrchestratorSender::new(tx.clone(),tx.clone()),std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),crate::studio::new_studio_disk_root_registry()).with_direct_conversation_tx(tx);
         assert!(agent.resume_task(&db,id).unwrap_err().to_string().starts_with("document_reindex_required"));
         assert_eq!(store.get(id).unwrap().unwrap().status,akasha_store::TaskStatus::Interrupted);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_orchestrated_tasks_are_not_replayed_as_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("tasks.db");
+        let root = uuid::Uuid::new_v4();
+        let child = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let store = akasha_store::TaskStore::open(&db).unwrap();
+        for (id, parent_task_id, assigned_agent) in [(root, None, "orchestrator"), (child, Some(root), "documentalist")] {
+            store.insert(&akasha_store::Task {
+                id, parent_task_id, assigned_agent: assigned_agent.into(),
+                status: akasha_store::TaskStatus::Interrupted, created_at: now, updated_at: now,
+                initial_message: Some("Produce the remaining report".into()), studio_project_id: None,
+            }).unwrap();
+        }
+        drop(store);
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(tx.clone(), tx.clone()),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx);
+        for id in [root, child] {
+            assert!(agent.resume_task(&db, id).unwrap_err().to_string().starts_with("orchestration_checkpoint_required:"));
+            let store = akasha_store::TaskStore::open(&db).unwrap();
+            assert_eq!(store.get(id).unwrap().unwrap().status, akasha_store::TaskStatus::Interrupted);
+        }
         assert!(rx.try_recv().is_err());
     }
 

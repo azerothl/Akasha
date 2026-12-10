@@ -896,6 +896,7 @@ impl Daemon {
                 progress.clone(),
                 llm_router.clone(),
                 task_completion.clone(),
+                human_input_store.clone(),
                 long_term_client.clone(),
                 Some(short_term.clone()),
             ));

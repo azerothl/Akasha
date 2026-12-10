@@ -29,6 +29,30 @@ mod human_reply_delivery_tests {
         let pending = crate::api::PendingHumanInput { request_id:Some("current".into()), question:"Continue?".into(), context:String::new(), choices:None, response_tx:tx };
         (task, [(task, pending)].into_iter().collect(), rx)
     }
+    #[tokio::test]
+    async fn pending_child_question_is_visible_on_its_parent() {
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        let profile = tempfile::tempdir().unwrap();
+        let db = profile.path().join("tasks.db");
+        let (child, pending, receiver) = question();
+        let root = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let store = TaskStore::open(&db).unwrap();
+        for (id, parent_task_id) in [(root, None), (child, Some(root))] {
+            store.insert(&Task {
+                id, parent_task_id, status: TaskStatus::Running, assigned_agent: "conversation".into(),
+                created_at: now, updated_at: now, initial_message: None, studio_project_id: None,
+            }).unwrap();
+        }
+        let waiting = crate::api::new_human_input_store();
+        *waiting.write().await = pending;
+        let questions = super::active_human_input_by_lineage(&db, Some(&waiting)).await;
+        assert_eq!(questions[&root][0]["task_id"], child.to_string());
+        assert_eq!(questions[&child][0]["request_id"], "current");
+        drop(receiver);
+        assert!(super::active_human_input_by_lineage(&db, Some(&waiting)).await.is_empty());
+    }
+
     #[test]
     fn stale_or_blank_reply_never_consumes_current_question() {
         let (task, mut pending, mut rx) = question();
@@ -143,7 +167,41 @@ fn queue_delivery_requires_running_target(
     requested_mode.is_some() && resolved_target.is_none()
 }
 
-pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<String>) -> String {
+async fn active_human_input_by_lineage(
+    store_path: &Path,
+    waiting: Option<&HumanInputStore>,
+) -> std::collections::HashMap<Uuid, Vec<serde_json::Value>> {
+    let Some(waiting) = waiting else { return Default::default() };
+    let snapshot: Vec<_> = waiting.read().await.iter()
+        .filter(|(_, pending)| !pending.response_tx.is_closed())
+        .map(|(id, pending)| (*id, serde_json::json!({
+            "task_id": id,
+            "request_id": pending.request_id,
+            "question": pending.question,
+            "context": pending.context,
+            "choices": pending.choices,
+        }))).collect();
+    let mut by_task: std::collections::HashMap<Uuid, Vec<serde_json::Value>> = Default::default();
+    let Ok(store) = TaskStore::open(store_path) else { return by_task };
+    for (mut id, question) in snapshot {
+        for _ in 0..32 {
+            let Ok(Some(task)) = store.get(id) else { break };
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) {
+                break;
+            }
+            by_task.entry(id).or_default().push(question.clone());
+            let Some(parent) = task.parent_task_id else { break };
+            id = parent;
+        }
+    }
+    by_task
+}
+
+pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<String>, waiting: Option<&HumanInputStore>) -> String {
+    let waits = active_human_input_by_lineage(store_path, waiting).await;
+    let visible_status = |task: &akasha_store::Task| {
+        if waits.contains_key(&task.id) { TaskStatus::WaitingUserInput } else { task.status.clone() }
+    };
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
@@ -155,7 +213,7 @@ pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<Strin
     if let Some(ref status) = status_filter {
         let status = status.trim().to_lowercase();
         if !status.is_empty() {
-            tasks.retain(|t| t.status.as_str() == status);
+            tasks.retain(|t| visible_status(t).as_str() == status);
         }
     }
     let list: Vec<serde_json::Value> = tasks
@@ -179,7 +237,7 @@ pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<Strin
             serde_json::json!({
                 "id": t.id.to_string(),
                 "parent_task_id": t.parent_task_id.map(|u| u.to_string()),
-                "status": t.status.as_str(),
+                "status": visible_status(&t).as_str(),
                 "assigned_agent": t.assigned_agent,
                 "created_at": t.created_at.to_rfc3339(),
                 "updated_at": t.updated_at.to_rfc3339(),
@@ -944,7 +1002,12 @@ pub(crate) async fn resume_task(store_path: &Path, id: Uuid, main_agent: &crate:
             json_response("200 OK", &body.to_string())
         }
         Err(e) => {
-            let body = serde_json::json!({ "error": "resume_failed", "detail": e.to_string() });
+            let detail = e.to_string();
+            if let Some(message) = detail.strip_prefix("orchestration_checkpoint_required: ") {
+                let body = serde_json::json!({ "error": "orchestration_checkpoint_required", "detail": message });
+                return json_response("409 Conflict", &body.to_string());
+            }
+            let body = serde_json::json!({ "error": "resume_failed", "detail": detail });
             json_response("500 Internal Server Error", &body.to_string())
         }
     }
@@ -1078,7 +1141,9 @@ pub(crate) async fn get_task_status(
     progress: &ProgressCache,
     task_usage_store: &TaskUsageStore,
     id: Uuid,
+    waiting: Option<&HumanInputStore>,
 ) -> String {
+    let waits = active_human_input_by_lineage(store_path, waiting).await;
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
@@ -1273,6 +1338,12 @@ pub(crate) async fn get_task_status(
     });
     if let Ok(Some(outcome)) = store.get_outcome(id) {
         body["outcome"] = outcome;
+    }
+    if let Some(questions) = waits.get(&id) {
+        if matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) {
+            body["status"] = TaskStatus::WaitingUserInput.as_str().into();
+            body["pending_human_input"] = serde_json::json!(questions);
+        }
     }
     if let Some(u) = todos_updated_at {
         body["todos_updated_at"] = serde_json::Value::String(u);
@@ -2913,7 +2984,7 @@ if method == "POST" && path == "/api/message" {
             decode_url_component(raw)
         })
     });
-    return Some(get_task_list(store_path, status_filter).await);
+    return Some(get_task_list(store_path, status_filter, human_input_store.as_ref()).await);
 }
 // GET /api/pending-human-input — list all tasks waiting for user input (so UI can show notifications after reload or when user was away)
 if method == "GET" && path == "/api/pending-human-input" {
@@ -3035,7 +3106,7 @@ if path.starts_with("/api/tasks/") {
                 return Some(json_response("404 Not Found", &serde_json::json!({ "error": "no_pending_human_input", "task_id": id.to_string() }).to_string()));
             }
             if method == "GET" {
-                return Some(get_task_status(store_path, progress, task_usage_store, id).await);
+                return Some(get_task_status(store_path, progress, task_usage_store, id, human_input_store.as_ref()).await);
             }
         }
     }

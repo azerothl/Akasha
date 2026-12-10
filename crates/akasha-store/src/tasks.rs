@@ -208,6 +208,17 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Keep a live worker's lease until the decision deadline. A missing
+    /// lease is left missing so a cancelled worker cannot acquire it again.
+    pub fn extend_lease_until(&self, task_id: Uuid, deadline: DateTime<Utc>) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE task_leases SET expires_at = ?2
+             WHERE task_id = ?1 AND julianday(expires_at) < julianday(?2)",
+            rusqlite::params![task_id.to_string(), deadline.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_lease(&self, task_id: Uuid) -> anyhow::Result<()> {
         self.conn
             .execute("DELETE FROM task_leases WHERE task_id = ?1", [task_id.to_string()])?;
@@ -351,10 +362,22 @@ impl TaskStore {
     }
 
     pub fn insert(&self, task: &Task) -> anyhow::Result<()> {
-        self.conn.execute(
+        self.insert_task(task, false).map(|_| ())
+    }
+
+    /// Register the child and check the parent in one statement.
+    pub fn insert_child_if_parent_running(&self, task: &Task) -> anyhow::Result<bool> {
+        self.insert_task(task, true)
+    }
+
+    fn insert_task(&self, task: &Task, require_running_parent: bool) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
             r#"
             INSERT INTO tasks (id, parent_task_id, status, assigned_agent, created_at, updated_at, initial_message, studio_project_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+            WHERE NOT ?9 OR EXISTS (
+                SELECT 1 FROM tasks WHERE id = ?2 AND status IN ('running', 'waiting_user_input')
+            )
             "#,
             rusqlite::params![
                 task.id.to_string(),
@@ -365,9 +388,10 @@ impl TaskStore {
                 task.updated_at.to_rfc3339(),
                 task.initial_message.as_deref(),
                 task.studio_project_id.as_deref(),
+                require_running_parent,
             ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn update_assigned_agent(&self, id: Uuid, agent: &str) -> anyhow::Result<()> {
@@ -564,6 +588,23 @@ impl TaskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_input_extends_existing_lease_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = super::TaskStore::open(&directory.path().join("tasks.db")).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let deadline = now + chrono::Duration::minutes(5);
+        store.upsert_lease(id, "worker", 10).unwrap();
+        store.extend_lease_until(id, deadline).unwrap();
+        store.extend_lease_until(id, now).unwrap();
+        assert!(!store.expired_leases(deadline - chrono::Duration::seconds(1), 10).unwrap().contains(&id));
+        assert!(store.expired_leases(deadline, 10).unwrap().contains(&id));
+        store.clear_lease(id).unwrap();
+        store.extend_lease_until(id, deadline).unwrap();
+        assert!(!store.expired_leases(deadline, 10).unwrap().contains(&id));
+    }
 
     #[test]
     fn streaming_text_does_not_evict_tool_receipts() {
