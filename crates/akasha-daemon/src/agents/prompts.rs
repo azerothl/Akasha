@@ -92,7 +92,7 @@ fn is_production_or_qa_agent(agent_type: &str) -> bool {
 pub const ORCHESTRATOR_SOFT_OUTPUT_HINT: &str = "Use TOOL: lines when the user needs concrete actions. Plain narrative is fine; no mandatory trailing ```json``` contract block unless your agent profile already requires it.";
 
 /// Stricter hint when the plan lists mandatory workspace deliverables (disk check by orchestrator).
-pub const ORCHESTRATOR_DELIVERABLES_TOOL_HINT: &str = "This step lists mandatory workspace paths: you MUST issue TOOL: write_file and/or edit_file/search_replace so each file exists. Gather required inputs first, then write each requested output using its exact path — plain narrative or code blocks alone are insufficient. After files exist you may summarize; no mandatory trailing ```json``` contract unless your agent profile requires it.";
+pub const ORCHESTRATOR_DELIVERABLES_TOOL_HINT: &str = "This step lists mandatory workspace paths: you MUST issue TOOL: write_file and/or edit_file/search_replace so each file exists. Gather required inputs first, then write each requested output at its exact path. In a turn with multiline file writes, emit only tool calls and the exact file contents. A trailing summary becomes part of the last file. On a subsequent turn, read back each output and check the requested format and values before reporting the result. Plain narrative or code blocks alone cannot satisfy a file requirement.";
 
 /// Build the full message for a sub-agent: shared plan as Context, objective = sub-message (+ contract rules by agent kind).
 /// When `deliverables_required`, prepends a hard requirement block and tightens success criteria so models do not stop without `write_file`.
