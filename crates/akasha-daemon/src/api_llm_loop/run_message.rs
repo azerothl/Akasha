@@ -67,15 +67,20 @@ fn write_file_reminder_for_policy(
     }
 }
 
-async fn studio_round_limit_choice(store: &Option<HumanInputStore>, bus: &EventBus, store_path: &std::path::Path, task: Uuid, round: u32, max: u32) -> Option<String> {
-    let store = store.as_ref()?;
-    const WAIT_SECONDS: u64 = 300;
+fn extend_human_wait_lease(store_path: &std::path::Path, task: Uuid, timeout_secs: u64) {
+    // The margin lets the timeout handler record its outcome before the lease scan.
     if let Err(error) = TaskStore::open(store_path).and_then(|tasks| tasks.extend_lease_until(
         task,
-        chrono::Utc::now() + chrono::Duration::seconds(WAIT_SECONDS as i64 + 15),
+        chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 15),
     )) {
         tracing::warn!(%task, %error, "Cannot extend task lease for user input");
     }
+}
+
+async fn studio_round_limit_choice(store: &Option<HumanInputStore>, bus: &EventBus, store_path: &std::path::Path, task: Uuid, round: u32, max: u32) -> Option<String> {
+    let store = store.as_ref()?;
+    const WAIT_SECONDS: u64 = 300;
+    extend_human_wait_lease(store_path, task, WAIT_SECONDS);
     let question = "Limite de tours d'outils atteinte. Souhaitez-vous continuer la tâche ?".to_string();
     let context = format!("La tâche a utilisé {round} tours d'outils (max {max}). Une reprise exige une nouvelle décision ; aucune ancienne approbation n'est réutilisée.");
     let choices = vec!["Continuer (+10 tours)".to_string(), "Réinitialiser et continuer (+10 tours)".to_string(), "Arrêter".to_string()];
@@ -3764,6 +3769,7 @@ pub(crate) async fn run_message_via_llm(
                             match &human_input_store {
                                 Some(store) => {
                                     const APPROVAL_TIMEOUT_SECS: u64 = 300;
+                                    extend_human_wait_lease(&store_path, task_id, APPROVAL_TIMEOUT_SECS);
                                     // Redact write-like tool args entirely; truncate others to avoid leaking secrets/blobs.
                                     const MAX_APPROVAL_ARG_LEN: usize = 80;
                                     let args_preview: String = if matches!(effective_role_tool,"git_commit"|"git_push"|"github_create_pr") {
@@ -4067,6 +4073,8 @@ pub(crate) async fn run_message_via_llm(
                                             (false, format!("[ask_user] invalid JSON: question required. Got: {}", body.chars().take(100).collect::<String>()), None)
                                         } else {
                                             if code_studio_disk_task {if let Err(error)={explicit_file_goals.clear();scope_unchanged=false;crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_human",serde_json::json!({"tool":"ask_user","question":question,"choices":choices}),(&current_prompt,round,max_tool_rounds,&run_outcome))}{run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}}
+                                            const HUMAN_INPUT_TIMEOUT_SECS: u64 = 3600;
+                                            extend_human_wait_lease(&store_path, task_id, HUMAN_INPUT_TIMEOUT_SECS);
                                             let (tx, rx) = tokio::sync::oneshot::channel();
                                             let request_id=Uuid::new_v4().to_string();
                                             let pending = PendingHumanInput {
@@ -4094,7 +4102,6 @@ pub(crate) async fn run_message_via_llm(
                                                 )
                                                 .with_correlation(task_id),
                                             );
-                                            const HUMAN_INPUT_TIMEOUT_SECS: u64 = 3600;
                                             match tokio::time::timeout(
                                                 std::time::Duration::from_secs(
                                                     HUMAN_INPUT_TIMEOUT_SECS,

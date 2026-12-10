@@ -21,7 +21,7 @@ use futures_util::future::join_all;
 use crate::agent_profile::AgentProfile;
 use crate::personality;
 use crate::agent_contracts::ContractRegistry;
-use crate::api::{learn_from_task_outcome_async, message_suggests_tool_only_action, ProgressCache, TaskCompletionRegistry};
+use crate::api::{learn_from_task_outcome_async, message_suggests_tool_only_action, HumanInputStore, ProgressCache, TaskCompletionRegistry};
 use crate::latency::{clear_task_milestones, emit_timeline_for_task, emit_timeline_once_for_task, env_duration_ms, log_latency_metric};
 use crate::session_state;
 use crate::memory::ShortTermStore;
@@ -210,6 +210,38 @@ fn child_retry_timeout() -> std::time::Duration {
 
 fn deliverable_retry_timeout() -> std::time::Duration {
     env_duration_ms("AKASHA_DELIVERABLE_RETRY_TIMEOUT_MS", 90_000)
+}
+
+/// Spend the worker budget only while it can make progress. The worker's
+/// own deadline still bounds a pending question independently of this wait.
+async fn wait_for_child(
+    notify: &tokio::sync::Notify,
+    human_input: &HumanInputStore,
+    child_id: Uuid,
+    budget: std::time::Duration,
+) -> bool {
+    use tokio::time::{sleep, Instant};
+    let mut remaining = budget;
+    let sample = std::time::Duration::from_millis(250);
+    loop {
+        let start = Instant::now();
+        let pending = human_input.read().await.get(&child_id)
+            .is_some_and(|request| !request.response_tx.is_closed());
+        let delay = if pending { sample } else { sample.min(remaining) };
+        tokio::select! {
+            biased;
+            _ = notify.notified() => return true,
+            _ = sleep(delay) => {}
+        }
+        let still_pending = human_input.read().await.get(&child_id)
+            .is_some_and(|request| !request.response_tx.is_closed());
+        if !pending && !still_pending {
+            remaining = remaining.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+        }
+    }
 }
 
 fn child_output_needs_retry(content: &str) -> bool {
@@ -915,11 +947,11 @@ fn workspace_deliverable_satisfied(workspace_root: &Path, raw: &str) -> bool {
     true
 }
 
-/// Deduplicated missing deliverable paths from the plan (first spelling wins); keys normalized for case-insensitive dedup.
-fn collect_missing_plan_deliverables(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<String> {
+/// Check each distinct declared workspace artifact (first spelling wins).
+fn collect_plan_deliverable_checks(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<(String, bool)> {
     use std::collections::HashSet;
     let mut seen_keys = HashSet::new();
-    let mut missing = Vec::new();
+    let mut checks = Vec::new();
     for step in &plan.steps {
         let Some(deliverables) = step.deliverables.as_ref() else {
             continue;
@@ -930,136 +962,20 @@ fn collect_missing_plan_deliverables(plan: &ExecutionPlan, workspace_root: &Path
                 continue;
             }
             let rel = deliverable_workspace_rel(raw);
-            if !deliverable_rel_is_safe(&rel) {
-                continue;
-            }
-            let key = deliverable_rel_normalized_dir(&rel).to_lowercase();
-            if key.is_empty() {
-                continue;
-            }
-            if !seen_keys.insert(key) {
-                continue;
-            }
-            if !workspace_deliverable_satisfied(workspace_root, raw) {
-                missing.push(raw.to_string());
+            let logical_path = deliverable_rel_normalized_dir(&rel);
+            let logical_path = if cfg!(windows) { logical_path.to_lowercase() } else { logical_path };
+            if seen_keys.insert((logical_path, deliverable_targets_directory(raw, &rel))) {
+                checks.push((raw.to_string(), workspace_deliverable_satisfied(workspace_root, raw)));
             }
         }
     }
-    missing
+    checks
 }
 
-/// When LLM remediation does not emit write_file, create minimal on-disk stubs for
-/// text-based deliverables so the user can edit/replace content.
-///
-/// Binary-format deliverables (e.g. `.pdf`, `.pptx`) are intentionally skipped: writing a
-/// UTF-8 text stub to a binary-format path would create a file that standard readers cannot
-/// open, and `workspace_deliverable_satisfied` would incorrectly treat the deliverable as
-/// complete.  Those formats are left missing so the caller can surface the failure to the user.
-async fn write_missing_deliverables_fs_fallback(
-    workspace_root: &Path,
-    deliverables: &[String],
-    root_task_id: Uuid,
-) -> Vec<String> {
-    fn stub_body(rel_lower: &str, root: Uuid) -> String {
-        let rid = root.to_string();
-        if rel_lower.ends_with(".ipynb") {
-            return serde_json::json!({
-                "nbformat": 4,
-                "nbformat_minor": 5,
-                "metadata": {
-                    "akasha_auto_deliverable": true,
-                    "root_task_id": rid,
-                },
-                "cells": [{
-                    "cell_type": "markdown",
-                    "metadata": {},
-                    "source": ["_(Akasha placeholder — replace with notebook content.)_"],
-                }],
-            })
-            .to_string();
-        }
-        if rel_lower.ends_with(".json") {
-            return serde_json::json!({
-                "_akasha_auto_deliverable": true,
-                "root_task_id": rid,
-                "note": "Placeholder JSON — replace with real data.",
-                "items": [],
-            })
-            .to_string();
-        }
-        if rel_lower.ends_with(".py") {
-            return format!(
-                r#"# Akasha auto-deliverable (root_task_id={rid})
-"""Placeholder: agent did not write this file before aggregation."""
-raise NotImplementedError("Replace with implementation from the project plan.")
-"#
-            );
-        }
-        if rel_lower.ends_with(".yaml") || rel_lower.ends_with(".yml") {
-            return format!(
-                "# Akasha auto-deliverable root_task_id: {rid}\nplaceholder: true\n"
-            );
-        }
-        // .md and default
-        format!(
-            "# Deliverable (auto)\n\n\
-             **Root task:** `{rid}`\n\n\
-             This file was created by the Akasha orchestrator because the planned step did not write it before final aggregation. \
-             Replace this placeholder with the intended content.\n"
-        )
-    }
-
-    let mut written = Vec::new();
-    for d in deliverables {
-        let raw = d.trim();
-        if raw.is_empty() {
-            continue;
-        }
-        let rel = deliverable_workspace_rel(raw);
-        if rel.trim().is_empty() {
-            continue;
-        }
-        if !deliverable_rel_is_safe(&rel) {
-            continue;
-        }
-        // Do not auto-create stubs at absolute filesystem paths; only write inside the workspace.
-        if std::path::Path::new(&rel).is_absolute() {
-            continue;
-        }
-        let norm = deliverable_rel_normalized_dir(&rel);
-        if norm.is_empty() {
-            continue;
-        }
-        let path = workspace_root.join(&norm);
-        if deliverable_targets_directory(raw, &rel) {
-            if tokio::fs::create_dir_all(&path).await.is_ok() {
-                let marker = path.join(".akasha_deliverable_dir");
-                let note = format!(
-                    "Akasha auto-created deliverable directory (root_task_id={})\n",
-                    root_task_id
-                );
-                let _ = tokio::fs::write(&marker, note.as_bytes()).await;
-                written.push(norm);
-            }
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            if tokio::fs::create_dir_all(parent).await.is_err() {
-                continue;
-            }
-        }
-        let lower = norm.to_lowercase();
-        // Binary-format deliverables cannot be represented as UTF-8 text stubs.
-        // Skip them so the caller reports the missing artifact instead of masking failure.
-        if lower.ends_with(".pdf") || lower.ends_with(".pptx") {
-            continue;
-        }
-        let body = stub_body(&lower, root_task_id);
-        if tokio::fs::write(&path, body.as_bytes()).await.is_ok() {
-            written.push(norm);
-        }
-    }
-    written
+fn collect_missing_safe_deliverables(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<String> {
+    collect_plan_deliverable_checks(plan, workspace_root).into_iter()
+        .filter_map(|(path, present)| (!present && deliverable_rel_is_safe(&deliverable_workspace_rel(&path))).then_some(path))
+        .collect()
 }
 
 /// Decompose a user request into one or more subtasks via LLM. Falls back to single "conversation" on error, timeout or empty.
@@ -1346,6 +1262,7 @@ pub struct Orchestrator {
     progress: ProgressCache,
     llm_router: Arc<akasha_llm::LLMRouter>,
     task_completion: TaskCompletionRegistry,
+    human_input: HumanInputStore,
     long_term_client: Option<LongTermMemoryClient>,
     short_term: Option<Arc<ShortTermStore>>,
 }
@@ -1360,6 +1277,7 @@ impl Orchestrator {
         progress: ProgressCache,
         llm_router: Arc<akasha_llm::LLMRouter>,
         task_completion: TaskCompletionRegistry,
+        human_input: HumanInputStore,
         long_term_client: Option<LongTermMemoryClient>,
         short_term: Option<Arc<ShortTermStore>>,
     ) -> Self {
@@ -1372,6 +1290,7 @@ impl Orchestrator {
             progress,
             llm_router,
             task_completion,
+            human_input,
             long_term_client,
             short_term,
         }
@@ -1390,6 +1309,7 @@ impl Orchestrator {
             let progress = self.progress.clone();
             let llm_router = self.llm_router.clone();
             let task_completion = self.task_completion.clone();
+            let human_input = self.human_input.clone();
             let long_term_client = self.long_term_client.clone();
             let short_term = self.short_term.clone();
             let root_task_id = task.task_id;
@@ -1412,6 +1332,7 @@ impl Orchestrator {
                     progress,
                     llm_router,
                     task_completion,
+                    human_input,
                     long_term_client,
                     short_term,
                     execution_mode,
@@ -1439,6 +1360,7 @@ async fn process_root_task(
     progress: ProgressCache,
     llm_router: Arc<akasha_llm::LLMRouter>,
     task_completion: TaskCompletionRegistry,
+    human_input: HumanInputStore,
     long_term_client: Option<LongTermMemoryClient>,
     short_term: Option<Arc<ShortTermStore>>,
     execution_mode: Option<ExecutionMode>,
@@ -2216,10 +2138,9 @@ async fn process_root_task(
                     let n = n.clone();
                     let cid = *cid;
                     let sid = sid.clone();
+                    let human_input = &human_input;
                     async move {
-                        let timed_out = tokio::time::timeout(per_child_timeout, n.notified())
-                            .await
-                            .is_err();
+                        let timed_out = !wait_for_child(&n, human_input, cid, per_child_timeout).await;
                         (cid, sid, timed_out)
                     }
                 })
@@ -2322,12 +2243,8 @@ async fn process_root_task(
                                     incognito: false,
                                 })
                                 .await;
-                            let retry_timed_out = tokio::time::timeout(
-                                per_child_retry_timeout,
-                                notify_retry.notified(),
-                            )
-                            .await
-                            .is_err();
+                            let retry_timed_out =
+                                !wait_for_child(&notify_retry, &human_input, retry_id, per_child_retry_timeout).await;
                             task_completion.write().await.remove(&retry_id);
                             let retry_content = {
                                 let g = progress.read().await;
@@ -2356,7 +2273,7 @@ async fn process_root_task(
                 // didn't time out, give the agent a second targeted attempt to create
                 // the required files before declaring the step failed.
                 // This allows downstream dependent steps to work with real files
-                // rather than end-of-pipeline stubs.
+                // before final verification.
                 let missing_after_retry: Vec<String> = if !missing_deliverables.is_empty() && !timed_out {
                     let retry_agent_type = step_ref
                         .map(|s| s.agent_type.clone())
@@ -2413,7 +2330,7 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                                 incognito: false,
                             })
                             .await;
-                        let _ = tokio::time::timeout(retry_timeout, notify_retry.notified()).await;
+                        let _ = wait_for_child(&notify_retry, &human_input, retry_id, retry_timeout).await;
                         task_completion.write().await.remove(&retry_id);
                         if let Ok(s) = TaskStore::open(&store_path_buf) {
                             settle_child_wait(&s, retry_id);
@@ -2589,8 +2506,7 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                                 incognito: false,
                             })
                             .await;
-                        let _ =
-                            tokio::time::timeout(per_child_timeout, notify_r.notified()).await;
+                        let _ = wait_for_child(&notify_r, &human_input, recovery_id, per_child_timeout).await;
                         task_completion.write().await.remove(&recovery_id);
                         let recovery_text = {
                             let g = progress.read().await;
@@ -2608,85 +2524,72 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                 }
             }
         }
-        let mut missing_deliverables = collect_missing_plan_deliverables(&plan_spawn, &workspace_root);
-        if !missing_deliverables.is_empty() {
-            const REMEDIATION_ROUNDS: usize = 2;
-            for _round in 0..REMEDIATION_ROUNDS {
-                if missing_deliverables.is_empty() {
-                    break;
-                }
-                let remediation_body = format!(
-                    r#"Fix missing orchestrated deliverables. These paths are still ABSENT on disk (create each now):
+        const REMEDIATION_ROUNDS: usize = 2;
+        for _round in 0..REMEDIATION_ROUNDS {
+            let missing_deliverables = collect_missing_safe_deliverables(&plan_spawn, &workspace_root);
+            if missing_deliverables.is_empty() {
+                break;
+            }
+            let remediation_body = format!(
+                r#"Fix missing orchestrated deliverables. These paths are absent or invalid. Repair only these paths:
 
 {}
 
-You MUST use TOOL: write_file once per missing path with the EXACT prefix shown (e.g. workspace:/folder/file.md). Use multiple write_file calls in this turn. Create real, substantive content (not a single-line stub). For .ipynb output valid JSON notebook text. For paths ending in .pdf or .pptx, write_file to that exact path using UTF-8 text (placeholder is OK; file must exist). For paths ending with / (directory deliverables), create the directory tree (e.g. TOOL: run_command with mkdir) then optionally add a marker file inside.
+You MUST use TOOL: write_file once per missing path with the EXACT prefix shown (e.g. workspace:/folder/file.md). When issuing a multiline write, end the turn after the tool calls so prose is not appended to the file. Produce substantive content that matches the original request. For .ipynb output valid JSON notebook text. Use an appropriate generator for binary formats. If that generator is unavailable, leave the file missing and explain the blocker. For paths ending with / (directory deliverables), create the directory tree (e.g. TOOL: run_command with mkdir) then optionally add a marker file inside.
 
 Do not only describe the files — execute the tools."#,
-                    missing_deliverables
-                        .iter()
-                        .map(|d| format!("- {}", d))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                let remediation_shared = format!(
-                    "## Orchestrator remediation\n\n- root_task_id: `{}`\n- Create every listed path under the task workspace; this run uses the same disk checks as normal subtasks.\n",
-                    root_task_id
-                );
-                let remediation_message = compose_orchestrated_child_message(
-                    "code",
-                    &remediation_body,
-                    &remediation_shared,
-                    true,
-                );
-                let remediation_id = Uuid::new_v4();
-                let remediation_task = Task {
-                    id: remediation_id,
-                    parent_task_id: Some(root_task_id),
-                    status: TaskStatus::Pending,
-                    assigned_agent: "code".to_string(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                    initial_message: Some(remediation_message.chars().take(500).collect()),
-                    studio_project_id: root_studio_project_id.clone(),
-                };
-                let remediation_ok = TaskStore::open(&store_path_buf)
-                    .map(|s| s.insert(&remediation_task).is_ok())
-                    .unwrap_or(false);
-                if remediation_ok {
-                    let notify_r = Arc::new(tokio::sync::Notify::new());
-                    task_completion
-                        .write()
-                        .await
-                        .insert(remediation_id, notify_r.clone());
-                    let _ = conversation_tx_aggregator
-                        .send(OrchestratorTask {
-                            task_id: remediation_id,
-                            message: remediation_message,
-                            session_id: session_id_aggregator.clone(),
-                            image_data_urls: None,
-                            execution_mode: None,
-                            preferred_task_type: None,
-                            incognito: false,
-                        })
-                        .await;
-                    let _ = tokio::time::timeout(per_child_timeout, notify_r.notified()).await;
-                    task_completion.write().await.remove(&remediation_id);
-                    if let Ok(s) = TaskStore::open(&store_path_buf) {
-                        settle_child_wait(&s, remediation_id);
-                    }
+                missing_deliverables
+                    .iter()
+                    .map(|d| format!("- {}", d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let remediation_shared = format!(
+                "## Orchestrator remediation\n\n- root_task_id: `{}`\n- Create every listed path under the task workspace; this run uses the same disk checks as normal subtasks.\n\n## Original request\n{}\n",
+                root_task_id, user_message
+            );
+            let remediation_message = compose_orchestrated_child_message(
+                "code",
+                &remediation_body,
+                &remediation_shared,
+                true,
+            );
+            let remediation_id = Uuid::new_v4();
+            let remediation_task = Task {
+                id: remediation_id,
+                parent_task_id: Some(root_task_id),
+                status: TaskStatus::Pending,
+                assigned_agent: "code".to_string(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                initial_message: Some(remediation_message.chars().take(500).collect()),
+                studio_project_id: root_studio_project_id.clone(),
+            };
+            let remediation_ok = TaskStore::open(&store_path_buf)
+                .map(|s| s.insert(&remediation_task).is_ok())
+                .unwrap_or(false);
+            if remediation_ok {
+                let notify_r = Arc::new(tokio::sync::Notify::new());
+                task_completion
+                    .write()
+                    .await
+                    .insert(remediation_id, notify_r.clone());
+                let _ = conversation_tx_aggregator
+                    .send(OrchestratorTask {
+                        task_id: remediation_id,
+                        message: remediation_message,
+                        session_id: session_id_aggregator.clone(),
+                        image_data_urls: None,
+                        execution_mode: None,
+                        preferred_task_type: None,
+                        incognito: false,
+                    })
+                    .await;
+                let _ = wait_for_child(&notify_r, &human_input, remediation_id, per_child_timeout).await;
+                task_completion.write().await.remove(&remediation_id);
+                if let Ok(s) = TaskStore::open(&store_path_buf) {
+                    settle_child_wait(&s, remediation_id);
                 }
-                missing_deliverables = collect_missing_plan_deliverables(&plan_spawn, &workspace_root);
-            }
-            if !missing_deliverables.is_empty() {
-                let snapshot_missing = missing_deliverables.clone();
-                let _written_rel = write_missing_deliverables_fs_fallback(
-                    &workspace_root,
-                    &snapshot_missing,
-                    root_task_id,
-                )
-                .await;
-                missing_deliverables = collect_missing_plan_deliverables(&plan_spawn, &workspace_root);
             }
         }
         // Collect final child statuses in a synchronous scope before the await-heavy aggregation.
@@ -2950,9 +2853,7 @@ Formatting rules (Markdown):
                         incognito: false,
                     })
                     .await;
-                if tokio::time::timeout(per_child_timeout, notify_refinement.notified())
-                    .await
-                    .is_ok()
+                if wait_for_child(&notify_refinement, &human_input, refinement_child_id, per_child_timeout).await
                 {
                     task_completion.write().await.remove(&refinement_child_id);
                     let refinement_content = {
@@ -3035,9 +2936,14 @@ Formatting rules (Markdown):
         }
         let synthesis = user_facing_message(&final_aggregated);
         let any_failed = root_work_failed(&children, &step_states);
+        let deliverable_checks = collect_plan_deliverable_checks(&plan_spawn, &workspace_root);
+        let missing_deliverables: Vec<_> = deliverable_checks.iter()
+            .filter(|(_, present)| !present)
+            .map(|(path, _)| path.clone())
+            .collect();
         let deliverables_still_missing = !missing_deliverables.is_empty();
         let proposed = compute_root_status(any_failed, deliverables_still_missing, synthesis.trim());
-        let display_message = if proposed == TaskStatus::Completed {
+        let mut display_message = if proposed == TaskStatus::Completed {
             synthesis
         } else {
             root_failure_message(
@@ -3047,6 +2953,16 @@ Formatting rules (Markdown):
                 matches!(crate::api::studio_verify_detect_user_language(&user_message), crate::api::StudioVerifyUserLanguage::French),
             )
         };
+        let french = matches!(crate::api::studio_verify_detect_user_language(&user_message), crate::api::StudioVerifyUserLanguage::French);
+        if deliverable_checks.iter().any(|(_, present)| *present) {
+            display_message.push_str(if french { "\n\nFichiers ou dossiers présents sur disque :" } else { "\n\nFiles or directories present on disk:" });
+            for (path, present) in &deliverable_checks {
+                if *present {
+                    display_message.push_str("\n- ");
+                    display_message.push_str(path);
+                }
+            }
+        }
         let reason = if deliverables_still_missing { "missing_deliverables" }
             else if any_failed { "subtask_failed" }
             else if proposed == TaskStatus::Failed { "model_empty" } else { "success" };
@@ -3056,7 +2972,11 @@ Formatting rules (Markdown):
             "acceptance_verified":false,
             "response":display_message,
             "reason":if proposed == TaskStatus::Failed {Some(display_message.chars().take(2000).collect::<String>())} else {None},
-            "verification":[],
+            "verification":deliverable_checks.iter().map(|(path, present)| serde_json::json!({
+                "name": "workspace_artifact",
+                "path": path,
+                "status": if *present { "passed" } else { "missing_or_invalid" }
+            })).collect::<Vec<_>>(),
             "subtasks":children.iter().map(|t| serde_json::json!({"task_id":t.id,"status":t.status})).collect::<Vec<_>>()
         });
         let (root_status, outcome) = match TaskStore::open(&store_path_buf)
@@ -3189,8 +3109,79 @@ mod tests {
     use akasha_store::TaskStatus;
     use uuid::Uuid;
 
+    #[tokio::test]
+    async fn live_child_question_outlasts_work_budget_and_completion_still_wakes_parent() {
+        use std::time::Duration;
+        let child = uuid::Uuid::new_v4();
+        let waiting = crate::api::new_human_input_store();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        waiting.write().await.insert(child, crate::api::PendingHumanInput {
+            request_id: Some("continue".into()),
+            question: "Continue?".into(),
+            context: String::new(),
+            choices: None,
+            response_tx,
+        });
+        let notify = tokio::sync::Notify::new();
+        let mut waiting_for_child = std::pin::pin!(super::wait_for_child(
+            &notify, &waiting, child, Duration::from_millis(20),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting_for_child).await.is_err());
+        waiting.write().await.remove(&child).unwrap().response_tx.send("Continue".into()).unwrap();
+        assert_eq!(response_rx.await.unwrap(), "Continue");
+        notify.notify_one();
+        assert!(waiting_for_child.await);
+    }
+
+    #[tokio::test]
+    async fn abandoned_child_question_does_not_suspend_timeout() {
+        use std::time::Duration;
+        let child = uuid::Uuid::new_v4();
+        let waiting = crate::api::new_human_input_store();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        drop(response_rx);
+        waiting.write().await.insert(child, crate::api::PendingHumanInput {
+            request_id: None,
+            question: "Expired".into(),
+            context: String::new(),
+            choices: None,
+            response_tx,
+        });
+        let notify = tokio::sync::Notify::new();
+        assert!(!tokio::time::timeout(Duration::from_secs(2), super::wait_for_child(
+            &notify, &waiting, child, Duration::from_millis(20),
+        )).await.unwrap());
+    }
+
     fn step(agent: &str, msg: &str) -> Subtask {
         (agent.to_string(), msg.to_string())
+    }
+
+    #[test]
+    fn final_checks_keep_valid_partial_artifacts_and_reject_invalid_ones() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("report.txt"), "valid report").unwrap();
+        std::fs::write(workspace.path().join("detail.json"), "not JSON").unwrap();
+        let mut plan = build_deterministic_project_fallback_plan("Build a project");
+        for step in &mut plan.steps {
+            step.deliverables = None;
+        }
+        plan.steps[0].deliverables = Some(vec![
+            "workspace:/report.txt".into(),
+            "workspace:/detail.json".into(),
+            "workspace:/missing.txt".into(),
+            "workspace:/../outside.txt".into(),
+        ]);
+        assert_eq!(super::collect_plan_deliverable_checks(&plan, workspace.path()), [
+            ("workspace:/report.txt".into(), true),
+            ("workspace:/detail.json".into(), false),
+            ("workspace:/missing.txt".into(), false),
+            ("workspace:/../outside.txt".into(), false),
+        ]);
+        assert_eq!(super::collect_missing_safe_deliverables(&plan, workspace.path()),
+            ["workspace:/detail.json", "workspace:/missing.txt"]);
+        assert_eq!(std::fs::read_to_string(workspace.path().join("detail.json")).unwrap(), "not JSON");
+        assert!(!workspace.path().join("missing.txt").exists());
     }
 
     #[test]
