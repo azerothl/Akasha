@@ -897,6 +897,17 @@ pub(crate) async fn run_message_via_llm(
         None
     };
 
+    let calendar_query_permitted = tools_executor_snapshot.as_ref().is_some_and(|executor| {
+        let policy = &executor.policy;
+        policy.calendar_read_enabled
+            && policy.can_use_tool("calendar_query")
+            && policy.default_profile.as_ref().is_none_or(|profile| {
+                policy.tool_profiles.get(profile).is_some_and(|tools| {
+                    tools.iter().any(|tool| tool == "calendar_query")
+                })
+            })
+            && crate::studio_role_policy::allows_tool(&assigned_agent, "calendar_query")
+    });
     let mut code_studio_system_tools_block = String::new();
     let tool_instruction = if is_small_talk_fast_lane {
         String::new()
@@ -905,9 +916,14 @@ pub(crate) async fn run_message_via_llm(
     } else if let (Some(name),Some(executor))=(direct_tool,tools_executor_snapshot.as_ref()) {
         crate::direct_tool_task::tools(&executor.policy,name)
     } else if embedded_compact && tools_executor_snapshot.is_some() {
-        let allowed_tools = tools_executor_snapshot
+        let mut allowed_tools = tools_executor_snapshot
             .as_ref()
             .and_then(|e| e.policy.allowed_tool_list());
+        if let Some(allowed) = allowed_tools.as_mut() {
+            if !calendar_query_permitted {
+                allowed.retain(|name| name != "calendar_query");
+            }
+        }
         embedded_tools_instruction_hint(allowed_tools.as_deref())
     } else if tools_executor_snapshot.is_some() {
         let mut allowed_tools = tools_executor_snapshot
@@ -928,6 +944,11 @@ pub(crate) async fn run_message_via_llm(
                 list.push("run_command".to_string());
                 allowed_tools = Some(list);
             }
+        }
+        if !calendar_query_permitted {
+            allowed_tools
+                .get_or_insert_with(|| crate::api::AVAILABLE_TOOLS.iter().map(|(name, _)| name.to_string()).collect())
+                .retain(|name| name != "calendar_query");
         }
         if orch_disk_deliverables {
             if let Some(ref list) = allowed_tools {
@@ -1286,10 +1307,16 @@ pub(crate) async fn run_message_via_llm(
             "Reply in the same language as the user message below (French, English, etc.).\n\n"
         });
     }
-    if !is_small_talk_fast_lane && !code_studio_disk_task && !embedded_compact {
-        user_prefix.push_str(&crate::agents::current_date_context_block(chrono::Local::now()));
+    if !is_small_talk_fast_lane && !code_studio_disk_task {
+        if !embedded_compact {
+            user_prefix.push_str(&crate::agents::current_date_context_block(chrono::Local::now()));
+        }
         if let Some(hint) = crate::agents::calendar_tools_hint_if_relevant(clean_message) {
-            user_prefix.push_str(&hint);
+            if calendar_query_permitted && direct_tool.is_none() && !web_account_task {
+                user_prefix.push_str(&hint);
+            } else {
+                user_prefix.push_str("\n[Calendar access] If this request needs the user's calendar data, explain that calendar reading is unavailable for this task. Do not invent appointments.\n\n");
+            }
         }
     }
     if let Some(ref am) = autonomous_mission {
