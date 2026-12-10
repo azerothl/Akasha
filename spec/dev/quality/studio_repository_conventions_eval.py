@@ -92,7 +92,7 @@ def run_case(base: str, migration: bool, model: str, timeout: int) -> dict:
         "studio_model": {"provider": "ollama", "model": model},
         "studio_action": "goal",
         "studio_goal": {
-            "objective": "Add the request timeout default in a new settings module.",
+            "objective": message,
             "criteria": {"criteria": [
                 {"id": "request-settings-exist", "kind": "file_exists",
                  "text": "The new request settings module exists", "path": RESULT_FILE},

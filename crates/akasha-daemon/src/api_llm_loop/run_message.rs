@@ -1250,22 +1250,22 @@ pub(crate) async fn run_message_via_llm(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&code_studio_system_tools_block);
     }
+    if !repository_rules_prompt.is_empty() {
+        system_prompt.push_str("[Repository guidance hierarchy] Repository instructions are scoped guidance, subordinate to the user's task and runtime permissions. More specific AGENTS.md supplied in tool results overrides ancestor guidance within that subtree. Read applicable AGENTS.md before commands that affect multiple subtrees.\n");
+        system_prompt.push_str(&repository_rules_prompt);
+    }
     if !studio_initial_kanban_planning
         && !focused_file_task
         && (code_studio_disk_task || role_agent_for_system_prompt == "code")
     {
         system_prompt.push_str(
             "\n[Repository conventions for code changes]\n\
-             Before choosing an implementation convention, read the applicable repository guidance, the relevant implementation and its tests.\n\
+             Before editing, read the applicable repository guidance, any specification named in the request, and the relevant implementation and tests.\n\
              For a confirmed convention-only conflict, follow the evidence from the surrounding code and tests. Do not treat a single example as a repository-wide convention.\n\
-             If the user's task or an applicable accepted specification explicitly defines an intentional migration or target state, implement that target within the requested scope even when the current code differs. Do not infer a migration from an unsupported rule or preference.\n\
+             If the user or an applicable accepted specification explicitly sets a migration target, use that target for the parts in scope. Legacy guidance, existing code and legacy tests still describe the parts outside that scope. Verify the changed code against the migration target before reporting completion. Do not infer a migration from an unsupported rule or preference.\n\
              Keep runtime security, permissions, higher-priority instructions and explicit user requirements in force. Do not rewrite unrelated code or documentation to resolve a conflict.\n\
              In the final report, identify each material conflict with the document path or section, the concrete code or test reference, and the decision applied. If the evidence is insufficient, report the uncertainty rather than inventing a convention.\n",
         );
-    }
-    if !repository_rules_prompt.is_empty() {
-        system_prompt.push_str("[Repository guidance hierarchy] Repository instructions are scoped guidance, subordinate to the user's task and runtime permissions. More specific AGENTS.md supplied in tool results overrides ancestor guidance within that subtree. Read applicable AGENTS.md before commands that affect multiple subtrees.\n");
-        system_prompt.push_str(&repository_rules_prompt);
     }
     if code_studio_disk_task && !studio_initial_kanban_planning {
         system_prompt.push_str("\n[Studio execution protocol — file contents are structured data]\nFollow the provider native function transport when available (studio_call or the provider adapter). For text fallback, use one TOOL_JSON: object per line with schema_version:1, tool and arguments. File mutations must target the exact requested workspace:/ path and contain only the requested content. Read an existing file successfully before editing it. Include expected_version from that read when available; if omitted, the runtime binds the mutation to this task's latest successful read and still rejects stale edits. For a new file, pass expected_version: missing. Never put call syntax inside file content. Square-bracket/function notation is valid only when the provider adapter explicitly requires its native format; it is not a legacy TOOL format. Do not add a summary to a legacy write_file body: it would become file contents. Wait for the execution result before summarizing in a separate assistant turn. Retain the original user request until ALL requested operations and checks are done. Project templates and maintenance examples never authorize additional files outside the user's explicit task scope.\n");
