@@ -165,6 +165,9 @@ impl LiteralFileTask {
         static VERBATIM: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
             r#"(?i)^(reproduis mot pour mot le contenu du fichier|quote the contents of the file verbatim) "([^"\r\n]+)"(?: (?:dans le chat|in chat))?\.?$"#,
         ).expect("verbatim file read"));
+        static VERBATIM_EN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^(quote|reproduce) the contents of the file "([^"\r\n]+)" verbatim(?: in chat)?\.?$"#,
+        ).expect("English verbatim file read"));
         static SEARCH: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
             r#"(?i)^(cherche|recherche|search for|find) "([^"\r\n]+)" (?:dans|in) (?:(?:le fichier|the file) )?"([^"\r\n]+)"\.?$"#,
         ).expect("literal file search"));
@@ -175,10 +178,10 @@ impl LiteralFileTask {
             .map_or((message, false), |command| (command, true));
         let task = if let Some(copy) = VerifiedCopy::parse(command) {
             Self::Copy(copy)
-        } else if let Some(found) = READ.captures(command).or_else(|| VERBATIM.captures(command)) {
+        } else if let Some(found) = READ.captures(command).or_else(|| VERBATIM.captures(command)).or_else(|| VERBATIM_EN.captures(command)) {
             Self::Read {
                 path: literal_path(&found[2])?,
-                french: !found[1].eq_ignore_ascii_case("read") && !found[1].eq_ignore_ascii_case("quote the contents of the file verbatim"),
+                french: ["lis", "reproduis mot pour mot le contenu du fichier"].iter().any(|name| found[1].eq_ignore_ascii_case(name)),
             }
         } else if !preview && command.to_ascii_lowercase().contains(" memory_store ") && named_tool(command) == Some("memory_store") {
             static MEMORY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
