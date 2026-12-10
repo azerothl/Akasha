@@ -138,6 +138,55 @@ class TaskReliabilityTests(unittest.TestCase):
         self.assertEqual([call.kwargs["session_id"] for call in send.call_args_list], ["contexte-a", "contexte-b"])
 
 
+    def test_operator_only_matches_live_child_round_limit_with_bound_request(self):
+        from task_reliability_eval import ROUND_LIMIT_CHOICES, verified_round_limit_wait
+
+        child = "4496f1c1-5d4d-448f-99cc-b7b270f1de00"
+        item = {
+            "task_id": child, "request_id": "72e796d5-0d8c-4968-a811-a6e3253ea86d",
+            "choices": ROUND_LIMIT_CHOICES, "question": "Round limit", "context": "Tool budget",
+        }
+        live = {"status": "waiting_user_input", "pending_human_input": [item]}
+        event = {"event_type": "task_waiting_user_input", "task_id": child,
+                 "payload": {**item, "tool_round_limit": True}}
+        self.assertEqual(verified_round_limit_wait("root", live, [event]), item)
+        self.assertIsNone(verified_round_limit_wait(child, live, [event]))
+        self.assertIsNone(verified_round_limit_wait("root", {**live, "pending_human_input": [item, item]}, [event]))
+        for changes in ({"tool_round_limit": False}, {"tool_approval": True},
+                        {"tool": "ask_user"}, {"request_id": "wrong"}, {"choices": ["Continue"]}):
+            with self.subTest(changes=changes):
+                wrong = {**event, "payload": {**event["payload"], **changes}}
+                self.assertIsNone(verified_round_limit_wait("root", live, [wrong]))
+
+    def test_operator_does_not_post_to_unverified_request(self):
+        from task_reliability_eval import exercise_round_limit
+
+        result = {"task_id": "root", "status": "waiting_user_input"}
+        waiting = {"status": "waiting_user_input", "pending_human_input": []}
+        with patch("task_reliability_eval.http_json", side_effect=[waiting, {"events": []}]) as api:
+            _, activity = exercise_round_limit("http://127.0.0.1:8080", result, 10)
+        self.assertEqual(activity["status"], "not_exercised")
+        self.assertTrue(all(call.args[1] == "GET" for call in api.call_args_list))
+
+    def test_operator_replays_stop_only_if_child_is_terminal_without_pending_input(self):
+        from task_reliability_eval import replay_consumed_stop
+
+        base = "http://127.0.0.1:8080"
+        child = "4496f1c1-5d4d-448f-99cc-b7b270f1de00"
+        body = {"request_id": "72e796d5-0d8c-4968-a811-a6e3253ea86d", "response": "Arrêter"}
+        path = f"/api/tasks/{child}"
+        with patch("task_reliability_eval.http_json", side_effect=[
+            {"status": "failed"}, RuntimeError(f"HTTP 404 for GET {path}/human-input"),
+            RuntimeError(f"HTTP 404 for POST {path}/human-reply"),
+        ]) as api:
+            self.assertTrue(replay_consumed_stop(base, child, body))
+            api.assert_called_with(base, "POST", path + "/human-reply", body)
+        for replies in ([{"status": "running"}], [{"status": "failed"}, {"request_id": "another-request"}]):
+            with self.subTest(replies=replies), patch("task_reliability_eval.http_json", side_effect=replies) as api:
+                self.assertFalse(replay_consumed_stop(base, child, body))
+                self.assertTrue(all(call.args[1] == "GET" for call in api.call_args_list))
+
+
 class RealAgenticEvalTests(unittest.TestCase):
     def test_per_call_provider_receipt_survives_a_router_metrics_reset(self):
         self.assertEqual(eval_runner.provider_model_evidence("test:1b","test:1b",["test:1b"],[],[{"model":"test:1b","provider":"ollama"}]),(True,"ollama"))

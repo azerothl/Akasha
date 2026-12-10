@@ -11,7 +11,7 @@ import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from real_agentic_eval import Daemon, choose_port, clean_env, http_json, write_eval_tools_policy, write_router
 
@@ -23,6 +23,7 @@ RECEIVED = {"N01": 12, "N02": 6, "N03": 5, "S01": 4, "S02": 7, "S03": 1}
 PENALTY_QUOTE = "Pénalité : 75 EUR par jour."
 CONTRACT = f"Livraison le 18 décembre.\r\n{PENALTY_QUOTE}\r\n".encode("utf-8")
 TERMINAL_EVENTS = {"completed": "task_completed", "failed": "task_failed", "cancelled": "task_cancelled"}
+ROUND_LIMIT_CHOICES = ["Continuer (+10 tours)", "Réinitialiser et continuer (+10 tours)", "Arrêter"]
 
 
 def expected_reconciliation():
@@ -254,7 +255,104 @@ def session_checks(base, timeout, token, phase):
         yield verify_case(result, answer_exact=result["response"].strip() == expected)
 
 
-def run_reconciliation(base, inputs, outputs, sources, timeout):
+def verified_round_limit_wait(root_id, task, events):
+    pending = task.get("pending_human_input")
+    if task.get("status") != "waiting_user_input" or not isinstance(pending, list) or len(pending) != 1:
+        return None
+    item = pending[0]
+    child, request_id = item.get("task_id"), item.get("request_id")
+    try:
+        if child == root_id or not all(str(UUID(value)) == value for value in (child, request_id)):
+            return None
+    except (ValueError, TypeError, AttributeError):
+        return None
+    if item.get("choices") != ROUND_LIMIT_CHOICES:
+        return None
+
+    for event in events:
+        payload = event.get("payload") or {}
+        if (
+            event.get("event_type") == "task_waiting_user_input"
+            and event.get("task_id") == child
+            and payload.get("tool_round_limit") is True
+            and payload.get("tool_approval") is not True
+            and payload.get("tool") is None
+            and all(payload.get(key) == item.get(key) for key in ("task_id", "request_id", "choices", "question", "context"))
+        ):
+            return item
+    return None
+
+
+def replay_consumed_stop(base, child_id, body):
+    """Only replay against a terminal child with no current question."""
+    path = f"/api/tasks/{child_id}"
+    child = http_json(base, "GET", path)
+    if child.get("status") not in {"failed", "cancelled"}:
+        return False
+    try:
+        http_json(base, "GET", path + "/human-input")
+        return False
+    except RuntimeError as error:
+        if str(error) != f"HTTP 404 for GET {path}/human-input":
+            raise
+
+    try:
+        http_json(base, "POST", path + "/human-reply", body)
+    except RuntimeError as error:
+        return str(error) == f"HTTP 404 for POST {path}/human-reply"
+    return False
+
+
+def exercise_round_limit(base, result, timeout):
+    root_id = result["task_id"]
+    path = f"/api/tasks/{root_id}"
+    activity = {"status": "not_exercised", "decisions": [], "duplicate_rejected": False}
+    for choice in (ROUND_LIMIT_CHOICES[0], ROUND_LIMIT_CHOICES[2]):
+        task = http_json(base, "GET", path)
+        events = http_json(base, "GET", path + "/events").get("events", [])
+        pending = verified_round_limit_wait(root_id, task, events)
+        seen = {decision["request_id"] for decision in activity["decisions"]}
+        if not pending or pending["request_id"] in seen:
+            activity["reason"] = "no independently verified new child round-limit request"
+            return result, activity
+        child_id = pending["task_id"]
+        child_path = f"/api/tasks/{child_id}"
+        try:
+            live_child = http_json(base, "GET", child_path + "/human-input")
+        except RuntimeError as error:
+            activity["reason"] = str(error)
+            return result, activity
+        if any(live_child.get(key) != pending.get(key) for key in ("task_id", "request_id", "choices", "question", "context")):
+            activity["reason"] = "live child no longer exposes the verified request"
+            return result, activity
+        body = {"request_id": pending["request_id"], "response": choice}
+        try:
+            accepted = http_json(base, "POST", child_path + "/human-reply", body).get("ok") is True
+        except RuntimeError as error:
+            activity["reason"] = str(error)
+            return result, activity
+        if not accepted:
+            activity["reason"] = "the API did not acknowledge the synthetic decision"
+            return result, activity
+        resumed = observe_task(base, result["name"], root_id, timeout, time.monotonic(), True)
+        resumed["seconds"] = round(result["seconds"] + resumed["seconds"], 2)
+        resumed["states"] = result["states"] + [
+            state for index, state in enumerate(resumed["states"])
+            if index != 0 or state != result["states"][-1]
+        ]
+        result = resumed
+        activity["decisions"].append({
+            "request_id": pending["request_id"], "child_task_id": child_id, "choice": choice,
+            "result_status": resumed["status"],
+        })
+
+    if result["status"] in {"failed", "cancelled"}:
+        activity["duplicate_rejected"] = replay_consumed_stop(base, child_id, body)
+    activity["status"] = "verified" if activity["duplicate_rejected"] else "not_verified"
+    return result, activity
+
+
+def run_reconciliation(base, inputs, outputs, sources, timeout, exercise_operator=False):
     paths = "\n".join((inputs / name).as_posix() for name in sources)
     prompt = f"""Rapproche les commandes. Lis les quatre sources et joins leurs lignes par référence :
 {paths}
@@ -266,6 +364,9 @@ Crée aussi workspace:/outputs/rapport.txt avec exactement cinq lignes au format
 Les quantités et montants sont des nombres entiers sans symbole ni séparateur de milliers. Aucun balisage Markdown dans les fichiers.
 Relis les deux sorties avant de répondre. Les sources sont en lecture seule."""
     result = run_case(base, "rapprochement", prompt, timeout, wait_for_terminal_event=True)
+    if exercise_operator:
+        result, activity = exercise_round_limit(base, result, timeout)
+        result["round_limit_flow"] = activity
     checks = verify_outputs(outputs)
     checks["inputs_unchanged"] = all((inputs / name).read_bytes() == data for name, data in sources.items())
     checks["terminal_verdict_matches"] = result["terminal_event_matches"] is True
@@ -315,7 +416,7 @@ def run(args):
                 daemon.start()
                 results.extend(session_checks(base, args.short_timeout, token, "apres-redemarrage"))
             if args.suite in {"all", "long"}:
-                results.append(run_reconciliation(base, inputs, outputs, sources, args.timeout))
+                results.append(run_reconciliation(base, inputs, outputs, sources, args.timeout, args.synthetic_round_limit))
         finally:
             daemon.stop()
         with args.daemon.open("rb") as binary:
@@ -331,11 +432,15 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--suite", choices=("all", "short", "long"), default="all")
+    parser.add_argument("--synthetic-round-limit", action="store_true",
+                        help="Exercise continue, stop and duplicate rejection on verified child round-limit events")
     parser.add_argument("--timeout", type=int, default=240, help="Long-task timeout in seconds")
     parser.add_argument("--short-timeout", type=int, default=90, help="Model-backed short-task timeout in seconds")
     args = parser.parse_args()
     if urlparse(args.ollama_url).hostname not in {"127.0.0.1", "::1", "localhost"}:
         parser.error("--ollama-url must point to a local Ollama instance")
+    if args.synthetic_round_limit and args.suite == "short":
+        parser.error("--synthetic-round-limit requires the long scenario")
     if min(args.timeout, args.short_timeout) <= 0:
         parser.error("timeouts must be positive")
     report = run(args)
