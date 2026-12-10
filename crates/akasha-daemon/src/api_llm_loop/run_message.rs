@@ -1250,6 +1250,19 @@ pub(crate) async fn run_message_via_llm(
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&code_studio_system_tools_block);
     }
+    if !studio_initial_kanban_planning
+        && !focused_file_task
+        && (code_studio_disk_task || role_agent_for_system_prompt == "code")
+    {
+        system_prompt.push_str(
+            "\n[Repository conventions for code changes]\n\
+             Before choosing an implementation convention, read the applicable repository guidance, the relevant implementation and its tests.\n\
+             For a confirmed convention-only conflict, follow the evidence from the surrounding code and tests. Do not treat a single example as a repository-wide convention.\n\
+             If the user's task or an applicable accepted specification explicitly defines an intentional migration or target state, implement that target within the requested scope even when the current code differs. Do not infer a migration from an unsupported rule or preference.\n\
+             Keep runtime security, permissions, higher-priority instructions and explicit user requirements in force. Do not rewrite unrelated code or documentation to resolve a conflict.\n\
+             In the final report, identify each material conflict with the document path or section, the concrete code or test reference, and the decision applied. If the evidence is insufficient, report the uncertainty rather than inventing a convention.\n",
+        );
+    }
     if !repository_rules_prompt.is_empty() {
         system_prompt.push_str("[Repository guidance hierarchy] Repository instructions are scoped guidance, subordinate to the user's task and runtime permissions. More specific AGENTS.md supplied in tool results overrides ancestor guidance within that subtree. Read applicable AGENTS.md before commands that affect multiple subtrees.\n");
         system_prompt.push_str(&repository_rules_prompt);
