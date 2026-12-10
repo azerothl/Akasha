@@ -562,7 +562,16 @@ impl Daemon {
             info!(count = tasks.len(), "Restored tasks from persistence");
             let mut ids = Vec::new();
             for t in &tasks {
-                if matches!(t.status,akasha_store::TaskStatus::Running|akasha_store::TaskStatus::WaitingUserInput) || t.status==akasha_store::TaskStatus::Queued && crate::studio_recovery::load(&db_path,t.id,false).ok().flatten().is_some() {
+                let undispatched_logistics = matches!(
+                    t.status, akasha_store::TaskStatus::Pending | akasha_store::TaskStatus::Queued
+                ) && t.parent_task_id.is_none()
+                    && t.assigned_agent == "conversation"
+                    && store.has_event(t.id, crate::logistics_workflow::REQUEST_EVENT).unwrap_or(false);
+                if matches!(t.status, akasha_store::TaskStatus::Running | akasha_store::TaskStatus::WaitingUserInput)
+                    || undispatched_logistics
+                    || t.status == akasha_store::TaskStatus::Queued
+                        && crate::studio_recovery::load(&db_path, t.id, false).ok().flatten().is_some()
+                {
                     match store.update_status(t.id, akasha_store::TaskStatus::Interrupted) {
                         Ok(_) => {
                             ids.push(t.id);
