@@ -362,10 +362,22 @@ impl TaskStore {
     }
 
     pub fn insert(&self, task: &Task) -> anyhow::Result<()> {
-        self.conn.execute(
+        self.insert_task(task, false).map(|_| ())
+    }
+
+    /// Register the child and check the parent in one statement.
+    pub fn insert_child_if_parent_running(&self, task: &Task) -> anyhow::Result<bool> {
+        self.insert_task(task, true)
+    }
+
+    fn insert_task(&self, task: &Task, require_running_parent: bool) -> anyhow::Result<bool> {
+        let changed = self.conn.execute(
             r#"
             INSERT INTO tasks (id, parent_task_id, status, assigned_agent, created_at, updated_at, initial_message, studio_project_id)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+            WHERE NOT ?9 OR EXISTS (
+                SELECT 1 FROM tasks WHERE id = ?2 AND status IN ('running', 'waiting_user_input')
+            )
             "#,
             rusqlite::params![
                 task.id.to_string(),
@@ -376,9 +388,10 @@ impl TaskStore {
                 task.updated_at.to_rfc3339(),
                 task.initial_message.as_deref(),
                 task.studio_project_id.as_deref(),
+                require_running_parent,
             ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     pub fn update_assigned_agent(&self, id: Uuid, agent: &str) -> anyhow::Result<()> {
