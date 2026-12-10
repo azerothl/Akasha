@@ -6,6 +6,7 @@ type Props = {
 };
 
 type Proposal = {
+  proposal_id: string;
   status: string;
   file?: string;
   test?: string;
@@ -16,6 +17,10 @@ type Proposal = {
   approval_expires_at?: string;
   error?: { code?: string; message?: string };
 };
+
+function comparableProposalId(value: string) {
+  return value.replace(/-/g, "").toLowerCase();
+}
 
 export function BrainPilotPanel({ locale, request }: Props) {
   const [id, setId] = useState("");
@@ -32,12 +37,13 @@ export function BrainPilotPanel({ locale, request }: Props) {
   };
 
   async function refresh() {
+    const requestedId = id.trim();
     setBusy(true);
     setProblem("");
     setProposal(null);
     try {
       const response = await request("POST", "/api/mcp/runtime/brain/status",
-        JSON.stringify({ proposal_id: id.trim() }));
+        JSON.stringify({ proposal_id: requestedId }));
       if (!response.ok) {
         setProblem(label("Brain is unavailable. Check the MCP server and proposal ID.",
           "Brain est indisponible. Vérifiez le serveur MCP et l’identifiant de la proposition."));
@@ -51,7 +57,14 @@ export function BrainPilotPanel({ locale, request }: Props) {
         setProblem(typeof detail === "string" ? detail : label("Proposal unavailable", "Proposition indisponible"));
         return;
       }
-      setProposal(result.structuredContent);
+      const received: Proposal = result.structuredContent;
+      if (typeof received.proposal_id !== "string"
+          || comparableProposalId(received.proposal_id) !== comparableProposalId(requestedId)) {
+        setProblem(label("Brain did not return the requested proposal.",
+          "Brain n’a pas renvoyé la proposition demandée."));
+        return;
+      }
+      setProposal(received);
     } catch {
       setProblem(label("Could not read the proposal from Brain.", "Lecture de la proposition Brain impossible."));
     } finally {
