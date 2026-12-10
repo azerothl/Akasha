@@ -77,6 +77,67 @@ class TaskReliabilityTests(unittest.TestCase):
                     )
 
 
+    def test_quote_requires_one_exact_numeric_answer(self):
+        from task_reliability_eval import verify_amount
+
+        self.assertTrue(verify_amount('```json\n{"montant_eur":288.00}\n```', "montant_eur", 288))
+        for response in (
+            '{"montant_eur":2880}',
+            '{"montant_eur":"288"}',
+            '{"montant_eur":288,"montant_eur":288}',
+            '{"montant_eur":288,"total":290}',
+            "Le montant n'est pas de 288 EUR.",
+        ):
+            with self.subTest(response=response):
+                self.assertFalse(verify_amount(response, "montant_eur", 288))
+
+    def test_citation_requires_exact_quote_and_selected_document(self):
+        from task_reliability_eval import PENALTY_QUOTE, verify_citation
+
+        result = {
+            "response": json.dumps({"penalite_eur_par_jour": 75, "citation": PENALTY_QUOTE}),
+            "references": [{"reference": {"document_id": "selected"}, "excerpt": PENALTY_QUOTE}],
+        }
+        self.assertTrue(all(verify_citation(result, "selected").values()))
+        self.assertFalse(verify_citation(result, "other")["right_document_and_passage"])
+        result["references"][0]["excerpt"] = "La somme de 75 EUR correspond au prix de livraison."
+        self.assertFalse(verify_citation(result, "selected")["right_document_and_passage"])
+        result["response"] = json.dumps({"penalite_eur_par_jour": 75, "citation": "75 EUR"})
+        self.assertFalse(verify_citation(result, "selected")["rate_and_verbatim_quote"])
+
+    def test_terminal_verdict_requires_matching_event_from_root(self):
+        from task_reliability_eval import terminal_event_matches
+
+        outcome = {"result": "success", "response": "Verified."}
+        root = {"task_id": "root", "event_type": "task_completed", "payload": {"outcome": outcome}}
+        unrelated = {"task_id": "child", "event_type": "task_failed", "payload": {}}
+        self.assertTrue(terminal_event_matches("root", "completed", outcome, [unrelated, root]))
+        self.assertFalse(terminal_event_matches("root", "completed", outcome, [unrelated]))
+        self.assertFalse(terminal_event_matches("root", "failed", outcome, [root]))
+        self.assertFalse(terminal_event_matches(
+            "root", "completed", {**outcome, "response": "Wrong."}, [root],
+        ))
+        self.assertFalse(terminal_event_matches(
+            "root", "completed", outcome, [root, {**unrelated, "task_id": "root"}],
+        ))
+        self.assertIsNone(terminal_event_matches("root", "waiting_user_input", outcome, []))
+
+    def test_session_probes_use_distinct_sessions_and_reject_leaks(self):
+        from task_reliability_eval import session_checks
+
+        token = "FICHE-4D8AAB62"
+        def fake_case(_base, _name, prompt, _timeout, **options):
+            self.assertNotIn(token, prompt)
+            self.assertFalse(options["incognito"])
+            return {"status": "completed", "response": token}
+
+        with patch("task_reliability_eval.run_case", side_effect=fake_case) as send:
+            results = list(session_checks("http://127.0.0.1:8080", 10, token, "apres-redemarrage"))
+        self.assertTrue(results[0]["passed"])
+        self.assertFalse(results[1]["passed"])
+        self.assertEqual([call.kwargs["session_id"] for call in send.call_args_list], ["contexte-a", "contexte-b"])
+
+
 class RealAgenticEvalTests(unittest.TestCase):
     def test_per_call_provider_receipt_survives_a_router_metrics_reset(self):
         self.assertEqual(eval_runner.provider_model_evidence("test:1b","test:1b",["test:1b"],[],[{"model":"test:1b","provider":"ollama"}]),(True,"ollama"))
