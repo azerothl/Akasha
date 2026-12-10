@@ -540,12 +540,30 @@ User message:\n{}",
         } else {
             None
         };
+        let file_workflow_allowed = forward_to_orchestrator
+            && self.direct_conversation_tx.is_some()
+            && priority != TaskPriority::Scheduled
+            && studio_disk_root.is_none()
+            && studio_forced_agent.is_none()
+            && studio_evolution_branch.is_none()
+            && studio_execution.is_none()
+            && document_request.is_none()
+            && organization_request.is_none()
+            && image_data_urls.as_ref().is_none_or(Vec::is_empty)
+            && routing_message == message;
+        let explicit_file_json = file_workflow_allowed
+            && crate::file_json_task::FileJsonTask::parse(message).is_some();
+        let logistics_request = file_workflow_allowed
+            .then(|| crate::logistics_workflow::request_payload(message))
+            .flatten();
         let execution_mode = if forward_to_orchestrator {
             Some(classify_execution_mode(routing_message))
         } else {
             None
         };
-        let preliminary_agent: &str = if let Some(ref a) = studio_forced_agent {
+        let preliminary_agent: &str = if logistics_request.is_some() {
+            "conversation"
+        } else if let Some(ref a) = studio_forced_agent {
             let normalized = a.trim();
             if let Some(canonical) = SPECIALIST_AGENTS.iter().find(|s| s.eq_ignore_ascii_case(normalized)) {
                 canonical
@@ -583,6 +601,15 @@ User message:\n{}",
             if let Some(reason) = short_answer {
                 store.insert_event(task_id, crate::short_answer::ROUTE_EVENT,
                     Some(&serde_json::json!({"route":"short_answer","reason":reason})),
+                    &Utc::now().to_rfc3339())?;
+            }
+            if explicit_file_json {
+                store.insert_event(task_id, crate::file_json_task::ROUTE_EVENT, None,
+                    &Utc::now().to_rfc3339())?;
+            }
+            if let Some(payload) = logistics_request {
+                store.insert_event(task_id, crate::logistics_workflow::REQUEST_EVENT,
+                    Some(&serde_json::json!({"payload": payload, "incognito": incognito})),
                     &Utc::now().to_rfc3339())?;
             }
             if let Some(request)=&organization_request {store.insert_event(task_id,"organization_request",Some(&serde_json::to_value(request)?),&Utc::now().to_rfc3339())?;}
@@ -648,6 +675,8 @@ User message:\n{}",
         {
             crate::direct_tool_task::LiteralFileTask::parse(&original_user_message_owned)
                 .map(|task| task.reason())
+                .or(explicit_file_json.then_some(crate::file_json_task::ROUTE_EVENT))
+                .or(logistics_request.is_some().then_some(crate::logistics_workflow::REQUEST_EVENT))
         } else {
             None
         };
@@ -937,6 +966,18 @@ User message:\n{}",
         // Remember the original status so we can roll back on channel closure.
         let original_status = task.status;
         let original_outcome = store.get_outcome(task_id)?;
+        let logistics_incognito = if !studio && task.parent_task_id.is_none()
+            && task.assigned_agent == "conversation"
+            && store.has_event(task_id, crate::logistics_workflow::REQUEST_EVENT)?
+        {
+            store.get_events(task_id)?.into_iter()
+                .find(|event| event.event_type == crate::logistics_workflow::REQUEST_EVENT)
+                .and_then(|event| event.payload)
+                .and_then(|payload| payload["incognito"].as_bool())
+                .unwrap_or(true)
+        } else {
+            false
+        };
         let message = match store.get_todos(task_id) {
             Ok(todos)
                 if todos
@@ -965,7 +1006,7 @@ User message:\n{}",
             image_data_urls: None,
             execution_mode,
             preferred_task_type: checkpoint.as_ref().and_then(|checkpoint|checkpoint.preferred_task_type.clone()),
-            incognito: checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            incognito: logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
         };
         // Update status to Queued BEFORE enqueuing so the conversation worker won't
         // see a Paused/Interrupted status and silently drop the task.
