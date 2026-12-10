@@ -1098,7 +1098,7 @@ pub(crate) async fn run_message_via_llm(
              - Never emit unrelated TOOL lines about bankr, weather, browser, install_skill, or other examples unless the current task explicitly requires them.\n\
              - READ_FILE (mandatory): default is **first 500 lines only** (no extra args). Whole file: `TOOL: read_file <path> --full`. Window: `TOOL: read_file <path> <offset_line> <limit_lines>`. If output says `(read_file partial: default window` or byte `(truncated,`, do NOT repeat the same bare `read_file <path>`; use --full, a line window, or grep_content/search_files.\n\
              - search_replace: one line `TOOL: search_replace <path> <old_snippet> | <new_snippet>` with delimiter **space-pipe-space** (` | `). Put the exact old text right after the path (not a bare `|` token first).\n\
-             - If the task asks to save/write a file, use a header-only first line `TOOL: write_file <path>`, then put the exact file content on the following lines. Do not compress full file content onto the same `TOOL:` line.\n\
+             - For exact file writes use one line: `TOOL: write_file {{\"path\":\"workspace:/output.txt\",\"content\":\"first line\\nsecond line\\n\"}}`. JSON-escape newlines, quotes, and backslashes in content. Each command ends on its own line. The legacy path-only header and multiline body remain available for other writes.\n\
              - Use write_todos / merge_todos (not create_todos) for todo lists.\n\
              - If you need missing user information, use TOOL: ask_user with JSON.\n\
              - If no tool is needed, answer normally.\n",
