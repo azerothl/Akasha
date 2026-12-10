@@ -835,6 +835,59 @@ pub(crate) fn parse_tool_calls(response: &str) -> Vec<(String, Vec<String>)> {
     calls
 }
 
+/// Orchestrated subagents append a terminal JSON status block to their reply.
+/// A legacy multiline JSON write can otherwise consume that block as file data.
+pub(crate) fn parse_orchestrated_tool_calls(response: &str) -> Vec<(String, Vec<String>)> {
+    let mut calls = parse_tool_calls(response);
+    if let Some((name, args)) = calls.last_mut() {
+        if name.eq_ignore_ascii_case("write_file") {
+            if let Some(body) = json_before_subtask_report(response, args) {
+                args.truncate(1);
+                args.push(body);
+            }
+        }
+    }
+    calls
+}
+
+fn json_before_subtask_report(response: &str, args: &[String]) -> Option<String> {
+    let (path, content) = args.split_first()?;
+    if content.is_empty()
+        || !std::path::Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return None;
+    }
+
+    let content = content.join("\n");
+    let (body, trailing) = content.rsplit_once("\n```json\n")?;
+    let report = trailing.strip_suffix("\n```")?;
+    let suffix = &content[body.len()..];
+    if !response.replace("\r\n", "\n").trim_end().ends_with(suffix)
+        || serde_json::from_str::<serde::de::IgnoredAny>(body).is_err()
+    {
+        return None;
+    }
+
+    // Only the exact result shape requested by the orchestrator qualifies.
+    // In particular, a generic fenced example or a structured write envelope
+    // must not change the file's literal contents.
+    let result: serde_json::Map<String, serde_json::Value> = serde_json::from_str(report).ok()?;
+    let listed_files = result.get("files_created")?.as_array()?;
+    let issues = result.get("issues_found")?.as_array()?;
+    if result.len() != 4
+        || !matches!(result.get("status")?.as_str()?, "done" | "blocked" | "needs_review")
+        || !result.get("summary")?.is_string()
+        || !listed_files.iter().all(serde_json::Value::is_string)
+        || !issues.iter().all(serde_json::Value::is_string)
+        || !listed_files.iter().any(|file| file.as_str() == Some(path.as_str()))
+    {
+        return None;
+    }
+    Some(body.to_owned())
+}
+
 fn parse_legacy_tool_calls(response: &str) -> Vec<(String, Vec<String>)> {
     let stripped = strip_redacted_reasoning_blocks(response);
     let dsml_norm = normalize_dsml_tool_calls(&stripped);
@@ -877,6 +930,42 @@ mod native_envelope_tests {
         assert!(parse_tool_calls("TOOL: write_file {\"path\":\"missing-content.txt\"}\nDone.").is_empty());
         assert!(parse_tool_calls(&format!("```text\nTOOL: write_file {payload}\n```")).is_empty());
         assert!(parse_tool_calls(&format!("<think>\nTOOL: write_file {payload}\n</think>")).is_empty());
+    }
+
+    #[test]
+    fn only_orchestrated_legacy_json_write_excludes_terminal_result_contract() {
+        use super::parse_orchestrated_tool_calls;
+
+        let path = "workspace:/outputs/synthese.json";
+        let document = r#"{"nombre_relances": 3, "total_manquant_eur": 190}"#;
+        let result = serde_json::json!({
+            "status": "done",
+            "summary": "Total vérifié.",
+            "files_created": [path],
+            "issues_found": [],
+        });
+        let report = format!("```json\n{result}\n```");
+        for separator in [" ", "\n"] {
+            let response = format!("TOOL: write_file {path}{separator}{document}\n{report}");
+            let parse_body = |calls: Vec<(String, Vec<String>)>| {
+                assert_eq!(calls.len(), 1);
+                crate::api::parse_write_file_request(&calls[0].1).unwrap()
+            };
+            assert_eq!(parse_body(parse_orchestrated_tool_calls(&response)), (path.into(), document.into()));
+            assert_eq!(parse_body(parse_tool_calls(&response)).1, format!("{document}\n{report}"));
+        }
+
+        for response in [
+            format!("TOOL: write_file {path} {document}\n```json\n{{\"status\":\"done\"}}\n```"),
+            format!("TOOL: write_file {path} {document}\n{report}\nUnrelated continuation"),
+            format!("TOOL: write_file workspace:/other.json {document}\n{report}"),
+            format!("TOOL: write_file workspace:/other.txt {document}\n{report}"),
+            format!("TOOL: write_file {path} not JSON\n{report}"),
+            format!("TOOL: write_file {path} {document}\n{report}\nTOOL: read_file {path}"),
+            format!("TOOL: write_file {}", serde_json::json!({"path": path, "content": format!("{document}\n{report}")})),
+        ] {
+            assert_eq!(parse_orchestrated_tool_calls(&response), parse_tool_calls(&response), "{response}");
+        }
     }
 
     #[test]

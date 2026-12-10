@@ -741,6 +741,95 @@ fn root_failure_message(
     message
 }
 
+fn guarded_plan_has_gate(
+    plan: &ExecutionPlan, outputs: &[String], authorized: &std::collections::BTreeSet<String>,
+) -> bool {
+    if outputs.len() != 1 || plan.steps.len() < 2
+        || plan.steps.iter().any(|step| step.deliverables.as_ref().is_some_and(|files|
+            files.iter().any(|file| !authorized.contains(file))))
+    {
+        return false;
+    }
+    let mut producers = plan.steps.iter().filter(|step| {
+        step.deliverables.as_ref().is_some_and(|files| files.contains(&outputs[0]))
+    });
+    let Some(producer) = producers.next() else { return false };
+    if producers.next().is_some() || !producer.depends_on.is_empty()
+        || producer.deliverables.as_deref() != Some(outputs)
+    {
+        return false;
+    }
+    let mut gated = std::collections::HashSet::from([producer.step_id.as_str()]);
+    for _ in 1..plan.steps.len() {
+        for step in &plan.steps {
+            if step.depends_on.iter().any(|dep| gated.contains(dep.as_str())) {
+                gated.insert(step.step_id.as_str());
+            }
+        }
+    }
+    gated.len() == plan.steps.len() && plan.execution_waves().is_ok()
+}
+
+fn conditional_json_assignment(
+    root: &Path, request: &str, plan: &ExecutionPlan, step: &super::execution_plan::PlanStep,
+) -> Option<serde_json::Value> {
+    let [output] = step.deliverables.as_deref()? else { return None };
+    let resolve = |path: &str| {
+        let path = crate::studio_tool_contract::bounded_path(root, path).ok()?;
+        crate::api_path_utils::strip_verbatim_prefix(path).to_str().map(str::to_owned)
+    };
+    let mut inputs = request.lines().filter_map(|line| {
+        let path = line.trim().strip_prefix('"')?.strip_suffix('"')?;
+        Path::new(path).is_absolute().then_some(path)
+    }).map(resolve).collect::<Option<Vec<_>>>()?;
+    let predecessors = plan.steps.iter().take_while(|prior| prior.step_id != step.step_id);
+    for file in predecessors.flat_map(|prior| prior.deliverables.iter().flatten()) {
+        inputs.push(resolve(file)?);
+    }
+    let output = resolve(output)?;
+    if inputs.is_empty() || inputs.len() > 6 {
+        return None;
+    }
+    Some(serde_json::json!({"sources":inputs,"target":output,"request":step.intent}))
+}
+
+fn finish_acceptance_outcome(
+    bus: &EventBus, store_path: &Path, id: Uuid, proposed: TaskStatus, reason: &str,
+    response: String, checks: Vec<serde_json::Value>,
+) {
+    let verified = proposed == TaskStatus::Completed;
+    let outcome = serde_json::json!({
+        "schema_version":1, "termination_reason":reason, "response":response,
+        "acceptance_verified":verified, "verification":checks,
+        "result":if verified {"succeeded"} else {"failed"},
+        "reason":if verified {None} else {Some(&response)},
+    });
+    let result = TaskStore::open(store_path).and_then(|store| {
+        let result = store.finalize_outcome(id, proposed, outcome);
+        let _ = store.clear_lease(id);
+        result
+    });
+    let (status, outcome) = match result {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::error!(task_id = %id, %error, "Cannot finalize intermediate acceptance");
+            return;
+        }
+    };
+    let event = match status {
+        TaskStatus::Completed => EventType::TaskCompleted,
+        TaskStatus::Cancelled => EventType::TaskCancelled,
+        TaskStatus::Paused | TaskStatus::Interrupted | TaskStatus::WaitingUserInput => EventType::TaskPaused,
+        _ => EventType::TaskFailed,
+    };
+    emit_timeline_once_for_task(bus, Some(store_path), id, "task_completed",
+        Some(serde_json::json!({"status":status.as_str(),"outcome":outcome})));
+    clear_task_milestones(id, None);
+    let _ = bus.send(EventEnvelope::new(event, Some(serde_json::json!({
+        "task_id":id,"status":status.as_str(),"response":outcome["response"],"outcome":outcome
+    }))).with_correlation(id));
+}
+
 fn root_work_failed(children: &[Task], step_states: &std::collections::HashMap<String, String>) -> bool {
     children.iter().any(|task| task.status != TaskStatus::Completed)
         || step_states.values().any(|state| state != "done")
@@ -1630,13 +1719,24 @@ async fn process_root_task(
     let decompose_started = Instant::now();
     emit_orchestration_state(&bus, root_task_id, OrchestrationState::Planning, None);
 
-    let (mut plan, decompose_diag) = decompose_to_plan(
-        &llm_router,
-        &message,
-        data_dir,
-        preferred_task_type.as_deref(),
-    )
-    .await;
+    let gated_outputs = if store.get(root_task_id)?.is_some_and(|task| task.studio_project_id.is_none()) {
+        crate::orchestration_acceptance::recognized_outputs(&message)
+    } else {
+        Vec::new()
+    };
+    let conditional = gated_outputs.first()
+        .filter(|output| crate::orchestration_acceptance::control_output(&message).as_ref() == Some(*output))
+        .and_then(|_| super::conditional_execution::plan(&message));
+    let conditional_plan = conditional.is_some();
+    let (mut plan, decompose_diag) = if let Some(plan) = conditional {
+        (plan, DecomposeDiagnostics {
+            attempt: "explicit_steps".into(),
+            reason: "conditional_file_workflow".into(),
+            task_type_used: "local".into(),
+        })
+    } else {
+        decompose_to_plan(&llm_router, &message, data_dir, preferred_task_type.as_deref()).await
+    };
     let decompose_duration_ms = decompose_started.elapsed().as_millis() as u64;
     let decompose_attempt = decompose_diag.attempt.clone();
     let decompose_reason = decompose_diag.reason.clone();
@@ -1662,7 +1762,8 @@ async fn process_root_task(
         "decompose_to_plan finished"
     );
     let steps_before = plan.to_subtasks();
-    let steps_after = apply_decomposition_override(&message, steps_before.clone());
+    let steps_after = if conditional_plan { steps_before.clone() }
+        else { apply_decomposition_override(&message, steps_before.clone()) };
     if steps_after != steps_before {
         if steps_after.len() == plan.steps.len() {
             // Preserve step metadata (depends_on, acceptance_criteria, deliverables); only
@@ -1679,7 +1780,7 @@ async fn process_root_task(
         }
     }
     let mut steps = plan.to_subtasks();
-    let stable_mode = stable_mode_enabled(&message);
+    let stable_mode = gated_outputs.is_empty() && stable_mode_enabled(&message);
     if stable_mode {
         // Stable mode: keep deterministic order and trim to a bounded fan-out.
         let mut stable_steps = plan.steps.clone();
@@ -1691,6 +1792,19 @@ async fn process_root_task(
         stable_steps.truncate(cap.max(1));
         plan.steps = stable_steps;
         steps = plan.to_subtasks();
+    }
+    if !gated_outputs.is_empty() && !guarded_plan_has_gate(
+        &plan, &gated_outputs, &crate::orchestration_acceptance::declared_json_outputs(&message),
+    ) {
+        if let Some(tx) = startup_watchdog_tx.take() {
+            let _ = tx.send(());
+        }
+        finish_acceptance_outcome(&bus, store_path, root_task_id, TaskStatus::Failed,
+            "intermediate_validation_plan",
+            "Le plan ne sépare pas la vérification du résultat intermédiaire des étapes qui en dépendent.".into(),
+            Vec::new());
+        let _ = lease_stop_tx.send(());
+        return Ok(());
     }
     let plan_hash = compute_plan_hash(&plan);
     llm_router.metrics().record_plan_stability_score(if stable_mode { 1.0 } else { 0.7 });
@@ -2044,6 +2158,10 @@ async fn process_root_task(
         let mut recovery_used = false;
         let mut cumulative_problem_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut child_was_stopped = false;
+        let guarded = !gated_outputs.is_empty();
+        let mut acceptance_checks = Vec::new();
+        let mut rejected_gate = None;
+        let mut verified_stop = None;
         let root_studio_project_id: Option<String> = TaskStore::open(&store_path_buf)
             .ok()
             .and_then(|st| st.get(root_task_id).ok().flatten())
@@ -2069,7 +2187,45 @@ async fn process_root_task(
                     }
                     continue;
                 }
+                let step_files = step.deliverables.as_deref().unwrap_or_default();
+                let writes_gate = gated_outputs.iter().any(|output| step_files.contains(output));
+                let scope_writes = guarded;
                 let mut sub_message = step.intent.clone();
+                let mut prepared_document = None;
+                if conditional_plan {
+                    let document = crate::studio_policy::load(&workspace_root.join("tools_policy.yaml"), &workspace_root)
+                        .and_then(|policy| {
+                            if writes_gate {
+                                let control = crate::orchestration_acceptance::expected_control(
+                                    &workspace_root, &user_message, &policy)?;
+                                anyhow::ensure!(control.as_ref().is_some_and(|(path, _)| step_files.contains(path)),
+                                    "Le résultat du rapprochement ne peut pas être produit depuis les sources déclarées.");
+                                Ok(control)
+                            } else if let [path] = step_files {
+                                crate::orchestration_acceptance::expected_follow_up(
+                                    &workspace_root, &user_message, path, &policy)
+                                    .map(|value| value.map(|value| (path.clone(), value)))
+                            } else {
+                                Ok(None)
+                            }
+                        });
+                    match document {
+                        Ok(Some((path, value))) => {
+                            prepared_document = Some(serde_json::json!({
+                                "path":path, "content":serde_json::to_string_pretty(&value).expect("JSON value")
+                            }));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let detail = error.to_string();
+                            rejected_gate = Some(detail.clone());
+                            step_states.insert(step.step_id.clone(), "failed".into());
+                            step_notes.insert(step.step_id.clone(), detail);
+                            cumulative_problem_sids.insert(step.step_id.clone());
+                            continue;
+                        }
+                    }
+                }
                 if let Some(note) = step_outputs.get("__orchestrator_recovery__") {
                     if step
                         .depends_on
@@ -2082,6 +2238,11 @@ async fn process_root_task(
                         );
                     }
                 }
+                let json_assignment = if conditional_plan && !writes_gate && prepared_document.is_none() {
+                    conditional_json_assignment(&workspace_root, &user_message, &plan_spawn, step)
+                } else {
+                    None
+                };
                 for dep in &step.depends_on {
                     if let Some(prev) = step_outputs.get(dep) {
                         sub_message = format!("Output from step {}:\n{}\n\n{}", dep, prev, sub_message);
@@ -2107,12 +2268,16 @@ async fn process_root_task(
                     .as_ref()
                     .map(|d| !d.is_empty())
                     .unwrap_or(false);
-                let child_message = compose_orchestrated_child_message(
+                let mut child_message = compose_orchestrated_child_message(
                     agent_type,
                     &sub_message,
                     &shared,
                     deliverables_required,
                 );
+                if scope_writes {
+                    child_message.push('\n');
+                    child_message.push_str(crate::orchestration_acceptance::WRITE_SCOPE_MARKER);
+                }
                 let step_id_for_events = step.step_id.clone();
                 let child_id = Uuid::new_v4();
                 let task = Task {
@@ -2141,6 +2306,16 @@ async fn process_root_task(
                         continue;
                     }
                     let at = Utc::now().to_rfc3339();
+                    if scope_writes && store.insert_event(
+                        child_id, "orchestration_stage_write_scope",
+                        Some(&serde_json::json!({"paths":step_files,"document":prepared_document,"json_assignment":json_assignment})), &at,
+                    ).is_err() {
+                        let _ = store.transition_if(child_id, &[TaskStatus::Pending], TaskStatus::Failed);
+                        cumulative_problem_sids.insert(step.step_id.clone());
+                        step_states.insert(step.step_id.clone(), "failed".into());
+                        rejected_gate = Some("Le périmètre d'écriture de l'étape n'a pas pu être enregistré.".into());
+                        continue;
+                    }
                     let _ = store.insert_event(
                         root_task_id,
                         "worker_started",
@@ -2338,7 +2513,7 @@ async fn process_root_task(
                 child_was_stopped |= stopped;
                 let mut timed_out = wait_by_child.get(&child_id) == Some(&ChildWait::TimedOut);
                 let mut failed = timed_out || stopped || child_status.get(&child_id) == Some(&TaskStatus::Failed);
-                let needs_quality_retry = !stopped && (timed_out || child_output_needs_retry(&content));
+                let needs_quality_retry = !guarded && !stopped && (timed_out || child_output_needs_retry(&content));
                 if needs_quality_retry {
                     if let Some(step) = step_ref {
                         let retry_agent_type = step.agent_type.clone();
@@ -2427,7 +2602,7 @@ async fn process_root_task(
                 // the required files before declaring the step failed.
                 // This allows downstream dependent steps to work with real files
                 // before final verification.
-                let missing_after_retry: Vec<String> = if !missing_deliverables.is_empty() && !timed_out && !stopped {
+                let missing_after_retry: Vec<String> = if !guarded && !missing_deliverables.is_empty() && !timed_out && !stopped {
                     let retry_agent_type = step_ref
                         .map(|s| s.agent_type.clone())
                         .unwrap_or_else(|| "conversation".to_string());
@@ -2516,9 +2691,64 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                         );
                     }
                 }
+                let mut step_business_stop = false;
+                if let Some(step) = step_ref {
+                    let files = step.deliverables.as_deref().unwrap_or_default();
+                    let is_prerequisite_gate = gated_outputs.iter().any(|output| files.contains(output));
+                    if (conditional_plan || is_prerequisite_gate) && !stopped {
+                        let gate = if failed {
+                            Err(anyhow::anyhow!("Le livrable intermédiaire est absent, invalide ou son étape a échoué."))
+                        } else {
+                            crate::studio_policy::load(&workspace_root.join("tools_policy.yaml"), &workspace_root)
+                                .and_then(|policy| crate::orchestration_acceptance::validate_step(
+                                    &workspace_root, &user_message, files, &policy))
+                                .and_then(|result| {
+                                    anyhow::ensure!(!is_prerequisite_gate || !result.checks.is_empty(),
+                                        "Aucun contrôle indépendant disponible pour le livrable intermédiaire.");
+                                    Ok(result)
+                                })
+                        };
+                        match gate {
+                            Ok(result) => {
+                                for check in result.checks {
+                                    acceptance_checks.push(serde_json::json!({
+                                        "kind":check.kind,"step_id":sid,"path":check.output,"status":"passed"
+                                    }));
+                                }
+                                if let Some(branch) = result.branch.filter(|branch| branch.stops_dependents) {
+                                    if conditional_plan {
+                                        step_business_stop = true;
+                                        verified_stop = Some(branch.output);
+                                    } else {
+                                        failed = true;
+                                        rejected_gate = Some("Le contrôle impose un arrêt qui n'est pas représenté dans le plan.".into());
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                failed = true;
+                                let detail = error.to_string();
+                                acceptance_checks.push(serde_json::json!({
+                                    "kind":"intermediate_acceptance","step_id":sid,"paths":files,
+                                    "status":"failed","detail":detail
+                                }));
+                                rejected_gate = Some(detail);
+                                if let Ok(store) = TaskStore::open(&store_path_buf) {
+                                    let _ = store.transition_if(child_id, &[TaskStatus::Completed], TaskStatus::Failed);
+                                }
+                            }
+                        }
+                        if let Ok(store) = TaskStore::open(&store_path_buf) {
+                            let _ = store.insert_event(root_task_id,"intermediate_validation",
+                                Some(&serde_json::json!({"step_id":sid,"accepted":!failed,"checks":acceptance_checks})),
+                                &Utc::now().to_rfc3339());
+                        }
+                    }
+                }
+                let worker_blocked = !step_business_stop && response_indicates_blocked(&content);
                 step_states.insert(
                     sid.clone(),
-                    if response_indicates_blocked(&content) { "blocked".to_string() }
+                    if worker_blocked { "blocked".to_string() }
                     else if failed { "failed".to_string() } else { "done".to_string() },
                 );
                 step_notes.insert(
@@ -2542,11 +2772,11 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                     &step_notes,
                 )
                 .await;
-                if failed || response_indicates_blocked(&content) {
+                if failed || worker_blocked {
                     problematic_this_wave.insert(sid.clone());
                 }
                 let success = !failed
-                    && !response_indicates_blocked(&content)
+                    && !worker_blocked
                     && !content.trim().is_empty()
                     && missing_after_retry.is_empty();
                 let _ = bus.send(
@@ -2584,7 +2814,10 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
             }
             cumulative_problem_sids.extend(problematic_this_wave.iter().cloned());
 
-            if !recovery_used
+            if verified_stop.is_some() {
+                break;
+            }
+            if !guarded && !recovery_used
                 && !child_was_stopped
                 && !problematic_this_wave.is_empty()
                 && wave_idx + 1 < waves.len()
@@ -2700,12 +2933,61 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                 }
             }
         }
+        if let Some(output) = verified_stop {
+            if stop_if_needed().await { return; }
+            for step in &plan_spawn.steps {
+                if step_states.get(&step.step_id).is_some_and(|state| state == "done") {
+                    continue;
+                }
+                step_states.insert(step.step_id.clone(), "skipped".into());
+                step_notes.insert(step.step_id.clone(), "Skipped after the verified stopping condition.".into());
+                if let Ok(store) = TaskStore::open(&store_path_buf) {
+                    let _ = store.insert_event(root_task_id, "subtask_condition_skipped",
+                        Some(&serde_json::json!({"step_id":step.step_id,"control":output})), &Utc::now().to_rfc3339());
+                }
+            }
+            persist_plan_trace_merged(&workspace_root, &plan_trace_rel, root_task_id,
+                &user_message, &plan_spawn, &step_states, &step_notes).await;
+            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Completed,
+                "verified_stop_condition",
+                format!("Le rapprochement présente un écart vérifié. Arrêt prévu par la consigne. Rapport disponible dans {output}."),
+                acceptance_checks);
+            let _ = lease_stop_tx.send(());
+            return;
+        }
+        if let Some(detail) = rejected_gate {
+            if stop_if_needed().await { return; }
+            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Failed,
+                "intermediate_validation_failed",
+                format!("Livrable rejeté. Les étapes qui en dépendent ont été bloquées. {detail}"),
+                acceptance_checks);
+            let _ = lease_stop_tx.send(());
+            return;
+        }
+        if conditional_plan && plan_spawn.steps.iter().all(|step| {
+            step_states.get(&step.step_id).is_some_and(|state| state == "done")
+                && acceptance_checks.iter().any(|check| {
+                    check["step_id"].as_str() == Some(step.step_id.as_str())
+                        && check["status"] == "passed"
+                })
+        }) {
+            if stop_if_needed().await { return; }
+            let paths = acceptance_checks.iter().filter_map(|check| check["path"].as_str())
+                .map(|path| format!("- {path}"))
+                .collect::<Vec<_>>().join("\n");
+            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Completed,
+                "verified_workflow",
+                format!("Le rapprochement est conforme. Les livrables suivants ont été vérifiés.\n\n{paths}"),
+                acceptance_checks);
+            let _ = lease_stop_tx.send(());
+            return;
+        }
         const REMEDIATION_ROUNDS: usize = 2;
         for _round in 0..REMEDIATION_ROUNDS {
             if stop_if_needed().await {
                 return;
             }
-            if child_was_stopped {
+            if guarded || child_was_stopped {
                 break;
             }
             let missing_deliverables = collect_missing_safe_deliverables(&plan_spawn, &workspace_root);
@@ -3015,7 +3297,7 @@ Reply in the SAME LANGUAGE as the user's question above. Do not add any informat
                 .and_then(|p| p.get(root_task_id).ok().flatten())
                 .map(|c| c.attempt_count < MAX_REFINEMENT_ATTEMPTS)
                 .unwrap_or(true);
-        if satisfaction == SatisfactionOutcome::NeedsRefinement && attempt_ok && !child_was_stopped {
+        if !guarded && satisfaction == SatisfactionOutcome::NeedsRefinement && attempt_ok && !child_was_stopped {
             if execution_mode_aggregator == Some(ExecutionMode::Orchestrated) {
                 if let Ok(pipeline) = PipelineStore::open(&store_path_buf) {
                     let _ = pipeline.increment_attempt(root_task_id);
@@ -3191,6 +3473,8 @@ Formatting rules (Markdown):
         let reason = if deliverables_still_missing { "missing_deliverables" }
             else if any_failed { "subtask_failed" }
             else if proposed == TaskStatus::Failed { "model_empty" } else { "success" };
+        let mut verification = artifact_observations(&deliverable_checks);
+        verification.extend(acceptance_checks);
         let proposed_outcome = serde_json::json!({
             "schema_version":1, "termination_reason":reason,
             "result": if proposed == TaskStatus::Completed { "succeeded" }
@@ -3199,7 +3483,7 @@ Formatting rules (Markdown):
             "acceptance_verified":false,
             "response":display_message,
             "reason":if proposed == TaskStatus::Failed {Some(display_message.chars().take(2000).collect::<String>())} else {None},
-            "verification":artifact_observations(&deliverable_checks),
+            "verification":verification,
             "subtasks":children.iter().map(|t| serde_json::json!({"task_id":t.id,"status":t.status})).collect::<Vec<_>>()
         });
         let (root_status, outcome) = match TaskStore::open(&store_path_buf)

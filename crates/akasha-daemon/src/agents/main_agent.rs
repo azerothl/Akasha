@@ -556,7 +556,11 @@ User message:\n{}",
         let logistics_request = file_workflow_allowed
             .then(|| crate::logistics_workflow::request_payload(message))
             .flatten();
-        let execution_mode = if forward_to_orchestrator {
+        let guarded_file_workflow = file_workflow_allowed
+            && !crate::orchestration_acceptance::recognized_outputs(message).is_empty();
+        let execution_mode = if guarded_file_workflow {
+            Some(ExecutionMode::Orchestrated)
+        } else if forward_to_orchestrator {
             Some(classify_execution_mode(routing_message))
         } else {
             None
@@ -698,6 +702,18 @@ User message:\n{}",
                         task_type: Some("conversation".into()),
                         target_agent: None,
                         reason: Some(reason.into()),
+                    }),
+                    enabled: false,
+                    timed_out: false,
+                    elapsed_ms: 0,
+                }
+            } else if guarded_file_workflow {
+                SelectorRunResult {
+                    decision: Some(SelectorDecision {
+                        answer_mode: SelectorAnswerMode::Delegate,
+                        task_type: None,
+                        target_agent: None,
+                        reason: Some("guarded_file_workflow".into()),
                     }),
                     enabled: false,
                     timed_out: false,

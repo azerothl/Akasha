@@ -2,6 +2,7 @@
 
 mod bus;
 mod contract;
+mod conditional_execution;
 mod execution_plan;
 mod interpretation;
 mod orchestration_rules;

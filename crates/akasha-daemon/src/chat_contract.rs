@@ -312,7 +312,7 @@ fn requested_read_target(request:&str)->Option<String> {
     for prefix in ["the file ","le fichier ","file ","fichier "] {
         if tail.to_lowercase().starts_with(prefix) {tail=&tail[prefix.len()..];break;}
     }
-    if regex::Regex::new(r"(?i)^(?:-le|-la|-les|it|them|le|la|les|son contenu)(?:\b|$)").unwrap().is_match(tail) {return None;}
+    if regex::Regex::new(r"(?i)^(?:-le|-la|-les|it|them|le|la|les|son contenu|ce fichier|this file)(?:\b|$)").unwrap().is_match(tail) {return None;}
     let target=if let Some(quote)=tail.chars().next().filter(|ch|matches!(ch,'\"'|'\''|'`')) {
         tail[quote.len_utf8()..].split_once(quote)?.0
     } else {tail.split_whitespace().next()?.trim_end_matches(['.',',',';','!','?'])};
@@ -341,6 +341,22 @@ mod tests {
             progress.observe_success("Modify config.txt then read it","read_file",&[root.path().join("other/config.txt").display().to_string()]);
             assert!(!progress.verified,"a same-name file elsewhere must not match");
             progress.observe_success("Modify config.txt then read it","read_file",&[read]);
+            assert!(progress.verified);
+        }
+    }
+
+    #[test]
+    fn demonstrative_file_reference_verifies_the_changed_file() {
+        let root = tempfile::tempdir().unwrap();
+        for request in [
+            "Écris workspace:/resultat.json puis relis ce fichier.",
+            "Write workspace:/resultat.json then read this file.",
+        ] {
+            let mut progress = PostMutationRead::new(root.path().into());
+            progress.observe_success(request, "write_file", &["workspace:/resultat.json".into(), "{}".into()]);
+            progress.observe_success(request, "read_file", &["workspace:/autre.json".into()]);
+            assert!(!progress.verified);
+            progress.observe_success(request, "read_file", &["workspace:/resultat.json".into()]);
             assert!(progress.verified);
         }
     }
