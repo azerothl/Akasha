@@ -21,7 +21,7 @@ static DISCOUNT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^\s*(?:(?:un abonnement|un article|un produit)\s+coûte|le prix initial est de)\s+",
         r"(?P<price>[0-9]{1,9}(?:[,.][0-9]{1,2})?)\s*(?:€|euros?)\.\s*",
-        r"(?:une remise de\s+(?P<discount>[0-9]{1,3}(?:[,.][0-9]{1,2})?)\s*%\s+s.applique|une remise s.applique)",
+        r"(?:une (?:remise|réduction) de\s+(?P<discount>[0-9]{1,3}(?:[,.][0-9]{1,2})?)\s*%\s+s.applique|une (?:remise|réduction) s.applique)",
         r",\s*puis\s+on ajoute\s+(?P<fee>[0-9]{1,9}(?:[,.][0-9]{1,2})?)\s*",
         r"(?:€|euros?)\s+de frais\.\s*quel est le total\s*\?",
         r"(?:\s*réponds en une seule phrase en français avec le calcul\.)?\s*$",
@@ -329,6 +329,37 @@ mod tests {
         let ambiguous = prompt.replace(" de 25 %", "");
         assert_eq!(local_answer(&ambiguous).unwrap().1, false);
         assert!(local_answer(&format!("{prompt} Envoie la réponse.")).is_none());
+    }
+
+    #[test]
+    fn reduction_uses_the_local_discount_route() {
+        let prompt = "Un article coûte 120 euros. Une réduction de 15 % s'applique, puis on ajoute 4 euros de frais. Quel est le total ?";
+        assert_eq!(route_reason(prompt), Some("local_discount_calculation"));
+        let (answer, verified) = local_answer(prompt).unwrap();
+        assert!(verified);
+        assert!(answer.starts_with("Le total est de 106 € ("), "{answer}");
+        assert_eq!(
+            route_reason(&format!("{prompt} Écris le résultat dans un fichier.")),
+            None
+        );
+    }
+
+    #[test]
+    fn reduction_rounds_half_a_cent_up() {
+        let prompt = "Un produit coûte 10,05 €. Une réduction de 50 % s’applique, puis on ajoute 0,10 € de frais. Quel est le total ?";
+        assert_eq!(route_reason(prompt), Some("local_discount_calculation"));
+        let (answer, verified) = local_answer(prompt).unwrap();
+        assert!(verified);
+        assert!(answer.starts_with("Le total est de 5,13 € ("), "{answer}");
+    }
+
+    #[test]
+    fn reduction_without_a_rate_asks_for_clarification() {
+        let prompt = "Le prix initial est de 72 euros. Une réduction s’applique, puis on ajoute 3 euros de frais. Quel est le total ?";
+        assert_eq!(route_reason(prompt), Some("local_discount_calculation"));
+        let (answer, verified) = local_answer(prompt).unwrap();
+        assert!(!verified);
+        assert_eq!(answer, "Quel pourcentage de remise faut-il appliquer ?");
     }
 
     #[test]
