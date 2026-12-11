@@ -214,10 +214,46 @@ impl TaskStore {
         Ok(())
     }
 
+    pub fn resume_waiting_with_lease(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE tasks SET status='running', updated_at=?2, outcome_json=NULL
+             WHERE id=?1 AND status='waiting_user_input'",
+            rusqlite::params![id.to_string(), now.to_rfc3339()],
+        )? == 1;
+        if changed {
+            tx.execute(
+                "UPDATE task_leases SET expires_at=?2, heartbeat_at=?3 WHERE task_id=?1",
+                rusqlite::params![id.to_string(), (now + chrono::Duration::seconds(90)).to_rfc3339(), now.to_rfc3339()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Interrupt only a running task whose lease is still expired at the time of the write.
+    pub fn interrupt_expired_lease(&self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE tasks SET status='interrupted', updated_at=?2,
+                 outcome_json=json_object('schema_version',1,'status','interrupted','termination_reason','lease_expired',
+                 'result','stopped','acceptance_verified',json('false'),'verification',json('[]'))
+             WHERE id=?1 AND status='running' AND EXISTS (
+                 SELECT 1 FROM task_leases WHERE task_id=?1 AND julianday(expires_at)<=julianday(?2)
+             )",
+            rusqlite::params![id.to_string(), now.to_rfc3339()],
+        )? == 1;
+        if changed {
+            tx.execute("DELETE FROM task_leases WHERE task_id=?1", [id.to_string()])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Return task ids with expired leases.
     pub fn expired_leases(&self, now: DateTime<Utc>, limit: usize) -> anyhow::Result<Vec<Uuid>> {
         let mut stmt = self.conn.prepare(
-            "SELECT task_id FROM task_leases WHERE julianday(expires_at) <= julianday(?1) ORDER BY expires_at ASC LIMIT ?2",
+            "SELECT task_id FROM task_leases LEFT JOIN tasks ON tasks.id=task_id WHERE (tasks.status='running' OR tasks.id IS NULL) AND julianday(expires_at) <= julianday(?1) ORDER BY expires_at ASC LIMIT ?2",
         )?;
         let rows = stmt.query_map(rusqlite::params![now.to_rfc3339(), limit as i64], |row| {
             let id: String = row.get(0)?;

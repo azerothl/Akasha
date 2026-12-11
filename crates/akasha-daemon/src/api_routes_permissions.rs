@@ -351,7 +351,7 @@ mod tests {
         }
         let waits=new_human_input_store();
         let (tx,mut rx)=tokio::sync::oneshot::channel();
-        waits.write().await.insert(task,PendingHumanInput {request_id:Some("current".into()),question:"approve".into(),context:String::new(),choices:None,response_tx:tx});
+        waits.write().await.insert(task,PendingHumanInput {round_limit_expires_at:None,request_id:Some("current".into()),question:"approve".into(),context:String::new(),choices:None,response_tx:tx});
         for action in ["approve","deny"] {
             let path=format!("/api/permissions/queue/historical/{action}");
             let ctx=RouteCtx {llm_router:&router,data_dir:dir.path(),path:&path,human_input_store:Some(&waits)};

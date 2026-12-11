@@ -2087,7 +2087,7 @@ function App() {
     return heuristicToolBatchSummary(names);
   }, [runningTaskEvents, runningTaskChips]);
   /** Human in the loop: when the agent asks for user input, we store question/context/choices per task_id. */
-  const [pendingHumanInput, setPendingHumanInput] = useState<Record<string, { question: string; context: string; choices?: string[]; request_id?: string }>>({});
+  const [pendingHumanInput, setPendingHumanInput] = useState<Record<string, { question: string; context: string; choices?: string[]; request_id?: string; parent_task_id?: string; expires_at?: string }>>({});
   /** Task id for which the human-input modal is open (null = closed). */
   const [humanInputModalTaskId, setHumanInputModalTaskId] = useState<string | null>(null);
   /** Device bridge: pending request from agent (camera, mic, etc.) for UI to fulfill. */
@@ -2827,13 +2827,13 @@ function App() {
     if (!health?.ok) return;
     const version = ++humanInputSnapshotVersion.current;
     try {
-      const data = await invoke<{ pending?: Array<{ task_id: string; question: string; context?: string; choices?: string[]; request_id?: string }> }>(
+      const data = await invoke<{ pending?: Array<{ task_id: string; question: string; context?: string; choices?: string[]; request_id?: string; parent_task_id?: string; expires_at?: string }> }>(
         "get_pending_human_input",
         { port: DAEMON_PORT }
       );
       if (version === humanInputSnapshotVersion.current && Array.isArray(data?.pending)) {
         setPendingHumanInput(Object.fromEntries(data.pending.map((p) => [p.task_id, {
-          question: p.question ?? "", context: p.context ?? "", choices: p.choices, request_id: p.request_id,
+          question: p.question ?? "", context: p.context ?? "", choices: p.choices, request_id: p.request_id, parent_task_id: p.parent_task_id, expires_at: p.expires_at,
         }])));
       }
     } catch {
@@ -6295,6 +6295,18 @@ function App() {
               <h2 id="human-input-title">{t("human_input.action_required")}</h2>
               {humanReply.error && <p className="human-input-error" role="alert">{humanReply.error}</p>}
               <p className="human-input-question">{pendingHumanInput[humanInputModalTaskId].question}</p>
+              {pendingHumanInput[humanInputModalTaskId].parent_task_id && (
+                <p className="human-input-context">
+                  {locale === "en" ? "Parent task" : "Tâche parente"} #{pendingHumanInput[humanInputModalTaskId].parent_task_id?.slice(-8)}
+                  {" · "}{locale === "en" ? "Subtask" : "Sous-tâche"} #{humanInputModalTaskId.slice(-8)}
+                </p>
+              )}
+              {pendingHumanInput[humanInputModalTaskId].expires_at && (
+                <p className="human-input-context">
+                  {locale === "en" ? "Reply by" : "Répondre avant"}{" "}
+                  {new Date(pendingHumanInput[humanInputModalTaskId].expires_at!).toLocaleTimeString(locale)}
+                </p>
+              )}
               {pendingHumanInput[humanInputModalTaskId].context && (
                 <p className="human-input-context">{pendingHumanInput[humanInputModalTaskId].context}</p>
               )}
@@ -6315,6 +6327,7 @@ function App() {
                   ))}
                 </div>
               ) : null}
+              {!pendingHumanInput[humanInputModalTaskId].expires_at && (
               <div className="human-input-free">
                 {pendingHumanInput[humanInputModalTaskId].choices?.length ? (
                   <label htmlFor="human-input-free-textarea">{t("human_input.or_custom")}</label>
@@ -6340,6 +6353,7 @@ function App() {
                   {humanReply.busy ? (locale === "en" ? "Sending…" : "Envoi…") : t("human_input.submit")}
                 </button>
               </div>
+              )}
               <button type="button" className="human-input-close" onClick={() => setHumanInputModalTaskId(null)} aria-label={t("common.close")}>
                 ×
               </button>
@@ -6845,6 +6859,8 @@ function App() {
                   {!isSimpleMode && Object.keys(runningTaskChips).length > 0 && (
                     <div className="chat-chips">
                       {Object.entries(runningTaskChips).map(([tid, { pct, message }]) => {
+                        const waitingTask = pendingHumanInput[tid] ? tid
+                          : Object.keys(pendingHumanInput).find((id) => pendingHumanInput[id].parent_task_id === tid);
                         const chipAskUser = parseAskUserMessage(message ?? "");
                         const chipLabel = chipAskUser
                           ? "Question en attente — répondez ci‑dessous"
@@ -6853,11 +6869,11 @@ function App() {
                         <span key={tid} className="task-chip">
                           <span className="task-chip-spinner" aria-hidden />
                           Task #{tid.slice(-8)} {pct != null ? `(${pct}%)` : ""} {chipLabel}
-                          {pendingHumanInput[tid] && (
+                          {waitingTask && (
                             <button
                               type="button"
                               className="task-chip-action-required"
-                              onClick={() => { setHumanInputModalTaskId(tid); setHumanInputFreeText(""); }}
+                              onClick={() => { setHumanInputModalTaskId(waitingTask); setHumanInputFreeText(""); }}
                               title="Une action de votre part est requise"
                             >
                               ⚠ Action requise
@@ -7100,6 +7116,7 @@ function App() {
                       ))}
                     </div>
                   ) : null}
+                  {!pending.expires_at && (
                   <div className="chat-inline-human-reply-free">
                     {pending.choices?.length ? (
                       <label htmlFor="inline-human-reply-textarea" className="chat-inline-human-reply-custom-label">
@@ -7133,6 +7150,7 @@ function App() {
                       </button>
                     </div>
                   </div>
+                  )}
                 </div>
               );
             })()}

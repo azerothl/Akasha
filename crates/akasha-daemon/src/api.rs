@@ -1333,6 +1333,7 @@ pub async fn run_delegation_handler(
 
 /// Pending "human in the loop" request: agent is waiting for the user to answer.
 pub struct PendingHumanInput {
+    pub round_limit_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub request_id: Option<String>,
     pub question: String,
     pub context: String,
