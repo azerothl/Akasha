@@ -67,7 +67,7 @@ mod human_reply_delivery_tests {
         use std::time::Duration;
         use uuid::Uuid;
 
-        for (is_child, decision) in [(true, Some("Continuer (+10 tours)")), (false, Some("Arrêter")), (true, None)] {
+        for (is_child, decision) in [(true, Some("Continuer (+10 tours)")), (false, Some("Arrêter")), (true, Some("Arrêter")), (true, None)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tasks.db");
             let root = Uuid::new_v4();
@@ -114,6 +114,7 @@ mod human_reply_delivery_tests {
             assert!(round_waits(&path, Some(&pending)).await.is_empty());
             let expected = if decision == Some("Arrêter") { TaskStatus::Cancelled } else { TaskStatus::Running };
             assert_eq!(store.get(worker).unwrap().unwrap().status, expected);
+            assert_eq!(store.get(root).unwrap().unwrap().status, expected);
             if expected == TaskStatus::Running {
                 assert!(!store.interrupt_expired_lease(worker, Utc::now() + chrono::Duration::seconds(3)).unwrap());
                 assert!(store.interrupt_expired_lease(worker, Utc::now() + chrono::Duration::minutes(2)).unwrap());
@@ -791,7 +792,7 @@ pub(crate) fn collect_task_tree_ids(store: &TaskStore, root: Uuid) -> Vec<Uuid> 
     to_cancel
 }
 
-fn cancel_tree_member(store: &TaskStore, id: Uuid) -> Result<bool, String> {
+pub(crate) fn cancel_tree_member(store: &TaskStore, id: Uuid) -> Result<bool, String> {
     store.transition_if(id,&[TaskStatus::Pending,TaskStatus::Queued,TaskStatus::Running,TaskStatus::Paused,TaskStatus::Interrupted,TaskStatus::WaitingUserInput],TaskStatus::Cancelled).map_err(|e|e.to_string())
 }
 

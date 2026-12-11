@@ -109,11 +109,32 @@ pub(crate) async fn round_limit_choice(
     }
     let store = TaskStore::open(store_path).ok()?;
     let changed = if answer.as_deref() == Some("Arrêter") {
-        store.transition_if(task, &[TaskStatus::WaitingUserInput], TaskStatus::Cancelled)
+        let changed = store.transition_if(task, &[TaskStatus::WaitingUserInput], TaskStatus::Cancelled);
+        if matches!(&changed, Ok(true)) {
+            let mut root = task;
+            while let Some(parent) = store.get(root).ok().flatten().and_then(|task| task.parent_task_id) {
+                root = parent;
+            }
+            for id in crate::api_routes_tasks::collect_task_tree_ids(&store, root) {
+                if id == task || crate::api_routes_tasks::cancel_tree_member(&store, id).unwrap_or(false) {
+                    pending_cancelled_event(bus, &mut waiting, id, root);
+                }
+            }
+        }
+        changed
     } else {
         store.resume_waiting_with_lease(task, chrono::Utc::now())
     };
     if changed.ok()? { answer } else { None }
+}
+
+fn pending_cancelled_event(
+    bus: &EventBus, waiting: &mut std::collections::HashMap<Uuid, PendingHumanInput>, id: Uuid, root: Uuid,
+) {
+    waiting.remove(&id);
+    let _ = bus.send(EventEnvelope::new(EventType::TaskCancelled, Some(serde_json::json!({
+        "task_id": id, "root_task_id": root, "status": "cancelled",
+    }))).with_correlation(id));
 }
 
 fn auto_extend_studio_round_budget(
@@ -191,6 +212,16 @@ fn sanitized_tool_transport_error(error: &str, provider_parse_error: bool) -> St
     } else {
         error.chars().take(800).collect()
     }
+}
+
+fn windows_tool_path_hints(request: &str) -> String {
+    if !cfg!(windows) { return String::new(); }
+    static PATHS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)["`]([a-z]:\\[^"`\r\n]+)["`]"#).expect("quoted Windows path")
+    });
+    PATHS.captures_iter(request).take(16).map(|quoted| {
+        format!("Windows path for tool argument: {}\n", serde_json::json!(quoted[1].replace('\\', "/")))
+    }).collect()
 }
 
 fn goal_read_request_key(path: &str, args: &[String]) -> String {
@@ -2062,7 +2093,13 @@ pub(crate) async fn run_message_via_llm(
         let mut chat_effect_repairs = 0u32;
         let mut chat_completion_repairs = 0u32;
         let mut chat_readback = crate::chat_contract::PostMutationRead::new(tool_disk_workspace_root.clone());
-        let mut literal_file_task = if !code_studio_disk_task && !is_subagent
+        let mut literal_file_task = if !code_studio_disk_task && is_subagent
+            && tools_executor_snapshot.is_some()
+        {
+            crate::direct_tool_task::LiteralFileTask::parse(clean_message)
+                .filter(|task| matches!(task, crate::direct_tool_task::LiteralFileTask::Copy(_)
+                    | crate::direct_tool_task::LiteralFileTask::Read { .. }))
+        } else if !code_studio_disk_task && !is_subagent
             && matches!(assigned_agent.as_str(), "ask" | "conversation") && tools_executor_snapshot.is_some()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
@@ -2397,7 +2434,10 @@ pub(crate) async fn run_message_via_llm(
                     format!("{}{}", resume_overlay, current_prompt)
                 } else {
                     let transport = if stable_chat_prompt { "" } else { TOOL_TRANSPORT };
-                    format!("{}{}{}{transport}", resume_overlay, current_prompt, if direct_catalogue_expanded {""}else{tool_instruction.as_str()})
+                    let windows_paths = if native_tools.is_some() {
+                        windows_tool_path_hints(&task_scope)
+                    } else { String::new() };
+                    format!("{}{}{}{transport}{windows_paths}", resume_overlay, current_prompt, if direct_catalogue_expanded {""}else{tool_instruction.as_str()})
                 },
                 max_tokens: Some(goal_tracker.as_ref().map(|goal|completion_max_tokens.min(goal.goal.max_tokens.saturating_sub(goal.state.tokens_used) as u32)).unwrap_or(completion_max_tokens)),
                 temperature: Some(completion_temperature),
@@ -2428,6 +2468,7 @@ pub(crate) async fn run_message_via_llm(
                 insert_task_tracking_event(&store_path,task_id,"bounded_native_model_wait",serde_json::json!({"round":round+1,"timeout_secs":llm_timeout_secs,"files_changed":false}));
             }
             let delivered_prompt = request.prompt.clone();
+            let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
             let literal_file_call = if scope_unchanged {
                 if let Some(preview) = literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::preview) {
                     reply_text = preview;
@@ -2797,7 +2838,10 @@ pub(crate) async fn run_message_via_llm(
                             local_protocol_error && protocol_retry_count < 3
                                 && (code_studio_disk_task || !error_text.contains("Unadvertised Qwen function"))
                         };
-                        if (code_studio_disk_task || durable_tool_task) && retry_allowed {
+                        if (code_studio_disk_task || durable_tool_task || (provider_parse_error && request_had_native_tools)) && retry_allowed {
+                            if provider_parse_error && !code_studio_disk_task && !durable_tool_task {
+                                current_prompt.push_str("\nIn the next native tool call, use forward slashes in Windows filesystem arguments. Preserve the exact path and operation.\n");
+                            }
                             let failure_kind = if provider_parse_error { "provider_json_parse" } else { "native_tool_protocol" };
                             let retry_detail = if provider_parse_error {
                                 "Le fournisseur a rejeté le JSON d'appel d'outil avant son exécution."
@@ -4830,6 +4874,11 @@ pub(crate) async fn run_message_via_llm(
                             match task.observe(success, &res) {
                                 Ok(Some(message)) => {
                                     verified_read_for_history = task.reason() == "literal_file_read";
+                                    if task.reason() == "verified_file_copy" {
+                                        run_outcome.checks.push(serde_json::json!({
+                                            "kind":"verified_copy", "status":"passed",
+                                        }));
+                                    }
                                     reply_text = message;
                                     break 'tool_rounds;
                                 }
