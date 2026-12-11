@@ -1491,7 +1491,7 @@ function App() {
   >([]);
   const [theme, setTheme] = useState<ThemeId>(loadSavedTheme);
   const [uiMode, setUiMode] = useState<UiMode>(loadSavedUiMode);
-  const [consumerBuild,setConsumerBuild]=useState(false);
+  const [consumerBuild,setConsumerBuild]=useState<boolean | null>(null);
   const [consumerHome,setConsumerHome]=useState(true);
   const [showOnboarding, setShowOnboarding] = useState(() => readSetupWizardPending());
   const eventLabel = useCallback(
@@ -10237,7 +10237,12 @@ function App() {
                 {systemSubTab === "policy" && <ToolsPolicyPanel t={t} />}
 
                 {systemSubTab === "connectors" && (
-                  <ConnectorsPanel t={t} locale={locale} fetchEndpoint={fetchSystemEndpoint} />
+                  <ConnectorsPanel
+                    t={t}
+                    locale={locale}
+                    showComposio={uiMode === "expert" && consumerBuild === false}
+                    fetchEndpoint={fetchSystemEndpoint}
+                  />
                 )}
 
                 {systemSubTab === "plugins" && (

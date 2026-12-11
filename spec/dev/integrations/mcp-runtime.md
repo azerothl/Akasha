@@ -29,6 +29,17 @@ Attach is gated by `tools_policy.yaml` → `mcp_servers` when that map is non-em
 
 Full HTTP/SSE client pooling and provider OAuth exchange remain stretch — see **`mcp-oauth.md`**.
 
+## Relais Composio (Expert)
+
+Le relais natif reste désactivé sur un profil neuf. Il utilise un emplacement distinct du processus stdio et contacte Composio uniquement au premier appel d’un outil. Le client HTTPS accepte l’origine `backend.composio.dev` et le chemin d’une session MCP Composio. Les identifiants sont propres au profil et conservés dans le gestionnaire d’identifiants du système.
+
+- `GET /api/mcp/composio` — dépôt, activation et présence des identifiants.
+- `POST /api/mcp/composio` — mise à jour partielle avec `enabled`, `repository`, `session_url`, `api_key` ou `clear_credentials`.
+- `GET /api/mcp/composio/tools/list` — catalogue opérateur filtré par la politique MCP du daemon.
+- `POST /api/mcp/composio/tools/call` — appel opérateur avec `name` (`list_issues` ou `get_issue`) et `arguments`. Le relais fixe lui-même le propriétaire et le dépôt, refuse les arguments non déclarés et vérifie la politique avant de joindre Composio.
+
+Les outils de l’agent passent par la découverte et les budgets MCP habituels. Le relais est exclu des builds `consumer-beta`. Voir [la configuration utilisateur](../../../docs/user/configuration.md#relais-mcp-composio-expert).
+
 ## Operator status (HTTP)
 
 - **`GET /api/mcp/status`** — reads `{data_dir}/mcp.json` if present, returns `config_present`, `valid`, `server_count`, `server_names`, `policy` (MCP allow-list snapshot), CLI hints, and runtime HTTP descriptors.

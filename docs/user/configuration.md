@@ -360,6 +360,17 @@ Exemple :
 
 API HTTP équivalentes : `GET /api/mcp/status`, `GET /api/mcp/runtime`, `POST /api/mcp/runtime/stdio/start|stop`, `POST /api/mcp/runtime/tools/list|call`. L'interface desktop (santé système / mode expert) affiche aussi le résumé MCP.
 
+### Relais MCP Composio (Expert)
+
+Le relais est désactivé par défaut. Il donne accès à la liste et au contenu des issues d’un seul dépôt GitHub. Les appels passent par une session hébergée par Composio. Le daemon Akasha doit écouter uniquement sur l’adresse locale (configuration par défaut).
+
+1. Dans Composio, connectez un compte GitHub limité au dépôt choisi, avec la permission **Issues → Read-only**. Pour un dépôt privé, utilisez par exemple un jeton GitHub fine-grained limité à ce dépôt. Importez ce jeton dans le compte connecté Composio. [Import d’une connexion existante](https://docs.composio.dev/docs/authentication/importing-existing-connections)
+2. Créez une [session MCP Composio avec le preset direct tools](https://docs.composio.dev/docs/sessions-via-mcp#a-single-url-for-a-fixed-set-of-tools). Épinglez ce compte GitHub et autorisez `GITHUB_LIST_REPOSITORY_ISSUES` et `GITHUB_GET_AN_ISSUE`. Relevez `session.mcp.url` sur `https://backend.composio.dev` et la clé de projet `x-api-key` de la session. Si la session est déjà créée, une clé dédiée à l’exécution des outils de session suffit pour le relais. [Permissions d’une clé de projet](https://docs.composio.dev/reference/authenticating-to-composio/project-api-key-permissions#session-tool-execution)
+3. Dans Akasha Expert, ouvrez **Réglages → Système → Connecteurs → Relais MCP Composio**. Saisissez `propriétaire/dépôt`, l’URL MCP et la clé Composio, puis activez et enregistrez le relais. Akasha conserve ces réglages dans le gestionnaire d’identifiants du système. La première lecture ouvre la connexion.
+4. Demandez à l’agent de lister les issues ou de lire une issue par son numéro. Si `tools_policy.yaml` contient une liste de serveurs, autorisez `composio` avec `allowed_tools: [list_issues, get_issue]`. Le relais expose `mcp_composio_list_issues` et `mcp_composio_get_issue` à l’agent.
+
+Vous pouvez désactiver le relais ou supprimer ses identifiants locaux depuis la même section. Pour couper l’accès de Composio au dépôt, révoquez le jeton chez GitHub ou retirez le compte connecté de la session dans Composio.
+
 ### Politique (`tools_policy.yaml`)
 
 Si la section **`mcp_servers`** est présente, **seuls** les serveurs listés peuvent être attachés et invoqués (`enabled: false` refuse le serveur). Budget optionnel : `mcp_max_calls_per_task` et `max_calls_per_task` par serveur.

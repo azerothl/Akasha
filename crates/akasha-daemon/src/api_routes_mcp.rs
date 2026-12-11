@@ -10,6 +10,10 @@ pub async fn handle_mcp_lifecycle_routes(
     body: Option<&[u8]>,
     data_dir: &Path,
 ) -> Option<String> {
+    #[cfg(not(feature = "consumer-beta"))]
+    if path_only == "/api/mcp/composio" || path_only.starts_with("/api/mcp/composio/") {
+        return Some(handle_composio(method, path_only, body, data_dir).await);
+    }
     if method == "GET" && path_only == "/api/mcp/status" {
         if let Some(cached) = crate::http_get_cache::cache_get_mcp_status() {
             return Some(json_response("200 OK", &cached));
@@ -133,4 +137,107 @@ data: {}\n\n",
     }
 
     None
+}
+
+#[cfg(not(feature = "consumer-beta"))]
+async fn handle_composio(method: &str, path: &str, body: Option<&[u8]>, data_dir: &Path) -> String {
+    use crate::{composio_config, composio_relay, mcp_runtime};
+    use serde_json::{json, Value};
+
+    let response = |status, value: Value| json_response(status, &value.to_string());
+    if !composio_config::loopback_only() {
+        return response(
+            "403 Forbidden",
+            json!({"error":"composio_requires_loopback"}),
+        );
+    }
+    let result = match (method, path) {
+        ("GET", "/api/mcp/composio") => composio_config::view(),
+        ("POST", "/api/mcp/composio") => {
+            let Ok(update) = serde_json::from_slice(body.unwrap_or_default()) else {
+                return response(
+                    "400 Bad Request",
+                    json!({"error":"invalid_composio_settings"}),
+                );
+            };
+            mcp_runtime::configure_composio(data_dir, update).await
+        }
+        ("GET", "/api/mcp/composio/tools/list") => {
+            let tools: Vec<_> = composio_config::discovered_tools().into_iter()
+                .filter(|tool| mcp_runtime::check_current_policy(data_dir, composio_relay::SERVER, &tool.tool).is_ok())
+                .map(|tool| json!({"name":tool.tool, "description":tool.description, "inputSchema":tool.input_schema}))
+                .collect();
+            Ok(json!({"jsonrpc":"2.0", "result":{"tools":tools}}))
+        }
+        ("POST", "/api/mcp/composio/tools/call") => {
+            let Ok(value) = serde_json::from_slice::<Value>(body.unwrap_or_default()) else {
+                return response("400 Bad Request", json!({"error":"invalid_json"}));
+            };
+            let Some(name) = value.get("name").and_then(Value::as_str) else {
+                return response("400 Bad Request", json!({"error":"missing_name"}));
+            };
+            let descriptor = composio_config::discovered_tools()
+                .into_iter()
+                .find(|tool| tool.tool == name);
+            let Some(descriptor) = descriptor else {
+                return response(
+                    "403 Forbidden",
+                    json!({"error":"composio_tool_unavailable"}),
+                );
+            };
+            if let Err(detail) =
+                mcp_runtime::check_current_policy(data_dir, composio_relay::SERVER, name)
+            {
+                return response(
+                    "403 Forbidden",
+                    json!({"error":"composio_tool_denied", "detail":detail}),
+                );
+            }
+            let arguments = value.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match mcp_runtime::validate_arguments(&descriptor, &arguments) {
+                Ok(()) => composio_config::call(name, arguments).await,
+                Err(error) => Err(error),
+            }
+        }
+        _ => return response("404 Not Found", json!({"error":"not_found"})),
+    };
+    match result {
+        Ok(value) => response("200 OK", value),
+        Err(detail) => response(
+            "400 Bad Request",
+            json!({"error":"composio_request_failed", "detail":detail}),
+        ),
+    }
+}
+
+#[cfg(all(test, not(feature = "consumer-beta")))]
+mod composio_routes_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn composio_defaults_to_disabled_and_refuses_unavailable_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let request =
+            |method, path, body| handle_mcp_lifecycle_routes(method, path, body, dir.path());
+        let settings = request("GET", "/api/mcp/composio", None).await.unwrap();
+        assert!(settings.starts_with("HTTP/1.1 200 OK"));
+        assert!(settings.contains(r#""enabled":false"#));
+        let catalogue = request("GET", "/api/mcp/composio/tools/list", None)
+            .await
+            .unwrap();
+        assert!(catalogue.contains(r#""tools":[]"#));
+        let missing_credentials =
+            request("POST", "/api/mcp/composio", Some(br#"{"enabled":true}"#))
+                .await
+                .unwrap();
+        assert!(missing_credentials.starts_with("HTTP/1.1 400 Bad Request"));
+        let denied = request(
+            "POST",
+            "/api/mcp/composio/tools/call",
+            Some(br#"{"name":"create_issue"}"#),
+        )
+        .await
+        .unwrap();
+        assert!(denied.starts_with("HTTP/1.1 403 Forbidden"));
+    }
 }

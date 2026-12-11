@@ -217,6 +217,8 @@ impl Daemon {
     pub async fn run(&self) -> anyhow::Result<RunOutcome> {
         crate::health::register_runtime(self.health.clone());
         log_upgrade_heritage_reminder(&self.data_dir);
+        #[cfg(not(feature = "consumer-beta"))]
+        crate::composio_config::restore(&self.data_dir);
         if cfg!(feature="consumer-beta") {
             crate::consumer_profile::ensure_vault_scope(&self.data_dir)?;
             std::env::set_var("AKASHA_BIND","127.0.0.1");

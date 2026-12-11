@@ -47,20 +47,49 @@ static DISCOVERED: OnceLock<std::sync::RwLock<Vec<DiscoveredTool>>> = OnceLock::
 fn tool_cache() -> &'static std::sync::RwLock<Vec<DiscoveredTool>> {
     DISCOVERED.get_or_init(|| std::sync::RwLock::new(Vec::new()))
 }
-pub fn discovered_tools() -> Vec<DiscoveredTool> {
+fn stdio_tools() -> Vec<DiscoveredTool> {
     tool_cache()
         .read()
         .map(|tools| tools.clone())
         .unwrap_or_default()
 }
+pub fn discovered_tools() -> Vec<DiscoveredTool> {
+    stdio_tools().into_iter().chain(builtin_tools()).collect()
+}
+fn builtin_tools() -> Vec<DiscoveredTool> {
+    #[cfg(not(feature = "consumer-beta"))]
+    return crate::composio_config::discovered_tools();
+    #[cfg(feature = "consumer-beta")]
+    Vec::new()
+}
 pub fn discovered_tool(name: &str) -> Option<DiscoveredTool> {
+    #[cfg(not(feature = "consumer-beta"))]
+    if name.starts_with("mcp_composio_") && crate::composio_config::attached() {
+        return crate::composio_config::discovered_tools().into_iter().find(|tool| tool.name == name);
+    }
     tool_cache().read().ok()?.iter().find(|tool|tool.name==name).cloned()
 }
 pub fn discovered_names() -> Vec<String> {
-    tool_cache().read().map(|tools|tools.iter().map(|tool|tool.name.clone()).collect()).unwrap_or_default()
+    let mut names: Vec<_> = tool_cache().read()
+        .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+        .unwrap_or_default();
+    names.extend(builtin_tools().into_iter().map(|tool| tool.name));
+    names
 }
 pub fn prompt_tool_names(policy: &akasha_tools::ToolsPolicy) -> std::collections::HashSet<String> {
-    tool_cache().read().map(|tools|tools.iter().filter(|tool|policy.can_use_mcp_tool(&tool.server,&tool.tool)&&(policy.default_profile.is_none() || policy.allowed_tool_list().is_some_and(|names|names.contains(&tool.name)))&&tool.input_schema.to_string().len()<=4096).take(32).map(|tool|tool.name.clone()).collect()).unwrap_or_default()
+    let native = builtin_tools();
+    let guard = tool_cache().read().ok();
+    let stdio = guard.as_deref().map(Vec::as_slice).unwrap_or_default();
+    stdio.iter().chain(&native)
+        .filter(|tool| {
+            policy.can_use_mcp_tool(&tool.server, &tool.tool)
+                && (policy.default_profile.is_none()
+                    || policy.allowed_tool_list().is_some_and(|names| names.contains(&tool.name)))
+                && tool.input_schema.to_string().len() <= 4096
+        })
+        .take(32)
+        .map(|tool| tool.name.clone())
+        .collect()
 }
 
 pub(crate) fn chat_tool_allowed(
@@ -77,6 +106,7 @@ pub(crate) fn chat_tool_allowed(
 
 pub(crate) fn has_chat_tools(policy: &akasha_tools::ToolsPolicy, role: &str) -> bool {
     tool_cache().read().is_ok_and(|tools| tools.iter().any(|tool| chat_tool_allowed(policy, role, tool)))
+        || builtin_tools().iter().any(|tool| chat_tool_allowed(policy, role, tool))
 }
 
 pub(crate) fn chat_native_tool(
@@ -100,7 +130,12 @@ pub(crate) fn chat_discovery(
     role: &str,
     query: &str,
 ) -> Result<Value, String> {
-    let tools = tool_cache().read().map_err(|_| "MCP catalogue unavailable")?;
+    let mut tools = builtin_tools();
+    let stdio = tool_cache().read().map_err(|_| "MCP catalogue unavailable")?;
+    if tools.is_empty() {
+        return discover_chat_tools(&stdio, policy, role, query);
+    }
+    tools.extend(stdio.iter().cloned());
     discover_chat_tools(&tools, policy, role, query)
 }
 
@@ -641,6 +676,10 @@ pub async fn start_stdio_server(data_dir: &Path, server: &str) -> Result<Value, 
         .map_err(|e| format!("notifications/initialized write: {}", e))?;
 
     let mut slot = cell().lock().await;
+    #[cfg(not(feature = "consumer-beta"))]
+    if server == crate::composio_relay::SERVER && crate::composio_config::attached() {
+        return Err("The built-in Composio MCP relay is already enabled".into());
+    }
     if let Some(prev) = slot.take() {
         let mut c = prev.child;
         let _ = c.kill().await;
@@ -768,12 +807,12 @@ pub async fn tools_call(tool_name: &str, arguments: Value) -> Result<Value, Stri
     let Some(state) = slot.as_mut() else {
         return Err("no stdio MCP server attached".to_string());
     };
-    let descriptor = discovered_tools()
+    let descriptor = stdio_tools()
         .into_iter()
         .find(|tool| tool.server == state.server && tool.tool == tool_name)
         .ok_or("tool not discovered on attached MCP server")?;
     validate_arguments(&descriptor, &arguments)?;
-    check_current_policy(state, tool_name)?;
+    check_current_policy(&state.data_dir, &state.server, tool_name)?;
     rpc_request(
         state,
         "tools/call",
@@ -786,12 +825,16 @@ pub async fn call_discovered(name: &str, arguments: Value) -> Result<Value, Stri
     let descriptor =
         discovered_tool(name).ok_or("MCP tool not discovered on the attached server")?;
     validate_arguments(&descriptor, &arguments)?;
+    #[cfg(not(feature = "consumer-beta"))]
+    if descriptor.server == crate::composio_relay::SERVER && crate::composio_config::attached() {
+        return crate::composio_config::call(&descriptor.tool, arguments).await;
+    }
     let mut slot = cell().lock().await;
     let state = slot.as_mut().ok_or("no stdio MCP server attached")?;
     if state.server != descriptor.server {
         return Err("MCP server changed; refresh capabilities".into());
     }
-    check_current_policy(state, &descriptor.tool)?;
+    check_current_policy(&state.data_dir, &state.server, &descriptor.tool)?;
     rpc_request(
         state,
         "tools/call",
@@ -800,16 +843,26 @@ pub async fn call_discovered(name: &str, arguments: Value) -> Result<Value, Stri
     .await
 }
 
-fn check_current_policy(state: &StdioState, tool: &str) -> Result<(), String> {
-    let path = state.data_dir.join("tools_policy.yaml");
+pub(crate) fn check_current_policy(data_dir: &Path, server: &str, tool: &str) -> Result<(), String> {
+    let path = data_dir.join("tools_policy.yaml");
     if path.is_file() {
         let policy = akasha_tools::ToolsPolicy::load_from_path(&path)
             .map_err(|_| "cannot read current MCP policy")?;
-        if !policy.can_use_mcp_tool(&state.server, tool) {
+        if !policy.can_use_mcp_tool(server, tool) {
             return Err("MCP tool denied by current server/tool policy".into());
         }
     }
     Ok(())
+}
+
+#[cfg(not(feature = "consumer-beta"))]
+pub(crate) async fn configure_composio(
+    data_dir: &Path,
+    update: crate::composio_config::Update,
+) -> Result<Value, String> {
+    let slot = cell().lock().await;
+    let conflict = slot.as_ref().is_some_and(|state| state.server == crate::composio_relay::SERVER);
+    crate::composio_config::update(data_dir, update, conflict)
 }
 
 pub async fn stop_stdio_server() -> Value {
