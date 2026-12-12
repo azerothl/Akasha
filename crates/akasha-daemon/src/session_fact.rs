@@ -4,6 +4,22 @@ use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
+pub(crate) fn is_session_scoped(message: &str) -> bool {
+    let text = crate::consumer_workflow::user_text(message).to_lowercase();
+    ["cette conversation", "cette discussion", "cette session", "ce chat",
+     "this conversation", "this discussion", "this session", "this chat"]
+        .iter().any(|phrase| text.contains(phrase))
+}
+
+pub(crate) fn unavailable(message: &str) -> &'static str {
+    let text = crate::consumer_workflow::user_text(message).trim().to_lowercase();
+    if text.starts_with("what ") || text.starts_with("remind") || text.starts_with("after the restart, ") {
+        "I cannot identify a unique matching value in this conversation."
+    } else {
+        "Je ne trouve pas de valeur unique pour cet identifiant dans cette conversation."
+    }
+}
+
 pub(crate) fn is_query(message: &str) -> bool {
     let text = crate::consumer_workflow::user_text(message).trim().to_lowercase();
     if text.len() > 600 || !text.contains('?') {
@@ -12,22 +28,22 @@ pub(crate) fn is_query(message: &str) -> bool {
     let question = text.split('?').next().unwrap_or_default();
     let lead_question = question.strip_prefix("after the restart, ").unwrap_or(question);
     let recall = [
-        "cette conversation", "cette discussion", "en vigueur", "t'ai donné", "t’ai donné",
-        "t’ai-je donné", "t'ai-je donné", "as-tu retenu", "this conversation", "after the restart",
+        "en vigueur", "t'ai donné", "t’ai donné",
+        "t’ai-je donné", "t'ai-je donné", "as-tu retenu", "after the restart",
         "did i give", "i gave you", "i ask you to remember",
     ];
     let lead = ["quel ", "quelle ", "what ", "rappelle", "remind"];
     let key = ["code", "référence", "repère", "passphrase", "reference", "identifier", "label"];
     lead.iter().any(|word| lead_question.starts_with(word))
-        && recall.iter().any(|word| question.contains(word))
-        && key.iter().any(|word| question.contains(word))
+        && (is_session_scoped(question) || recall.iter().any(|word| question.contains(word)))
+        && question.split(|ch: char| !ch.is_alphanumeric()).any(|word| key.contains(&word))
 }
 
 fn words(text: &str) -> BTreeSet<String> {
     text.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty())
         .filter(|word| !matches!(*word, "for" | "the" | "you" | "this" | "what" | "only" | "ask" | "remember"
             | "est" | "cette" | "quel" | "quelle" | "dans" | "pour" | "pas" | "toi" | "moi" | "donne" | "donné"
-            | "conversation" | "discussion" | "after" | "restart" | "specific" | "reply" | "avec" | "uniquement"
+            | "conversation" | "discussion" | "session" | "chat" | "after" | "restart" | "specific" | "reply" | "avec" | "uniquement"
             | "did" | "give" | "gave" | "remind" | "retiens" | "garde" | "note" | "rappelle" | "donnée"
             | "retenu" | "vigueur" | "désormais" | "now" | "is" | "in" | "on" | "of" | "to" | "my" | "me"
             | "i" | "an" | "as" | "it" | "le" | "la" | "les" | "du" | "des" | "de" | "en" | "ce" | "cet"
@@ -112,6 +128,20 @@ mod tests {
     use super::*;
     fn turn(content: &str) -> ConversationTurn {
         ConversationTurn { role: "user".into(), content: content.into() }
+    }
+
+    #[test]
+    fn scoped_recall_is_distinct_from_general_questions_and_global_preferences() {
+        for text in ["Pour cette conversation, je suis Alex.", "Only in THIS CHAT, call me Sam."] {
+            assert!(is_session_scoped(text));
+        }
+        assert!(!is_session_scoped("My name is Alex."));
+        assert!(!is_query("Quel codec est en vigueur ?"));
+        for text in ["Quel est le code en vigueur du dossier courant ?", "What is the code in this chat?"] {
+            assert!(is_query(text));
+            assert_eq!(resolve(text, &[]), None);
+            assert!(unavailable(text).contains("conversation"));
+        }
     }
 
     #[test]

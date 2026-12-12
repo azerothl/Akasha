@@ -438,26 +438,31 @@ pub(crate) async fn run_message_via_llm(
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }
-    if !incognito && !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
-        && crate::session_fact::is_query(original) {
-        if let Some(history) = short_term.as_ref() {
-            let turns = history.get_turns(&session_id).await;
-            let value = crate::session_fact::resolve(original, &turns);
-            insert_task_tracking_event(&store_path, task_id, "session_fact_lookup",
-                serde_json::json!({"turns_loaded":turns.len(),"matched":value.is_some()}));
-            if let Some(value) = value {
-                if let Ok((_, outcome)) = crate::document_conversation::finish(&store_path, task_id,
-                    Ok(serde_json::json!({"response":value,"session_fact_verified":true}))) {
-                    history.append(&session_id, "user", original.to_owned()).await;
-                    history.append(&session_id, "assistant", value.to_owned()).await;
-                    let _ = bus.send(EventEnvelope::new(EventType::TaskCompleted, Some(serde_json::json!({
-                        "task_id":task_id,"response":value,"outcome":outcome
-                    }))).with_correlation(task_id));
-                }
-                notify_task_completion(&task_completion_registry, task_id).await;
-                return;
+    if !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
+        && crate::session_fact::is_query(original)
+    {
+        // A miss or ambiguity must never fall back to global recall, tools or generation.
+        let history = short_term.as_ref().filter(|_| !incognito);
+        let turns = match history {
+            Some(store) => store.get_turns(&session_id).await,
+            None => Vec::new(),
+        };
+        let value = crate::session_fact::resolve(original, &turns);
+        let response = value.unwrap_or_else(|| crate::session_fact::unavailable(original));
+        insert_task_tracking_event(&store_path, task_id, "session_fact_lookup",
+            serde_json::json!({"turns_loaded":turns.len(),"matched":value.is_some()}));
+        if let Ok((_, outcome)) = crate::document_conversation::finish(&store_path, task_id,
+            Ok(serde_json::json!({"response":response,"session_fact_verified":value.is_some()}))) {
+            if let Some(history) = history {
+                history.append(&session_id, "user", original.to_owned()).await;
+                history.append(&session_id, "assistant", response.to_owned()).await;
             }
+            let _ = bus.send(EventEnvelope::new(EventType::TaskCompleted, Some(serde_json::json!({
+                "task_id":task_id,"response":response,"outcome":outcome
+            }))).with_correlation(task_id));
         }
+        notify_task_completion(&task_completion_registry, task_id).await;
+        return;
     }
     // Explicit consumer workflows keep the existing task, router, and privacy scope.
     // Only trusted persisted source snapshots select these read-only branches.
@@ -1420,7 +1425,7 @@ pub(crate) async fn run_message_via_llm(
         semantic_top_k: memory_profile.semantic_top_k,
         episodic_limit: memory_profile.episodic_limit,
         facts_limit: memory_profile.facts_limit,
-        filter_by_session: !turns_empty,
+        filter_by_session: true,
         suggest_project: memory_profile.allow_project_recall
             && message_suggests_project(clean_message),
         // Code Studio: do not run global LT search for "user name" on first turn — it pulls unrelated memories.
@@ -1445,7 +1450,7 @@ pub(crate) async fn run_message_via_llm(
         } else {
             8
         },
-        task_outcomes_scope_session: code_studio_disk_task || !turns_empty,
+        task_outcomes_scope_session: true,
         include_preference_and_personality_episodic: !code_studio_disk_task,
         constitution: if !embedded_compact && constitution.is_configured() {
             Some(constitution)
@@ -5780,7 +5785,7 @@ pub(crate) async fn run_message_via_llm(
     }
 
     // Extract and promote personal facts to long-term memory (spec 06: nom, préférences, décisions).
-    if !incognito && !is_small_talk_fast_lane {
+    if !incognito && !is_small_talk_fast_lane && !crate::session_fact::is_session_scoped(user_request) {
         if let Some(ref long_term) = long_term_client {
             // Heuristic: capture obvious name/intro from user message. Promote these *immediately* so they appear in Memory tab right away.
             // Case-insensitive matching on lowercased text, but extract from original message to preserve casing.
@@ -5860,6 +5865,7 @@ pub(crate) async fn run_message_via_llm(
 
             // Then spawn LLM extraction for projects, interests, important info, personal facts, and agent profile (async).
             let msg = message.clone();
+            let capture_session = session_id.clone();
             let reply = reply_text.clone();
             let client = long_term.clone();
             let router = llm_router.clone();
@@ -6001,8 +6007,9 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                     let client = client.clone();
                     let c = content.clone();
                     let s = source.clone();
+                    let session = capture_session.clone();
                     match tokio::task::spawn_blocking(move || {
-                        client.promote(c, s, None, None, None, None, None, None, None)
+                        client.promote(c, s, None, None, Some(session), None, Some("session".into()), None, None)
                     })
                     .await
                     {

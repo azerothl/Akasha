@@ -36,7 +36,7 @@ pub struct RecallParams {
     pub suggest_project: bool,
     /// First message of session: also fetch user identity (name, etc.) for greeting
     pub is_first_message: bool,
-    /// When true, filter semantic search by session_id; when false (e.g. new session), no filter
+    /// Scope all automatic retrieval to the session, including its first turn.
     pub filter_by_session: bool,
     /// Phase 6: optional explicit policy/rules text (e.g. from tools_policy summary).
     pub policy_summary: Option<String>,
@@ -306,7 +306,7 @@ pub async fn recall_context(
         let mut retrieval_used = 0u64;
 
         // Semantic retriever: main message with optional session / task filter.
-        // When filter_by_session is set (follow-up turn), scope to the session — not the new task_id.
+        // When filter_by_session is set, scope to the session — not the new task_id.
         let recall_filter = if params.filter_by_session {
             Some(MemorySearchFilter {
                 session_id: Some(params.session_id.clone()),
@@ -340,7 +340,7 @@ pub async fn recall_context(
                 &client,
                 &search_queries,
                 params.semantic_top_k,
-                recall_filter,
+                recall_filter.clone(),
             )
         };
         let results: Vec<(String, String)> = if let Some(ref constitution) = params.constitution {
@@ -405,7 +405,7 @@ pub async fn recall_context(
             let related_ids: Vec<String> =
                 related_ids.into_iter().take(MAX_RELATED_ENTRIES).collect();
             if !related_ids.is_empty() {
-                let contents = client.get_contents_by_ids(related_ids.clone());
+                let contents = client.get_contents_by_ids(related_ids, recall_filter.clone());
                 let mut added_chars = 0usize;
                 let mut added_count = 0usize;
                 for (id, content) in &contents {
@@ -427,14 +427,17 @@ pub async fn recall_context(
         // Project context when suggested
         if params.suggest_project && params.semantic_top_k > 0 {
             let query = "projet état livrables objectif étapes fait reste à faire".to_string();
-            let project_results = client.search(query, params.semantic_top_k, None);
+            let project_results = client.search(query, params.semantic_top_k, recall_filter.clone());
             for (_, content) in &project_results {
                 ctx.project_block.push_str("- ");
                 ctx.project_block.push_str(&content.replace('\n', " "));
                 ctx.project_block.push_str("\n");
             }
         }
-        append_project_communities(&client, &mut ctx.project_block);
+        // This aggregate has no session attribution.
+        if !params.filter_by_session {
+            append_project_communities(&client, &mut ctx.project_block);
+        }
 
         // Graph retriever: facts by entity, task, or process
         let entity_for_facts = params
@@ -506,7 +509,7 @@ pub async fn recall_context(
             let user_results = client.search(
                 "nom prénom utilisateur user name identité".to_string(),
                 3,
-                None,
+                recall_filter,
             );
             for (_, content) in &user_results {
                 ctx.user_identity_block.push_str("- ");

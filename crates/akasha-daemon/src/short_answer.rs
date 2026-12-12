@@ -34,9 +34,38 @@ static EXCLUSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:fichier|file|dossier|folder|répertoire|directory|contenu|contents?|inside|dans|inspecte?|list|liste|joint|pièce|document|dépôt|repo|workspace|projet|project|mon|ma|mes|notre|my|our|actualité|actuel|actuelle|dernier|dernière|aujourd.hui|current|latest|today|agenda|météo|web|cherche|recherche|vérifie|crée|ouvre|écris|envoie|puis|ensuite|compare|search|find|open|send|create|then|and|et)\b").expect("valid exclusion pattern")
 });
 
+// A folder or project can be the subject of a definition, not an instruction
+// to inspect the workspace. Keep this grammar separate from general exclusions.
+static CONCEPT_QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)^(?:",
+        r"(?:(?:peux-tu|pourrais-tu)\s+)?(?:m['’])?explique(?:r|-moi)?\s+",
+        r"(?:brièvement\s+|en\s+(?:une|deux|trois|quelques|[1-3])\s+phrases?\s+)?",
+        r"(?:le\s+(?:rôle|role|principe|fonctionnement)|la\s+notion)\s+|",
+        r"quel\s+est\s+le\s+r[oô]le\s+|[àa]\s+quoi\s+sert\s+|",
+        r"(?:(?:can\s+you\s+|please\s+)?explain\s+|what\s+is\s+)the\s+(?:role|purpose|concept)\s+of\s+",
+        r")[\p{L}\p{N} '’()-]{2,150}[?.!]?",
+        r"(?:\s+(?:inclus\s+le\s+mot|include\s+the\s+word)\s+[\p{L}\p{N}-]{1,40}[.!]?)?$",
+    ))
+    .expect("valid conceptual question")
+});
+
+static CONCRETE_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:mon|ma|mes|notre|nos|ce|cette|ces|ici|joint|jointe|actuel|actuelle|",
+        r"my|our|this|these|here|attached|below|workspace|repo|repository|dépôt|",
+        r"contenu|contents?|fichiers?|files?|documents?|sources?|agenda|web|internet|",
+        r"puis|ensuite|et|lis|ouvre|consulte|utilise|cherche|recherche|vérifie|liste|écris|crée|",
+        r"and|then|read|open|check|inspect|use|search|list|write|create)\b",
+    ))
+    .expect("valid concrete context")
+});
+
 pub(crate) fn route_reason(message: &str) -> Option<&'static str> {
     if DISCOUNT.is_match(message) {
         Some("local_discount_calculation")
+    } else if CONCEPT_QUESTION.is_match(message.trim()) && !CONCRETE_CONTEXT.is_match(message) {
+        Some("general_explanation")
     } else if AUTONOMOUS.is_match(message.trim()) && !EXCLUSION.is_match(message) {
         Some("autonomous_conversation")
     } else {
@@ -360,6 +389,38 @@ mod tests {
         let (answer, verified) = local_answer(prompt).unwrap();
         assert!(!verified);
         assert_eq!(answer, "Quel pourcentage de remise faut-il appliquer ?");
+    }
+
+    #[test]
+    fn conceptual_explanations_use_the_tool_free_model_route() {
+        for prompt in [
+            "Explique en deux phrases le rôle du dossier courant dans un projet de traduction. Inclus le mot ORCHIDEE.",
+            "Peux-tu m’expliquer le rôle d’un répertoire de travail ?",
+            "À quoi sert un gestionnaire de versions ?",
+            "Explique le fonctionnement du cache dans une application.",
+            "Explain the purpose of the current directory in a translation project.",
+        ] {
+            assert_eq!(route_reason(prompt), Some("general_explanation"), "{prompt}");
+            assert!(local_answer(prompt).is_none());
+        }
+    }
+
+    #[test]
+    fn resource_references_and_follow_up_actions_keep_their_tool_route() {
+        for prompt in [
+            "Lis CODE.md puis explique le rôle du dossier courant.",
+            "Explique le rôle du fichier CODE.md.",
+            "Explique le rôle du dossier courant dans mon projet.",
+            "Explique le rôle du dossier et liste les fichiers.",
+            "Explique le rôle du cache. Ouvre le document.",
+            "Explique le fonctionnement de ce dépôt.",
+            "Explique le rôle de src/main.rs",
+            "Explain the purpose of this project.",
+            "Explain the role of the directory and read the configuration.",
+            "Reproduis mot pour mot le contenu du fichier dans le chat.",
+        ] {
+            assert_eq!(route_reason(prompt), None, "{prompt}");
+        }
     }
 
     #[test]

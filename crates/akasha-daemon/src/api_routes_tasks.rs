@@ -60,8 +60,59 @@ mod human_reply_delivery_tests {
         assert_eq!(deliver_human_reply(&mut pending, task, Some("current"), "again".into()), Err(("404 Not Found", "no_pending_human_input")));
     }
     #[tokio::test]
+    async fn approval_without_round_deadline_projects_to_list_and_parent_until_delivered() {
+        use super::{get_task_list, get_task_status};
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        use uuid::Uuid;
+
+        fn body(response: String) -> serde_json::Value {
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let store = TaskStore::open(&path).unwrap();
+        let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = chrono::Utc::now();
+        for id in [root, child] {
+            store.insert(&Task {
+                id, parent_task_id: (id != root).then_some(root), status: TaskStatus::Running,
+                assigned_agent: "conversation".into(), created_at: now, updated_at: now,
+                initial_message: None, studio_project_id: None,
+            }).unwrap();
+        }
+        let pending = crate::api::new_human_input_store();
+        let (_, mut requests, rx) = question();
+        let mut approval = requests.drain().next().unwrap().1;
+        approval.choices = Some(vec!["Approuver".into(), "Refuser".into()]);
+        pending.write().await.insert(child, approval);
+        let progress = crate::api::new_progress_cache();
+        let usage = crate::api::TaskUsageStore::new();
+        for id in [root, child] {
+            let task = body(get_task_status(&path, &progress, &usage, id, Some(&pending)).await);
+            assert_eq!(task["status"], "waiting_user_input");
+            assert_eq!(task["pending_human_input"][0]["task_id"], child.to_string());
+            assert_eq!(task["pending_human_input"][0]["request_id"], "current");
+        }
+        for (status, count) in [("running", 0), ("waiting_user_input", 2)] {
+            let list = body(get_task_list(&path, Some(status.into()), Some(&pending)).await);
+            assert_eq!(list["tasks"].as_array().unwrap().len(), count);
+        }
+        {
+            let mut map = pending.write().await;
+            deliver_human_reply(&mut map, child, Some("current"), "Approuver".into()).unwrap();
+        }
+        assert_eq!(rx.await.unwrap(), "Approuver");
+        let task = body(get_task_status(&path, &progress, &usage, root, Some(&pending)).await);
+        assert_eq!(task["status"], "running");
+        let (id, mut requests, closed) = question();
+        drop(closed);
+        pending.write().await.insert(child, requests.remove(&id).unwrap());
+        assert!(super::active_human_waits(&path, Some(&pending)).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn p0_budget_wait_survives_lease_and_reconnect_for_root_and_child() {
-        use super::{round_waits, get_task_status};
+        use super::{active_human_waits, get_task_status};
         use akasha_store::{Task, TaskStatus, TaskStore};
         use chrono::Utc;
         use std::time::Duration;
@@ -111,7 +162,7 @@ mod human_reply_delivery_tests {
                 check
             );
             assert_eq!(answer.as_deref(), decision);
-            assert!(round_waits(&path, Some(&pending)).await.is_empty());
+            assert!(active_human_waits(&path, Some(&pending)).await.is_empty());
             let expected = if decision == Some("Arrêter") { TaskStatus::Cancelled } else { TaskStatus::Running };
             assert_eq!(store.get(worker).unwrap().unwrap().status, expected);
             assert_eq!(store.get(root).unwrap().unwrap().status, expected);
@@ -223,13 +274,13 @@ fn human_input_payload(store: Option<&TaskStore>, id: Uuid, pending: &crate::api
     })
 }
 
-async fn round_waits(store_path: &Path, pending: Option<&HumanInputStore>) -> std::collections::HashMap<Uuid, Vec<serde_json::Value>> {
+async fn active_human_waits(store_path: &Path, pending: Option<&HumanInputStore>) -> std::collections::HashMap<Uuid, Vec<serde_json::Value>> {
     let mut tasks = std::collections::HashMap::<Uuid, Vec<_>>::new();
     let Some(pending) = pending else { return tasks };
     let pending = pending.read().await;
     let Ok(store) = TaskStore::open(store_path) else { return tasks };
     for (&id, request) in pending.iter() {
-        if request.response_tx.is_closed() || !request.round_limit_expires_at.is_some_and(|end| end > chrono::Utc::now()) {
+        if request.response_tx.is_closed() || request.round_limit_expires_at.is_some_and(|end| end <= chrono::Utc::now()) {
             continue;
         }
         let payload = human_input_payload(Some(&store), id, request);
@@ -245,7 +296,7 @@ async fn round_waits(store_path: &Path, pending: Option<&HumanInputStore>) -> st
 }
 
 pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<String>, pending: Option<&HumanInputStore>) -> String {
-    let waits = round_waits(store_path, pending).await;
+    let waits = active_human_waits(store_path, pending).await;
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
@@ -1183,7 +1234,7 @@ pub(crate) async fn get_task_status(
     id: Uuid,
     pending: Option<&HumanInputStore>,
 ) -> String {
-    let waits = round_waits(store_path, pending).await;
+    let waits = active_human_waits(store_path, pending).await;
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
