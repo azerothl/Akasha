@@ -737,6 +737,21 @@ fn root_failure_message(
     message
 }
 
+fn reject_intermediate_result(
+    store: &TaskStore, child: Uuid, detail: &str, check: &serde_json::Value,
+) -> anyhow::Result<()> {
+    // Replace the worker's optimistic verdict together with its status.
+    // finalize_outcome preserves a concurrent cancellation or interruption.
+    if store.get(child)?.is_some_and(|task| task.status == TaskStatus::Completed) {
+        store.finalize_outcome(child, TaskStatus::Failed, serde_json::json!({
+            "schema_version": 1, "termination_reason": "intermediate_validation_failed",
+            "result": "failed", "response": detail, "reason": detail,
+            "acceptance_verified": false, "verification": [check]
+        }))?;
+    }
+    Ok(())
+}
+
 fn guarded_plan_has_gate(
     plan: &ExecutionPlan, outputs: &[String], authorized: &std::collections::BTreeSet<String>,
 ) -> bool {
@@ -2885,14 +2900,17 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                             Err(error) => {
                                 failed = true;
                                 let detail = error.to_string();
-                                acceptance_checks.push(serde_json::json!({
+                                let check = serde_json::json!({
                                     "kind":"intermediate_acceptance","step_id":sid,"paths":files,
                                     "status":"failed","detail":detail
-                                }));
-                                rejected_gate = Some(detail);
-                                if let Ok(store) = TaskStore::open(&store_path_buf) {
-                                    let _ = store.transition_if(child_id, &[TaskStatus::Completed], TaskStatus::Failed);
+                                });
+                                if let Err(error) = TaskStore::open(&store_path_buf)
+                                    .and_then(|store| reject_intermediate_result(&store, child_id, &detail, &check))
+                                {
+                                    tracing::error!(%child_id, %error, "Cannot persist rejected intermediate result");
                                 }
+                                acceptance_checks.push(check);
+                                rejected_gate = Some(detail);
                             }
                         }
                         if let Ok(store) = TaskStore::open(&store_path_buf) {
@@ -3821,6 +3839,24 @@ mod tests {
         assert_eq!(turns[0].content, "Check");
         assert_eq!(turns[1].content, "Verified stop");
         assert!(history.get_turns("beta").await.is_empty());
+    }
+
+    #[test]
+    fn rejected_step_replaces_an_optimistic_child_outcome() {
+        let (_temp, path, _, child) = wait_fixture();
+        let store = super::TaskStore::open(&path).unwrap();
+        store.finalize_outcome(child.id, super::TaskStatus::Completed, serde_json::json!({
+            "result":"succeeded","acceptance_verified":true,"response":"OK"
+        })).unwrap();
+        let check = serde_json::json!({"kind":"intermediate_acceptance","status":"failed"});
+        super::reject_intermediate_result(&store, child.id, "wrong total", &check).unwrap();
+        let outcome = store.get_outcome(child.id).unwrap().unwrap();
+        assert_eq!(store.get(child.id).unwrap().unwrap().status, super::TaskStatus::Failed);
+        assert_eq!(outcome["status"], "failed");
+        assert_eq!(outcome["result"], "failed");
+        assert_eq!(outcome["acceptance_verified"], false);
+        assert_eq!(outcome["response"], "wrong total");
+        assert_eq!(outcome["verification"][0], check);
     }
 
     fn wait_fixture() -> (tempfile::TempDir, std::path::PathBuf, Uuid, akasha_store::Task) {

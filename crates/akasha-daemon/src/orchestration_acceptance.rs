@@ -86,7 +86,7 @@ static COLUMN_NAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FILTERED_SUM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:uniquement pour|seulement pour|sauf|hors|exclu(?:s|e|es|re|ant|ez)|filtr(?:e|er|é|ée|és|ées)|positi(?:fs?|ves?)|n[ée]gati(?:fs?|ves?)|sup[ée]rieur(?:e|s|es)?|inf[ée]rieur(?:e|s|es)?|where|except|excluding|greater than|less than)\b|[<>]",
+        r"(?i)\b(?:uniquement pour|seulement pour|sauf|hors|exclu(?:s|e|es|re|ant|ez|sions?)|filtr(?:es?|ez|er|ant|ages?|[ée]es?|és?)|positi(?:fs?|ves?)|n[ée]gati(?:fs?|ves?)|sup[ée]rieur(?:e|s|es)?|inf[ée]rieur(?:e|s|es)?|where|except|excluding|greater than|less than)\b|[<>]",
     )
     .expect("restricted sum")
 });
@@ -363,10 +363,15 @@ fn find_follow_up<'a>(root: &Path, request: &'a str) -> Option<FollowUpRule<'a>>
 
 /// A declared output cannot redirect this step into another file through a link.
 pub(crate) fn unlinked_output(root: &Path, path: &Path) -> bool {
+    // A Windows temp directory may be spelled with a short name (RUNNER~1)
+    // while bounded_path returns the long, canonical workspace path.
+    let given_root = crate::api_path_utils::strip_verbatim_prefix(root.to_path_buf());
     let Ok(root) = root.canonicalize() else { return false };
     let root = crate::api_path_utils::strip_verbatim_prefix(root);
     let path = crate::api_path_utils::strip_verbatim_prefix(path.to_path_buf());
-    let Ok(relative) = path.strip_prefix(&root) else { return false };
+    let Ok(relative) = path.strip_prefix(&given_root).or_else(|_| path.strip_prefix(&root)) else {
+        return false;
+    };
     if relative.as_os_str().is_empty() { return false; }
     let mut current = root;
     for part in relative.components() {
@@ -969,6 +974,9 @@ mod tests {
         assert!(integer_sum(data, &request.replace("la colonne montant_eur", "les valeurs")).is_err());
         assert!(integer_sum(data, &request.replace("montant_eur", "inconnu")).is_err());
         assert!(integer_sum(data, &format!("{request} Uniquement pour les valeurs positives.")).is_err());
+        for filter in ["en filtrant", "après filtrage", "filtrez", "avec exclusion", "source filtree"] {
+            assert!(integer_sum(data, &format!("{request} {filter}")).is_err());
+        }
         assert_eq!(csv_rows(data).unwrap().0.get(0), Some("source"));
     }
 
@@ -1025,6 +1033,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert!(unlinked_output(root, &root.join("new/result.json")));
+        let nested = root.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let alias = nested.join("..");
+        assert!(unlinked_output(&alias, &alias.join("new/result.json")));
+        assert!(unlinked_output(&alias, &root.canonicalize().unwrap().join("new/result.json")));
+        assert!(!unlinked_output(&alias, &alias.join("../outside.json")));
         assert!(!unlinked_output(root, &root.join("../unexpected.json")));
         #[cfg(unix)]
         {
