@@ -56,7 +56,7 @@ pub enum MemoryRequest {
     /// Graph RAG: get related entry ids for an entry.
     GetRelatedIds { entry_id: String, kind: Option<String>, limit: usize },
     /// Graph RAG: get (id, content) for given ids (no embeddings).
-    GetContentsByIds { ids: Vec<String> },
+    GetContentsByIds { ids: Vec<String>, filter: Option<akasha_store::MemorySearchFilter> },
     /// Graph RAG: get relations for a batch of entry ids (from_id -> [(to_id, kind)]).
     GetRelationsForEntries { ids: Vec<String> },
     /// Recompute embedding-tier relations (`similar` / `relates_to`) for all entries (graph display).
@@ -373,14 +373,18 @@ impl LongTermMemoryClient {
     }
 
     /// Graph RAG: get (id, content) for given ids (no embeddings).
-    pub fn get_contents_by_ids(&self, ids: Vec<String>) -> Vec<(String, String)> {
+    pub fn get_contents_by_ids(
+        &self,
+        ids: Vec<String>,
+        filter: Option<akasha_store::MemorySearchFilter>,
+    ) -> Vec<(String, String)> {
         #[cfg(any(feature = "embeddings", feature = "embeddings-tract"))]
         {
             if ids.is_empty() {
                 return Vec::new();
             }
             let (resp_tx, resp_rx) = std::sync::mpsc::channel();
-            if self.tx.send((MemoryRequest::GetContentsByIds { ids }, resp_tx)).is_err() {
+            if self.tx.send((MemoryRequest::GetContentsByIds { ids, filter }, resp_tx)).is_err() {
                 return Vec::new();
             }
             match recv_memory_response(resp_rx) {
@@ -390,7 +394,7 @@ impl LongTermMemoryClient {
         }
         #[cfg(not(any(feature = "embeddings", feature = "embeddings-tract")))]
         {
-            let _ = ids;
+            let _ = (ids, filter);
             Vec::new()
         }
     }
@@ -820,8 +824,9 @@ pub fn start_memory_actor(
                             .unwrap_or_default();
                         MemoryResponse::GetRelatedIds(ids)
                     }
-                    MemoryRequest::GetContentsByIds { ids } => {
-                        let contents = store.get_entries_content_by_ids(&ids).unwrap_or_default();
+                    MemoryRequest::GetContentsByIds { ids, filter } => {
+                        let contents = store.get_filtered_entries_content_by_ids(&ids, filter.as_ref())
+                            .unwrap_or_default();
                         MemoryResponse::GetContentsByIds(contents)
                     }
                     MemoryRequest::GetRelationsForEntries { ids } => {

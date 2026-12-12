@@ -97,6 +97,8 @@ mod tests {
             "/api/plugins/install",
             "/api/skills/install",
             "/api/connectors/test",
+            "/api/mcp/composio",
+            "/api/mcp/composio/tools/call",
             "/api/router/openrouter/models",
             "/api/system/run-command",
             "/api/update/download",

@@ -16,6 +16,14 @@ fn deliver_human_reply(
     if pending.request_id.is_some() && pending.request_id.as_deref() != request_id {
         return Err(("409 Conflict", "stale_approval_request"));
     }
+    if let Some(expires_at) = pending.round_limit_expires_at {
+        if expires_at <= chrono::Utc::now() {
+            return Err(("410 Gone", "human_input_expired"));
+        }
+        if !pending.choices.as_ref().is_some_and(|choices| choices.contains(&response)) {
+            return Err(("400 Bad Request", "invalid_human_reply_choice"));
+        }
+    }
     waiting.remove(&task).unwrap().response_tx.send(response)
         .map_err(|_| ("410 Gone", "human_input_expired"))
 }
@@ -26,7 +34,7 @@ mod human_reply_delivery_tests {
     fn question() -> (uuid::Uuid, std::collections::HashMap<uuid::Uuid, crate::api::PendingHumanInput>, tokio::sync::oneshot::Receiver<String>) {
         let task = uuid::Uuid::new_v4();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let pending = crate::api::PendingHumanInput { request_id:Some("current".into()), question:"Continue?".into(), context:String::new(), choices:None, response_tx:tx };
+        let pending = crate::api::PendingHumanInput { round_limit_expires_at:None, request_id:Some("current".into()), question:"Continue?".into(), context:String::new(), choices:None, response_tx:tx };
         (task, [(task, pending)].into_iter().collect(), rx)
     }
     #[tokio::test]
@@ -46,11 +54,11 @@ mod human_reply_delivery_tests {
         }
         let waiting = crate::api::new_human_input_store();
         *waiting.write().await = pending;
-        let questions = super::active_human_input_by_lineage(&db, Some(&waiting)).await;
+        let questions = super::active_human_waits(&db, Some(&waiting)).await;
         assert_eq!(questions[&root][0]["task_id"], child.to_string());
         assert_eq!(questions[&child][0]["request_id"], "current");
         drop(receiver);
-        assert!(super::active_human_input_by_lineage(&db, Some(&waiting)).await.is_empty());
+        assert!(super::active_human_waits(&db, Some(&waiting)).await.is_empty());
     }
 
     #[test]
@@ -75,6 +83,120 @@ mod human_reply_delivery_tests {
         assert_eq!(rx.try_recv().unwrap(), "exact answer");
         assert_eq!(deliver_human_reply(&mut pending, task, Some("current"), "again".into()), Err(("404 Not Found", "no_pending_human_input")));
     }
+    #[tokio::test]
+    async fn approval_without_round_deadline_projects_to_list_and_parent_until_delivered() {
+        use super::{get_task_list, get_task_status};
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        use uuid::Uuid;
+
+        fn body(response: String) -> serde_json::Value {
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tasks.db");
+        let store = TaskStore::open(&path).unwrap();
+        let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = chrono::Utc::now();
+        for id in [root, child] {
+            store.insert(&Task {
+                id, parent_task_id: (id != root).then_some(root), status: TaskStatus::Running,
+                assigned_agent: "conversation".into(), created_at: now, updated_at: now,
+                initial_message: None, studio_project_id: None,
+            }).unwrap();
+        }
+        let pending = crate::api::new_human_input_store();
+        let (_, mut requests, rx) = question();
+        let mut approval = requests.drain().next().unwrap().1;
+        approval.choices = Some(vec!["Approuver".into(), "Refuser".into()]);
+        pending.write().await.insert(child, approval);
+        let progress = crate::api::new_progress_cache();
+        let usage = crate::api::TaskUsageStore::new();
+        for id in [root, child] {
+            let task = body(get_task_status(&path, &progress, &usage, id, Some(&pending)).await);
+            assert_eq!(task["status"], "waiting_user_input");
+            assert_eq!(task["pending_human_input"][0]["task_id"], child.to_string());
+            assert_eq!(task["pending_human_input"][0]["request_id"], "current");
+        }
+        for (status, count) in [("running", 0), ("waiting_user_input", 2)] {
+            let list = body(get_task_list(&path, Some(status.into()), Some(&pending)).await);
+            assert_eq!(list["tasks"].as_array().unwrap().len(), count);
+        }
+        {
+            let mut map = pending.write().await;
+            deliver_human_reply(&mut map, child, Some("current"), "Approuver".into()).unwrap();
+        }
+        assert_eq!(rx.await.unwrap(), "Approuver");
+        let task = body(get_task_status(&path, &progress, &usage, root, Some(&pending)).await);
+        assert_eq!(task["status"], "running");
+        let (id, mut requests, closed) = question();
+        drop(closed);
+        pending.write().await.insert(child, requests.remove(&id).unwrap());
+        assert!(super::active_human_waits(&path, Some(&pending)).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn p0_budget_wait_survives_lease_and_reconnect_for_root_and_child() {
+        use super::{active_human_waits, get_task_status};
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        use chrono::Utc;
+        use std::time::Duration;
+        use uuid::Uuid;
+
+        for (is_child, decision) in [(true, Some("Continuer (+10 tours)")), (false, Some("Arrêter")), (true, Some("Arrêter")), (true, None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tasks.db");
+            let root = Uuid::new_v4();
+            let worker = if is_child { Uuid::new_v4() } else { root };
+            let now = Utc::now();
+            let store = TaskStore::open(&path).unwrap();
+            for id in if is_child { vec![root, worker] } else { vec![root] } {
+                store.insert(&Task { id, parent_task_id: (id != root).then_some(root), status: TaskStatus::Running,
+                    assigned_agent: "conversation".into(), created_at: now, updated_at: now,
+                    initial_message: None, studio_project_id: None }).unwrap();
+            }
+            store.upsert_lease(worker, "fixture", 1).unwrap();
+            let pending = crate::api::new_human_input_store();
+            let input = Some(pending.clone());
+            let (bus, mut events) = crate::agents::new_event_bus();
+            let check = async {
+                let event = events.recv().await.unwrap();
+                let event = event.payload.unwrap();
+                let future = Utc::now() + chrono::Duration::seconds(2);
+                assert!(!store.interrupt_expired_lease(worker, future).unwrap());
+                let progress = crate::api::new_progress_cache();
+                let usage = crate::api::TaskUsageStore::new();
+                for _ in 0..2 {
+                    let response = get_task_status(&path, &progress, &usage, root, Some(&pending)).await;
+                    let content: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                    assert_eq!(content["status"], "waiting_user_input");
+                    assert_eq!(content["pending_human_input"][0]["task_id"], worker.to_string());
+                    assert!(content["pending_human_input"][0]["expires_at"].is_string());
+                }
+                if let Some(decision) = decision {
+                    let request = event["request_id"].as_str();
+                    let mut map = pending.write().await;
+                    assert!(deliver_human_reply(&mut map, worker, Some("stale"), decision.into()).is_err());
+                    assert!(deliver_human_reply(&mut map, worker, request, "invalid".into()).is_err());
+                    assert!(deliver_human_reply(&mut map, worker, request, decision.into()).is_ok());
+                    assert!(deliver_human_reply(&mut map, worker, request, decision.into()).is_err());
+                }
+            };
+            let (answer, ()) = tokio::join!(
+                crate::api_llm_loop::round_limit_choice(&input, &bus, &path, worker, 10, 10, Duration::from_millis(650)),
+                check
+            );
+            assert_eq!(answer.as_deref(), decision);
+            assert!(active_human_waits(&path, Some(&pending)).await.is_empty());
+            let expected = if decision == Some("Arrêter") { TaskStatus::Cancelled } else { TaskStatus::Running };
+            assert_eq!(store.get(worker).unwrap().unwrap().status, expected);
+            assert_eq!(store.get(root).unwrap().unwrap().status, expected);
+            if expected == TaskStatus::Running {
+                assert!(!store.interrupt_expired_lease(worker, Utc::now() + chrono::Duration::seconds(3)).unwrap());
+                assert!(store.interrupt_expired_lease(worker, Utc::now() + chrono::Duration::minutes(2)).unwrap());
+            }
+        }
+    }
+
 }
 
 use crate::agents::{MainAgent, TaskPriority};
@@ -167,41 +289,38 @@ fn queue_delivery_requires_running_target(
     requested_mode.is_some() && resolved_target.is_none()
 }
 
-async fn active_human_input_by_lineage(
-    store_path: &Path,
-    waiting: Option<&HumanInputStore>,
-) -> std::collections::HashMap<Uuid, Vec<serde_json::Value>> {
-    let Some(waiting) = waiting else { return Default::default() };
-    let snapshot: Vec<_> = waiting.read().await.iter()
-        .filter(|(_, pending)| !pending.response_tx.is_closed())
-        .map(|(id, pending)| (*id, serde_json::json!({
-            "task_id": id,
-            "request_id": pending.request_id,
-            "question": pending.question,
-            "context": pending.context,
-            "choices": pending.choices,
-        }))).collect();
-    let mut by_task: std::collections::HashMap<Uuid, Vec<serde_json::Value>> = Default::default();
-    let Ok(store) = TaskStore::open(store_path) else { return by_task };
-    for (mut id, question) in snapshot {
-        for _ in 0..32 {
-            let Ok(Some(task)) = store.get(id) else { break };
-            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) {
-                break;
-            }
-            by_task.entry(id).or_default().push(question.clone());
-            let Some(parent) = task.parent_task_id else { break };
-            id = parent;
-        }
-    }
-    by_task
+fn human_input_payload(store: Option<&TaskStore>, id: Uuid, pending: &crate::api::PendingHumanInput) -> serde_json::Value {
+    let parent = store.and_then(|store| store.get(id).ok().flatten()).and_then(|task| task.parent_task_id);
+    serde_json::json!({
+        "task_id": id, "parent_task_id": parent, "request_id": pending.request_id,
+        "question": pending.question, "context": pending.context, "choices": pending.choices,
+        "expires_at": pending.round_limit_expires_at,
+    })
 }
 
-pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<String>, waiting: Option<&HumanInputStore>) -> String {
-    let waits = active_human_input_by_lineage(store_path, waiting).await;
-    let visible_status = |task: &akasha_store::Task| {
-        if waits.contains_key(&task.id) { TaskStatus::WaitingUserInput } else { task.status.clone() }
-    };
+async fn active_human_waits(store_path: &Path, pending: Option<&HumanInputStore>) -> std::collections::HashMap<Uuid, Vec<serde_json::Value>> {
+    let mut tasks = std::collections::HashMap::<Uuid, Vec<_>>::new();
+    let Some(pending) = pending else { return tasks };
+    let pending = pending.read().await;
+    let Ok(store) = TaskStore::open(store_path) else { return tasks };
+    for (&id, request) in pending.iter() {
+        if request.response_tx.is_closed() || request.round_limit_expires_at.is_some_and(|end| end <= chrono::Utc::now()) {
+            continue;
+        }
+        let payload = human_input_payload(Some(&store), id, request);
+        let mut current = Some(id);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(task) = current.filter(|id| seen.insert(*id)).and_then(|id| store.get(id).ok().flatten()) {
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) { break; }
+            tasks.entry(task.id).or_default().push(payload.clone());
+            current = task.parent_task_id;
+        }
+    }
+    tasks
+}
+
+pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<String>, pending: Option<&HumanInputStore>) -> String {
+    let waits = active_human_waits(store_path, pending).await;
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
@@ -213,7 +332,7 @@ pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<Strin
     if let Some(ref status) = status_filter {
         let status = status.trim().to_lowercase();
         if !status.is_empty() {
-            tasks.retain(|t| visible_status(t).as_str() == status);
+            tasks.retain(|t| if waits.contains_key(&t.id) { status == "waiting_user_input" } else { t.status.as_str() == status });
         }
     }
     let list: Vec<serde_json::Value> = tasks
@@ -237,7 +356,8 @@ pub(crate) async fn get_task_list(store_path: &Path, status_filter: Option<Strin
             serde_json::json!({
                 "id": t.id.to_string(),
                 "parent_task_id": t.parent_task_id.map(|u| u.to_string()),
-                "status": visible_status(&t).as_str(),
+                "status": if waits.contains_key(&t.id) { "waiting_user_input" } else { t.status.as_str() },
+                "pending_human_input": waits.get(&t.id),
                 "assigned_agent": t.assigned_agent,
                 "created_at": t.created_at.to_rfc3339(),
                 "updated_at": t.updated_at.to_rfc3339(),
@@ -747,7 +867,7 @@ pub(crate) fn collect_task_tree_ids(store: &TaskStore, root: Uuid) -> Vec<Uuid> 
     to_cancel
 }
 
-fn cancel_tree_member(store: &TaskStore, id: Uuid) -> Result<bool, String> {
+pub(crate) fn cancel_tree_member(store: &TaskStore, id: Uuid) -> Result<bool, String> {
     store.transition_if(id,&[TaskStatus::Pending,TaskStatus::Queued,TaskStatus::Running,TaskStatus::Paused,TaskStatus::Interrupted,TaskStatus::WaitingUserInput],TaskStatus::Cancelled).map_err(|e|e.to_string())
 }
 
@@ -1141,9 +1261,9 @@ pub(crate) async fn get_task_status(
     progress: &ProgressCache,
     task_usage_store: &TaskUsageStore,
     id: Uuid,
-    waiting: Option<&HumanInputStore>,
+    pending: Option<&HumanInputStore>,
 ) -> String {
-    let waits = active_human_input_by_lineage(store_path, waiting).await;
+    let waits = active_human_waits(store_path, pending).await;
     let store = match TaskStore::open(store_path) {
         Ok(s) => s,
         Err(_) => return json_response("500 Internal Server Error", r#"{"error":"store"}"#),
@@ -1321,7 +1441,8 @@ pub(crate) async fn get_task_status(
     }
     let mut body = serde_json::json!({
         "task_id": task.id.to_string(),
-        "status": task.status.as_str(),
+        "status": if waits.contains_key(&id) { "waiting_user_input" } else { task.status.as_str() },
+        "pending_human_input": waits.get(&id),
         "assigned_agent": task.assigned_agent,
         "created_at": task.created_at.to_rfc3339(),
         "updated_at": task.updated_at.to_rfc3339(),
@@ -1338,12 +1459,6 @@ pub(crate) async fn get_task_status(
     });
     if let Ok(Some(outcome)) = store.get_outcome(id) {
         body["outcome"] = outcome;
-    }
-    if let Some(questions) = waits.get(&id) {
-        if matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) {
-            body["status"] = TaskStatus::WaitingUserInput.as_str().into();
-            body["pending_human_input"] = serde_json::json!(questions);
-        }
     }
     if let Some(u) = todos_updated_at {
         body["todos_updated_at"] = serde_json::Value::String(u);
@@ -2991,17 +3106,9 @@ if method == "GET" && path == "/api/pending-human-input" {
     if let Some(ref store) = human_input_store {
         let mut g = store.write().await;
         g.retain(|_, pending| !pending.response_tx.is_closed());
-        let pending: Vec<_> = g
-            .iter()
-            .map(|(id, p)| {
-                serde_json::json!({
-                    "task_id": id.to_string(),
-                    "request_id": p.request_id,
-                    "question": p.question,
-                    "context": p.context,
-                    "choices": p.choices
-                })
-            })
+        let tasks = TaskStore::open(store_path).ok();
+        let pending: Vec<_> = g.iter()
+            .map(|(&id, p)| human_input_payload(tasks.as_ref(), id, p))
             .collect();
         let body = serde_json::json!({ "pending": pending });
         return Some(json_response("200 OK", &body.to_string()));
@@ -3076,13 +3183,8 @@ if path.starts_with("/api/tasks/") {
                     let mut g = store.write().await;
                     g.retain(|_, pending| !pending.response_tx.is_closed());
                     if let Some(pending) = g.get(&id) {
-                        let body = serde_json::json!({
-                            "task_id": id.to_string(),
-                            "request_id": pending.request_id,
-                            "question": pending.question,
-                            "context": pending.context,
-                            "choices": pending.choices
-                        });
+                        let tasks = TaskStore::open(store_path).ok();
+                        let body = human_input_payload(tasks.as_ref(), id, pending);
                         return Some(json_response("200 OK", &body.to_string()));
                     }
                 }
@@ -3410,7 +3512,7 @@ mod tree_wait_cleanup_tests {
         let waits=crate::api::new_human_input_store();let mut receivers=std::collections::HashMap::new();
         for (id,parent,status) in [(root,None,TaskStatus::Running),(waiting,Some(root),TaskStatus::WaitingUserInput),(paused,Some(root),TaskStatus::Paused),(completed,Some(root),TaskStatus::Completed),(unrelated,None,TaskStatus::WaitingUserInput)] {
             store.insert(&akasha_store::Task{id,parent_task_id:parent,status,assigned_agent:"studio_fullstack".into(),created_at:now,updated_at:now,initial_message:None,studio_project_id:None}).unwrap();
-            let (tx,rx)=tokio::sync::oneshot::channel();receivers.insert(id,rx);waits.write().await.insert(id,crate::api::PendingHumanInput{request_id:Some(id.to_string()),question:"Continue?".into(),context:String::new(),choices:None,response_tx:tx});
+            let (tx,rx)=tokio::sync::oneshot::channel();receivers.insert(id,rx);waits.write().await.insert(id,crate::api::PendingHumanInput{round_limit_expires_at:None,request_id:Some(id.to_string()),question:"Continue?".into(),context:String::new(),choices:None,response_tx:tx});
         }
         let ids=collect_task_tree_ids(&store,root);let cancelled=ids.into_iter().filter(|id|cancel_tree_member(&store,*id).unwrap()).collect::<Vec<_>>();assert_eq!(cancelled.len(),3);assert_eq!(store.get(waiting).unwrap().unwrap().status,TaskStatus::Cancelled);
         let response=json_response("200 OK",&serde_json::json!({"cancelled_ids":cancelled,"skipped":[{"task_id":completed}]}).to_string());

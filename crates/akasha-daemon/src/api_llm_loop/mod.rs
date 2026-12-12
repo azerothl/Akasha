@@ -5,6 +5,8 @@ mod studio_conversation;
 mod studio_completion;
 
 pub(crate) use run_message::run_message_via_llm;
+#[cfg(test)]
+pub(crate) use run_message::round_limit_choice;
 
 pub(crate) const DIRECT_FILE_TASK_MARKER: &str = "[Direct file task — explicit paths]";
 pub(crate) fn scoped_file_request(message: &str) -> bool {

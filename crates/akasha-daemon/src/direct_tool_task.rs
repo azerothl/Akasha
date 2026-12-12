@@ -340,7 +340,7 @@ fn search_lines(body: &str, query: &str, french: bool) -> String {
     reply
 }
 
-fn exact_read_body(result: &str) -> Result<&str, String> {
+pub(crate) fn exact_read_body(result: &str) -> Result<&str, String> {
     result.split_once('\n').filter(|(header, _)| header.ends_with(" UTF-8 bytes):"))
         .map(|(_, body)| body).ok_or_else(|| "The tool did not return a complete UTF-8 file.".into())
 }

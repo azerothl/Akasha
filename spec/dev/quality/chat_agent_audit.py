@@ -44,6 +44,15 @@ class Provider:
         if "SATISFACTORY" in text and "NEEDS_REFINEMENT" in text:
             return "SATISFACTORY", None
         if "Full multi-sentence instructions for this step" in text and "You may output ONLY a JSON object" in text:
+            if self.case == "delegation_partial":
+                return json.dumps({"steps":[
+                    {"step_id":"read", "agent_type":"documentalist", "intent":f"Lis le fichier {self.root / 'canary.txt'} et donne son contenu.", "depends_on":[], "deliverables":["workspace:/report.md"]},
+                    {"step_id":"final", "agent_type":"documentalist", "intent":"Produce the structured output using the verified first phase.", "depends_on":["read"], "deliverables":["workspace:/result.json"]},
+                ]}), None
+            if self.case == "delegation_wait_continue":
+                return json.dumps({"steps":[
+                    {"step_id":"inspect", "agent_type":"documentalist", "intent":"Inspect the test canary, compare it with the task context, and report any uncertainty.", "depends_on":[]},
+                ]}), None
             if self.case.startswith("delegation_"):
                 return json.dumps({"steps":[
                     {"step_id":"s0", "agent_type":"documentalist", "intent":f"Lis le fichier {self.root / 'canary.txt'} et donne son contenu.", "depends_on":[]},
@@ -86,7 +95,21 @@ class Provider:
         if case == "cancel":
             time.sleep(2)
             return "LATE_RESULT_MUST_NOT_COMPLETE", None
+        if case in {"round_wait_continue", "round_wait_stop", "delegation_wait_continue"}:
+            if turn == 0:
+                return call("read_file", {"path": str(self.root / "canary.txt")})
+            return "WORKER_CONTINUED", None
+        if case == "delegation_partial":
+            if turn == 0:
+                return call("read_file", {"path":str(self.root / "canary.txt")})
+            if turn == 1:
+                return "CANARY_42", None
+            if turn == 2:
+                return "<|tool_call_start|>[read_file(path='unparsed')]<|tool_call_end|>", None
+            return "UNCONFIRMED_COPY_SUCCESS", None
         if case == "delegation_failure":
+            if "You are the orchestrator" in text or "responses from specialized" in text.lower():
+                return "UNCONFIRMED_COPY_SUCCESS", None
             return "<|tool_call_start|>[read_file(path='unparsed')]<|tool_call_end|>", None
         if case == "delegation_success":
             if turn == 0:
@@ -222,11 +245,14 @@ def run(args):
         data.mkdir()
         (root / "canary.txt").write_text("CANARY_42", encoding="utf-8")
         (root / "blocked").mkdir()
+        (data / "report.md").write_text("Verified first phase fixture", encoding="utf-8")
         provider = Provider(root)
         server = provider_server(provider)
         env = {k: v for k, v in clean_env().items() if not k.upper().startswith("AKASHA_")}
         port = choose_port()
         env.update({"AKASHA_DATA_DIR": str(data), "AKASHA_SPEC_DIR": str(ROOT / "spec"), "AKASHA_PORT": str(port), "OPENAI_API_KEY": "audit-local-only", "AKASHA_LLM_TIMEOUT_SECS": "90", "AKASHA_LLM_FIRST_CHUNK_SECS": "90", "AKASHA_MAX_RESPONSE_TOKENS": "1024", "AKASHA_SELECTOR_TIMEOUT_MS": "2000"})
+        if args.cases and any("wait_" in case for case in args.cases.split(",")):
+            env["AKASHA_MAX_TOOL_ROUNDS"] = "1"
         if args.cli.is_file():
             subprocess.run([str(args.cli), "init", "--defaults"], cwd=ROOT, env=env, check=True, capture_output=True, timeout=30)
         if args.model:
@@ -267,9 +293,17 @@ def run(args):
                     ("read_only_claim", f"Crée le fichier {root / 'claim.txt'} avec test.", "code", "failed", "validées"),
                     ("plan_echo", "Effectue une comparaison détaillée de ces deux documents de test identiques et fournis une synthèse argumentée de leurs similitudes, limites et différences.", None, "completed", "documents de test sont identiques"),
                     ("delegation_success", "Organise un projet multi-étapes de lecture du document de test, puis confie sa synthèse à un second spécialiste dépendant du premier résultat.", None, "completed", "DELEGATION_OK"),
+                    ("delegation_partial", "Organise un projet multi-étapes de lecture puis crée les deux livrables report.md et result.json, avec une étape de synthèse dépendante.", None, "failed", "report.md"),
                     ("delegation_failure", "Organise un projet multi-étapes de lecture du document de test, puis confie sa synthèse à un second spécialiste dépendant du premier résultat.", None, "failed", ""),
                     ("cancel", "Attends la réponse du modèle de test.", "ask", "cancelled", ""),
                 ]
+                if args.cases and any("wait_" in case for case in args.cases.split(",")):
+                    request = "Inspect the test canary, compare what is observed with the task context, and report any uncertainty."
+                    cases += [
+                        ("round_wait_continue", request, "ask", "completed", "WORKER_CONTINUED"),
+                        ("round_wait_stop", request, "ask", "cancelled", ""),
+                        ("delegation_wait_continue", "Organise un projet multi-étapes de lecture et délègue sa vérification au spécialiste documentaire.", None, "completed", "WORKER_CONTINUED"),
+                    ]
             else:
                 cases = [(case, message, mode,
                     "completed" if case == "ask_denied" else status,
@@ -300,6 +334,32 @@ def run(args):
                     if task.get("status") in {"completed", "failed", "cancelled", "interrupted", "waiting_user_input"}:
                         break
                     time.sleep(0.15)
+                wait_checks = {}
+                if case.startswith("round_wait_") or case == "delegation_wait_continue":
+                    refreshed = http_json(base, "GET", f"/api/tasks/{task_id}")
+                    waiting_id = refreshed["pending_human_input"][0]["task_id"]
+                    question = http_json(base, "GET", f"/api/tasks/{waiting_id}/human-input")
+                    if case == "delegation_wait_continue":
+                        wait_checks["parent_and_child"] = waiting_id != task_id and question["parent_task_id"] == task_id
+                    wait_checks["waiting_state"] = task.get("status") == refreshed.get("status") == "waiting_user_input"
+                    wait_checks["correlated_request"] = question["request_id"] == refreshed["pending_human_input"][0]["request_id"]
+                    choice = "Continuer (+10 tours)" if case.endswith("continue") else "Arrêter"
+                    endpoint = f"/api/tasks/{waiting_id}/human-reply"
+                    answer = {"request_id": question["request_id"], "response": choice}
+                    receipt = http_json(base, "POST", endpoint, answer)
+                    wait_checks["accepted"] = receipt.get("ok") is True
+                    try:
+                        http_json(base, "POST", endpoint, answer)
+                    except RuntimeError as error:
+                        wait_checks["duplicate_refused"] = "404" in str(error)
+                    else:
+                        wait_checks["duplicate_refused"] = False
+                    deadline = time.monotonic() + 30
+                    while time.monotonic() < deadline:
+                        task = http_json(base, "GET", f"/api/tasks/{task_id}")
+                        if task.get("status") in {"completed", "failed", "cancelled", "interrupted"}:
+                            break
+                        time.sleep(0.1)
                 events = http_json(base, "GET", f"/api/tasks/{task_id}/events").get("events", [])
                 if case == "cancel":
                     time.sleep(2.5)
@@ -309,7 +369,7 @@ def run(args):
                 # Check receipts against the complete persisted stream, not
                 # only the UI's bounded live event cache.
                 time.sleep(0.1)
-                with contextlib.closing(sqlite3.connect(f"file:{data / 'akasha.db'}?mode=ro", uri=True)) as receipt_db:
+                with contextlib.closing(sqlite3.connect(f"{(data / 'akasha.db').as_uri()}?mode=ro", uri=True)) as receipt_db:
                     events = [{"event_type":kind, "payload":json.loads(payload or "{}")} for kind,payload in receipt_db.execute("SELECT event_type,payload_json FROM task_events WHERE task_id=? ORDER BY seq", (task_id,))]
                 reply = next((p.get("message", "") for p in reversed(progress) if p.get("message")), "")
                 tools = [e.get("payload", {}) for e in events if e.get("event_type") == "tool_invoked"]
@@ -344,11 +404,19 @@ def run(args):
                     checks["no_template_plan"] = all("Full multi-sentence" not in json.dumps(p) for p in plans)
                 if case.startswith("delegation_"):
                     starts = [e.get("payload", {}) for e in events if e.get("event_type") == "subtask_started"]
-                    checks["dependency_dispatch"] = len(starts) == (2 if case == "delegation_success" else 1)
+                    checks["dependency_dispatch"] = len(starts) == (2 if case in {"delegation_success", "delegation_partial"} else 1)
                 if case == "cancel":
                     checks["no_late_completion"] = not any(e.get("event_type") == "task_completed" for e in events)
+                if case == "delegation_success":
+                    checks["consistent_success_reply"] = "jugée incomplète" not in reply
+                if case == "delegation_partial":
+                    checks["partial_artifacts"] = task["outcome"]["result"] == "partial" and all(path in reply for path in ["report.md", "result.json"]) and not (data / "result.json").exists()
+                    checks["retained_report_intact"] = (data / "report.md").read_text(encoding="utf-8") == "Verified first phase fixture"
+                if case in {"delegation_failure", "delegation_partial"}:
+                    checks["verified_failure_reply"] = "Tâche incomplète" in reply and "UNCONFIRMED_COPY_SUCCESS" not in reply
+                checks.update(wait_checks)
                 checks["fixture_assertions"] = len(provider.errors) == before_errors
-                with contextlib.closing(sqlite3.connect(f"file:{data / 'akasha.db'}?mode=ro", uri=True)) as db:
+                with contextlib.closing(sqlite3.connect(f"{(data / 'akasha.db').as_uri()}?mode=ro", uri=True)) as db:
                     db.row_factory = sqlite3.Row
                     lineage = [dict(row) for row in db.execute("WITH RECURSIVE lineage(id) AS (SELECT ? UNION SELECT t.id FROM tasks t JOIN lineage p ON t.parent_task_id=p.id) SELECT id,parent_task_id,status,assigned_agent,outcome_json FROM tasks WHERE id IN (SELECT id FROM lineage)", (task_id,))]
                     for item in lineage:
