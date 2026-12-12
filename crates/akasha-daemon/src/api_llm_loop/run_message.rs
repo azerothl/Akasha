@@ -440,6 +440,52 @@ pub(crate) async fn run_message_via_llm(
         .as_ref()
         .and_then(|t| t.parent_task_id)
         .is_some();
+    let logistics_request = if !is_subagent && assigned_agent == "conversation" {
+        TaskStore::open(&store_path)
+            .and_then(|store| store.get_events(task_id))
+            .ok()
+            .and_then(|events| events.into_iter()
+                .find(|event| event.event_type == crate::logistics_workflow::REQUEST_EVENT))
+    } else {
+        None
+    };
+    if let Some(request) = logistics_request {
+        let executor = match tools_executor.as_ref() {
+            Some(executor) => Some(executor.read().await.clone()),
+            None => None,
+        };
+        let result = match (request.payload.as_ref().and_then(|value| value["payload"].as_str()), executor) {
+            (Some(payload), Some(executor)) => {
+                crate::logistics_workflow::run(&bus, &store_path, task_id, payload, &executor.policy).await
+            }
+            (None, _) => Err(anyhow::anyhow!("La demande de clôture logistique est illisible.")),
+            (_, None) => Err(anyhow::anyhow!("Les outils de fichiers sont indisponibles.")),
+        };
+        let result = match result {
+            Ok(None) => {
+                notify_task_completion(&task_completion_registry, task_id).await;
+                return;
+            }
+            Ok(Some(outcome)) => Ok(outcome),
+            Err(error) => Err(error),
+        };
+        match crate::document_conversation::finish(&store_path, task_id, result) {
+            Ok((status @ (TaskStatus::Completed | TaskStatus::Failed), outcome)) => {
+                let event = if status == TaskStatus::Completed {
+                    EventType::TaskCompleted
+                } else {
+                    EventType::TaskFailed
+                };
+                let _ = bus.send(EventEnvelope::new(event, Some(serde_json::json!({
+                    "task_id": task_id, "response": outcome["response"], "outcome": outcome
+                }))).with_correlation(task_id));
+            }
+            Ok(_) => {}
+            Err(error) => tracing::error!(%task_id, %error, "Cannot finalize logistics workflow"),
+        }
+        notify_task_completion(&task_completion_registry, task_id).await;
+        return;
+    }
     let original = crate::consumer_workflow::user_text(&message);
     let explicit = crate::direct_tool_task::named_tool(original);
     let denial = if assigned_agent == "ask" {
@@ -2158,7 +2204,7 @@ pub(crate) async fn run_message_via_llm(
         } else {
             None
         };
-        reconciliation = if !code_studio_disk_task && !is_subagent
+        reconciliation = if literal_file_task.is_none() && !code_studio_disk_task && !is_subagent
             && matches!(assigned_agent.as_str(), "ask" | "conversation") && tools_executor_snapshot.is_some()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
@@ -2170,6 +2216,16 @@ pub(crate) async fn run_message_via_llm(
             }
         }
         let mut read_progress = crate::reconciliation::ReadProgress::default();
+        let mut file_json_task = if literal_file_task.is_none() && reconciliation.is_none()
+            && !code_studio_disk_task && !is_subagent
+            && assigned_agent == "conversation"
+            && store.has_event(task_id, crate::file_json_task::ROUTE_EVENT).unwrap_or(false)
+        {
+            crate::file_json_task::FileJsonTask::parse(clean_message)
+        } else {
+            None
+        };
+        let mut file_json_retry = None;
         let mut chat_search_succeeded = false;
         let mut chat_source_fetched = false;
         let mut chat_literal_rejections = 0u32;
@@ -2519,6 +2575,21 @@ pub(crate) async fn run_message_via_llm(
                 thinking_level: completion_thinking_level.clone(),
                 tools: native_tools,
             };
+            let file_json_prompt = file_json_task.as_ref()
+                .filter(|_| scope_unchanged)
+                .and_then(|task| task.prompt(clean_message));
+            let file_json_generation = file_json_prompt.is_some();
+            if let Some(mut prompt) = file_json_prompt {
+                if let Some(error) = &file_json_retry {
+                    prompt.push_str(&format!("\nThe previous draft was rejected: {error}. Return only a complete JSON object."));
+                }
+                request.prompt = prompt;
+                request.conversation = None;
+                request.system_prompt = Some(crate::file_json_task::SYSTEM_PROMPT.into());
+                request.require_tool = false;
+                request.tools = None;
+                request.thinking_level = Some("off".into());
+            }
             // Streaming path: single forwarder thread → tokio channel (avoids spawn_blocking per chunk).
             // Overall deadline bounds the full generation; idle timeout bounds inter-chunk wait.
             // Native providers may buffer a whole file-write argument before
@@ -2532,6 +2603,7 @@ pub(crate) async fn run_message_via_llm(
             }
             if !scope_unchanged {
                 reconciliation = None;
+                file_json_task = None;
             }
             let mapping = reconciliation.as_ref().and_then(|task|task.prompt());
             if let Some(prompt) = &mapping {
@@ -2551,9 +2623,22 @@ pub(crate) async fn run_message_via_llm(
                 }
                 literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::call)
                     .or_else(|| reconciliation.as_ref().and_then(|task|task.call()))
+                    .or_else(|| file_json_task.as_ref().and_then(crate::file_json_task::FileJsonTask::call))
             } else {
                 None
             };
+            if scope_unchanged && file_json_task.is_some() && literal_file_call.is_some() {
+                if tools_executor_snapshot.is_none() {
+                    run_outcome.termination = TerminationReason::ToolError;
+                    reply_text = "Les outils de fichiers sont indisponibles pour cette tâche.".into();
+                    break 'tool_rounds;
+                }
+                if round >= max_tool_rounds {
+                    run_outcome.termination = TerminationReason::ToolRoundLimit;
+                    reply_text = "Le budget d’opérations sur les fichiers est épuisé.".into();
+                    break 'tool_rounds;
+                }
+            }
             let response = if literal_file_call.is_some() {
                 String::new()
             } else {
@@ -2658,7 +2743,7 @@ pub(crate) async fn run_message_via_llm(
                     );
                     stream_join.abort();
                     run_outcome.termination = TerminationReason::Timeout;
-                    reply_text = if code_studio_disk_task || accumulated.is_empty() {
+                    reply_text = if code_studio_disk_task || file_json_generation || accumulated.is_empty() {
                         timeout_message()
                     } else {
                         accumulated
@@ -2732,6 +2817,9 @@ pub(crate) async fn run_message_via_llm(
                         }
                         accumulated.push_str(chunk_ref);
                         if mapping.is_some() { continue; }
+                        if file_json_generation {
+                            continue;
+                        }
                         let visible = if code_studio_disk_task { accumulated.as_str() }
                             else { crate::chat_contract::visible_stream_prefix(&accumulated) };
                         let visible_delta = if code_studio_disk_task { chunk_ref }
@@ -2809,7 +2897,7 @@ pub(crate) async fn run_message_via_llm(
                     timeout_secs = llm_timeout_secs,
                     "Overall LLM timeout on stream completion"
                 );
-                reply_text = if code_studio_disk_task || accumulated.is_empty() {
+                reply_text = if code_studio_disk_task || file_json_generation || accumulated.is_empty() {
                     timeout_message()
                 } else {
                     accumulated
@@ -2955,7 +3043,7 @@ pub(crate) async fn run_message_via_llm(
                     Ok(Err(join_err)) => {
                         tracing::warn!(error = %join_err, "Stream task join failed");
                         run_outcome.termination = TerminationReason::ProviderError;
-                        reply_text = if accumulated.is_empty() {
+                        reply_text = if file_json_generation || accumulated.is_empty() {
                             format!("LLM task error: {}", join_err)
                         } else {
                             accumulated
@@ -2969,7 +3057,7 @@ pub(crate) async fn run_message_via_llm(
                             timeout_secs = llm_timeout_secs,
                             "Overall LLM timeout on stream completion"
                         );
-                        reply_text = if code_studio_disk_task || accumulated.is_empty() {
+                        reply_text = if code_studio_disk_task || file_json_generation || accumulated.is_empty() {
                             timeout_message()
                         } else {
                             accumulated
@@ -2987,6 +3075,27 @@ pub(crate) async fn run_message_via_llm(
             response
             };
 
+            if file_json_generation {
+                let task = file_json_task.as_mut().expect("explicit file JSON generation");
+                match task.accept_response(&response) {
+                    Ok(Some(answer)) => {
+                        reply_text = answer;
+                        break 'tool_rounds;
+                    }
+                    Ok(None) => continue 'tool_rounds,
+                    Err(error) if file_json_retry.is_none() => {
+                        insert_task_tracking_event(&store_path, task_id, "file_json_retry",
+                            serde_json::json!({"reason": error, "attempt": 1}));
+                        file_json_retry = Some(error);
+                        continue 'tool_rounds;
+                    }
+                    Err(error) => {
+                        run_outcome.termination = TerminationReason::VerificationFailed;
+                        reply_text = error;
+                        break 'tool_rounds;
+                    }
+                }
+            }
             // One observable retry is allowed for an explicit file creation before
             // any effect, with the physical/tool guards still enforced. Persist its
             // marker in checks so a restart cannot reset this retry allowance.
@@ -4721,7 +4830,7 @@ pub(crate) async fn run_message_via_llm(
                         if let Some(operation)=workflow_operation {if let Err(error)=operation.finish(success,&res){run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=format!("Workflow result unknown: {error}");break 'tool_rounds;}}
                         let mut read_cycle_hint = false;
                         let mut read_cycle_stalled = false;
-                        if !code_studio_disk_task && literal_file_task.is_none() {
+                        if !code_studio_disk_task && !literal_file_turn {
                             if success && actual_tool == "read_file" {
                                 use sha2::{Digest, Sha256};
                                 let reads = recent_reads.entry(loop_agent_key.clone()).or_default();
@@ -4993,14 +5102,21 @@ pub(crate) async fn run_message_via_llm(
                                 }
                                 break 'tool_rounds;
                             }
-                            let task = literal_file_task.as_mut().expect("literal file turn");
-                            match task.observe(success, &res) {
+                            let observed = if let Some(task) = literal_file_task.as_mut() {
+                                task.observe(success, &res)
+                            } else {
+                                file_json_task.as_mut().expect("explicit file JSON operation")
+                                    .observe(success, &res)
+                            };
+                            match observed {
                                 Ok(Some(message)) => {
-                                    verified_read_for_history = task.reason() == "literal_file_read";
-                                    if task.reason() == "verified_file_copy" {
-                                        run_outcome.checks.push(serde_json::json!({
-                                            "kind":"verified_copy", "status":"passed",
-                                        }));
+                                    if let Some(task) = &literal_file_task {
+                                        verified_read_for_history = task.reason() == "literal_file_read";
+                                        if task.reason() == "verified_file_copy" {
+                                            run_outcome.checks.push(serde_json::json!({
+                                                "kind":"verified_copy", "status":"passed",
+                                            }));
+                                        }
                                     }
                                     reply_text = message;
                                     break 'tool_rounds;
