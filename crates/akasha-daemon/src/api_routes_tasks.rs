@@ -37,6 +37,30 @@ mod human_reply_delivery_tests {
         let pending = crate::api::PendingHumanInput { round_limit_expires_at:None, request_id:Some("current".into()), question:"Continue?".into(), context:String::new(), choices:None, response_tx:tx };
         (task, [(task, pending)].into_iter().collect(), rx)
     }
+    #[tokio::test]
+    async fn pending_child_question_is_visible_on_its_parent() {
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        let profile = tempfile::tempdir().unwrap();
+        let db = profile.path().join("tasks.db");
+        let (child, pending, receiver) = question();
+        let root = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let store = TaskStore::open(&db).unwrap();
+        for (id, parent_task_id) in [(root, None), (child, Some(root))] {
+            store.insert(&Task {
+                id, parent_task_id, status: TaskStatus::Running, assigned_agent: "conversation".into(),
+                created_at: now, updated_at: now, initial_message: None, studio_project_id: None,
+            }).unwrap();
+        }
+        let waiting = crate::api::new_human_input_store();
+        *waiting.write().await = pending;
+        let questions = super::active_human_waits(&db, Some(&waiting)).await;
+        assert_eq!(questions[&root][0]["task_id"], child.to_string());
+        assert_eq!(questions[&child][0]["request_id"], "current");
+        drop(receiver);
+        assert!(super::active_human_waits(&db, Some(&waiting)).await.is_empty());
+    }
+
     #[test]
     fn stale_or_blank_reply_never_consumes_current_question() {
         let (task, mut pending, mut rx) = question();
@@ -287,7 +311,7 @@ async fn active_human_waits(store_path: &Path, pending: Option<&HumanInputStore>
         let mut current = Some(id);
         let mut seen = std::collections::HashSet::new();
         while let Some(task) = current.filter(|id| seen.insert(*id)).and_then(|id| store.get(id).ok().flatten()) {
-            if !matches!(task.status, TaskStatus::Running | TaskStatus::WaitingUserInput) { break; }
+            if !matches!(task.status, TaskStatus::Pending | TaskStatus::Running | TaskStatus::WaitingUserInput) { break; }
             tasks.entry(task.id).or_default().push(payload.clone());
             current = task.parent_task_id;
         }
@@ -1098,7 +1122,12 @@ pub(crate) async fn resume_task(store_path: &Path, id: Uuid, main_agent: &crate:
             json_response("200 OK", &body.to_string())
         }
         Err(e) => {
-            let body = serde_json::json!({ "error": "resume_failed", "detail": e.to_string() });
+            let detail = e.to_string();
+            if let Some(message) = detail.strip_prefix("orchestration_checkpoint_required: ") {
+                let body = serde_json::json!({ "error": "orchestration_checkpoint_required", "detail": message });
+                return json_response("409 Conflict", &body.to_string());
+            }
+            let body = serde_json::json!({ "error": "resume_failed", "detail": detail });
             json_response("500 Internal Server Error", &body.to_string())
         }
     }

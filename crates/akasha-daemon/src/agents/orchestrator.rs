@@ -21,7 +21,7 @@ use futures_util::future::join_all;
 use crate::agent_profile::AgentProfile;
 use crate::personality;
 use crate::agent_contracts::ContractRegistry;
-use crate::api::{learn_from_task_outcome_async, message_suggests_tool_only_action, ProgressCache, TaskCompletionRegistry};
+use crate::api::{learn_from_task_outcome_async, message_suggests_tool_only_action, HumanInputStore, ProgressCache, TaskCompletionRegistry};
 use crate::latency::{clear_task_milestones, emit_timeline_for_task, emit_timeline_once_for_task, env_duration_ms, log_latency_metric};
 use crate::session_state;
 use crate::memory::ShortTermStore;
@@ -205,6 +205,130 @@ fn deliverable_retry_timeout() -> std::time::Duration {
     env_duration_ms("AKASHA_DELIVERABLE_RETRY_TIMEOUT_MS", 90_000)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildWait {
+    Finished,
+    TimedOut,
+    ChildStopped,
+    RootStopped,
+}
+
+fn orchestration_is_active(status: &TaskStatus) -> bool {
+    matches!(status, TaskStatus::Running | TaskStatus::WaitingUserInput)
+}
+
+fn operator_stopped_child(status: &TaskStatus) -> bool {
+    matches!(status, TaskStatus::Cancelled | TaskStatus::Paused)
+}
+
+fn child_wait_stop_status(store_path: &Path, root_id: Uuid, child_id: Uuid) -> Option<ChildWait> {
+    let store = TaskStore::open(store_path).ok()?;
+    if !orchestration_is_active(&store.get(root_id).ok()??.status) {
+        return Some(ChildWait::RootStopped);
+    }
+    let status = store.get(child_id).ok()??.status;
+    matches!(status, TaskStatus::Cancelled | TaskStatus::Paused | TaskStatus::Interrupted)
+        .then_some(ChildWait::ChildStopped)
+}
+
+async fn stop_orchestration_if_needed(
+    store_path: &Path,
+    root_id: Uuid,
+    human_input: &HumanInputStore,
+    completion: &TaskCompletionRegistry,
+    bus: &EventBus,
+) -> bool {
+    let ids = {
+        let Ok(store) = TaskStore::open(store_path) else { return false };
+        let Ok(Some(root)) = store.get(root_id) else { return false };
+        if orchestration_is_active(&root.status) {
+            return false;
+        }
+        let next = if root.status == TaskStatus::Cancelled {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Interrupted
+        };
+        let children = store.get_children(root_id).unwrap_or_default();
+        let mut ids = Vec::new();
+        for child in children {
+            let changed = store.transition_if(
+                child.id,
+                &[TaskStatus::Pending, TaskStatus::Queued, TaskStatus::Running, TaskStatus::WaitingUserInput],
+                next.clone(),
+            ).unwrap_or(false);
+            if changed {
+                let event_type = if next == TaskStatus::Cancelled {
+                    EventType::TaskCancelled
+                } else {
+                    EventType::TaskPaused
+                };
+                let _ = bus.send(EventEnvelope::new(event_type, Some(serde_json::json!({
+                    "task_id": child.id, "status": next.as_str(), "root_task_id": root_id
+                }))).with_correlation(child.id));
+            }
+            ids.push(child.id);
+        }
+        let _ = store.clear_lease(root_id);
+        ids
+    };
+    {
+        let mut pending = human_input.write().await;
+        for id in &ids {
+            pending.remove(id);
+        }
+    }
+    {
+        let mut registry = completion.write().await;
+        for id in ids {
+            registry.remove(&id);
+        }
+    }
+    true
+}
+
+/// Spend the worker budget only while it can make progress. The worker's
+/// own deadline still bounds a pending question independently of this wait.
+async fn wait_for_child(
+    notify: &tokio::sync::Notify,
+    human_input: &HumanInputStore,
+    store_path: &Path,
+    root_id: Uuid,
+    child_id: Uuid,
+    budget: std::time::Duration,
+) -> ChildWait {
+    use tokio::time::{sleep, Instant};
+    let mut remaining = budget;
+    let sample = std::time::Duration::from_millis(250);
+    loop {
+        if let Some(stopped) = child_wait_stop_status(store_path, root_id, child_id) {
+            return stopped;
+        }
+        let persisted_wait = || TaskStore::open(store_path).ok()
+            .and_then(|store| store.get(child_id).ok().flatten())
+            .is_some_and(|task| task.status == TaskStatus::WaitingUserInput);
+        let start = Instant::now();
+        let pending = persisted_wait() || human_input.read().await.get(&child_id)
+            .is_some_and(|request| !request.response_tx.is_closed());
+        let delay = if pending { sample } else { sample.min(remaining) };
+        tokio::select! {
+            biased;
+            _ = notify.notified() => return child_wait_stop_status(store_path, root_id, child_id)
+                .unwrap_or(ChildWait::Finished),
+            _ = sleep(delay) => {}
+        }
+        let still_pending = persisted_wait() || human_input.read().await.get(&child_id)
+            .is_some_and(|request| !request.response_tx.is_closed());
+        if !pending && !still_pending {
+            remaining = remaining.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return child_wait_stop_status(store_path, root_id, child_id)
+                    .unwrap_or(ChildWait::TimedOut);
+            }
+        }
+    }
+}
+
 fn child_output_needs_retry(content: &str) -> bool {
     let lower = content.trim().to_lowercase();
     if lower.is_empty() {
@@ -341,7 +465,7 @@ fn build_deterministic_project_fallback_plan(message: &str) -> ExecutionPlan {
     // gets a non-empty deliverables list.  A non-empty list activates:
     //   • compose_orchestrated_child_message(…, deliverables_required=true) → TOOL-first prompt
     //   • per-step deliverable retry on missing files
-    //   • collect_missing_plan_deliverables() final disk check
+    //   • collect_plan_deliverable_checks() final disk check
     let extracted_paths = extract_workspace_paths_from_message(msg);
     let report_like = request_looks_like_report_or_comparison(msg, &extracted_paths);
     let step_deliverables: Option<Vec<String>> = if extracted_paths.is_empty() {
@@ -582,6 +706,37 @@ fn compute_root_status(
     }
 }
 
+fn root_failure_message(
+    any_failed: bool,
+    completed_steps: usize,
+    missing_deliverables: &[String],
+    french: bool,
+) -> String {
+    let mut message = match (french, any_failed) {
+        (true, true) => "La tâche n’a pas abouti. Au moins une étape requise a échoué ou n’a pas été validée.".to_owned(),
+        (false, true) => "The task did not succeed. At least one required step failed or could not be verified.".to_owned(),
+        (true, false) => "La tâche n’a pas fourni de résultat complet exploitable.".to_owned(),
+        (false, false) => "The task did not produce a complete usable result.".to_owned(),
+    };
+    if completed_steps > 0 {
+        let detail = if french {
+            format!("Étapes terminées : {completed_steps}.")
+        } else {
+            format!("Completed steps: {completed_steps}.")
+        };
+        message.push_str("\n\n");
+        message.push_str(&detail);
+    }
+    if !missing_deliverables.is_empty() {
+        message.push_str(if french { "\n\nLivrables requis manquants ou invalides :" } else { "\n\nMissing or invalid required deliverables:" });
+        for path in missing_deliverables {
+            message.push_str("\n- ");
+            message.push_str(path);
+        }
+    }
+    message
+}
+
 fn orchestration_verdict(
     status: &TaskStatus, synthesis: &str, steps: &HashMap<String, String>, verification: &[serde_json::Value],
 ) -> String {
@@ -614,33 +769,6 @@ fn orchestration_verdict(
 fn root_work_failed(children: &[Task], step_states: &std::collections::HashMap<String, String>) -> bool {
     children.iter().any(|task| task.status != TaskStatus::Completed)
         || step_states.values().any(|state| state != "done")
-}
-
-/// Count only worker execution against the coordinator deadline while a decision is pending.
-async fn wait_for_child(store_path: &Path, task: Uuid, notify: &tokio::sync::Notify, mut budget: std::time::Duration) -> bool {
-    let notified = notify.notified();
-    tokio::pin!(notified);
-    loop {
-        let status = TaskStore::open(store_path).ok().and_then(|store| store.get(task).ok().flatten())
-            .map(|task| task.status);
-        if status == Some(TaskStatus::Cancelled) {
-            return false;
-        }
-        let waiting = status == Some(TaskStatus::WaitingUserInput);
-        let poll = std::time::Duration::from_millis(250);
-        let interval = if waiting { poll } else { budget.min(poll) };
-        if tokio::time::timeout(interval, &mut notified).await.is_ok() {
-            return false;
-        }
-        if !waiting {
-            budget = budget.saturating_sub(interval);
-            if budget.is_zero() {
-                let started_waiting = TaskStore::open(store_path).ok().and_then(|store| store.get(task).ok().flatten())
-                    .is_some_and(|task| task.status == TaskStatus::WaitingUserInput);
-                if !started_waiting { return true; }
-            }
-        }
-    }
 }
 
 // Bind explicit copy requests to the operator's paths, never to rewritten paths
@@ -1009,10 +1137,9 @@ fn workspace_deliverable_satisfied(workspace_root: &Path, raw: &str) -> bool {
         return false;
     }
     let norm = deliverable_rel_normalized_dir(&rel);
-    let (Ok(root), Ok(path)) = (workspace_root.canonicalize(), workspace_root.join(&norm).canonicalize()) else {
-        return false;
-    };
-    if !path.starts_with(root) {
+    let Ok(root) = workspace_root.canonicalize() else { return false };
+    let Ok(path) = root.join(&norm).canonicalize() else { return false };
+    if !path.starts_with(&root) {
         return false;
     }
     if deliverable_targets_directory(raw, &rel) {
@@ -1022,23 +1149,40 @@ fn workspace_deliverable_satisfied(workspace_root: &Path, raw: &str) -> bool {
     if !metadata.is_file() || metadata.len() == 0 {
         return false;
     }
-    if path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
-        let Ok(file) = std::fs::File::open(&path) else { return false };
-        // Bound the generic JSON syntax check. Larger outputs require their own verification.
-        if metadata.len() > 8 * 1024 * 1024 {
-            return false;
-        }
-        let Ok(value) = serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file)) else { return false };
-        return value["_akasha_auto_deliverable"] != true;
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(&path) else { return false };
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(prefix) = reader.fill_buf() else { return false };
+    let ext = Path::new(&norm).extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+    if ext.eq_ignore_ascii_case("pdf") {
+        return prefix.starts_with(b"%PDF-");
+    }
+    if ext.eq_ignore_ascii_case("pptx") {
+        return prefix.starts_with(b"PK\x03\x04");
+    }
+    // Older versions created these placeholders when a worker failed. They are
+    // not evidence that the workspace operation produced the requested result.
+    let prefix = String::from_utf8_lossy(prefix);
+    if prefix.starts_with("# Deliverable (auto)\n\n**Root task:**")
+        || prefix.starts_with("# Akasha auto-deliverable ")
+        || prefix.contains(r#""_akasha_auto_deliverable":true"#) && prefix.contains("Placeholder JSON")
+        || prefix.contains(r#""akasha_auto_deliverable":true"#) && prefix.contains("Akasha placeholder")
+    {
+        return false;
+    }
+    if ext.eq_ignore_ascii_case("json") || ext.eq_ignore_ascii_case("ipynb") {
+        if metadata.len() > 8 * 1024 * 1024 { return false; }
+        let Ok(value) = serde_json::from_reader::<_, serde_json::Value>(reader) else { return false };
+        return value["_akasha_auto_deliverable"] != true && value["akasha_auto_deliverable"] != true;
     }
     true
 }
 
-/// Deduplicated missing deliverable paths from the plan (first spelling wins); keys normalized for case-insensitive dedup.
-fn collect_missing_plan_deliverables(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<String> {
+/// Check each distinct declared workspace artifact (first spelling wins).
+fn collect_plan_deliverable_checks(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<(String, bool)> {
     use std::collections::HashSet;
     let mut seen_keys = HashSet::new();
-    let mut missing = Vec::new();
+    let mut checks = Vec::new();
     for step in &plan.steps {
         let Some(deliverables) = step.deliverables.as_ref() else {
             continue;
@@ -1049,23 +1193,40 @@ fn collect_missing_plan_deliverables(plan: &ExecutionPlan, workspace_root: &Path
                 continue;
             }
             let rel = deliverable_workspace_rel(raw);
-            if !deliverable_rel_is_safe(&rel) {
-                missing.push(raw.to_string());
-                continue;
-            }
-            let key = deliverable_rel_normalized_dir(&rel).to_lowercase();
-            if key.is_empty() {
-                continue;
-            }
-            if !seen_keys.insert(key) {
-                continue;
-            }
-            if !workspace_deliverable_satisfied(workspace_root, raw) {
-                missing.push(raw.to_string());
+            let logical_path = deliverable_rel_normalized_dir(&rel);
+            let logical_path = if cfg!(windows) { logical_path.to_lowercase() } else { logical_path };
+            if seen_keys.insert((logical_path, deliverable_targets_directory(raw, &rel))) {
+                checks.push((raw.to_string(), workspace_deliverable_satisfied(workspace_root, raw)));
             }
         }
     }
-    missing
+    checks
+}
+
+fn append_present_deliverables(message: &mut String, checks: &[(String, bool)], french: bool) {
+    if checks.iter().any(|(_, present)| *present) {
+        message.push_str(if french { "\n\nFichiers ou dossiers présents sur disque :" } else { "\n\nFiles or directories present on disk:" });
+        for (path, present) in checks {
+            if *present {
+                message.push_str("\n- ");
+                message.push_str(path);
+            }
+        }
+    }
+}
+
+fn artifact_observations(checks: &[(String, bool)]) -> Vec<serde_json::Value> {
+    checks.iter().map(|(path, present)| serde_json::json!({
+        "name": "workspace_artifact",
+        "path": path,
+        "status": if *present { "present" } else { "missing_or_invalid" }
+    })).collect()
+}
+
+fn collect_missing_safe_deliverables(plan: &ExecutionPlan, workspace_root: &Path) -> Vec<String> {
+    collect_plan_deliverable_checks(plan, workspace_root).into_iter()
+        .filter_map(|(path, present)| (!present && deliverable_rel_is_safe(&deliverable_workspace_rel(&path))).then_some(path))
+        .collect()
 }
 
 /// Decompose a user request into one or more subtasks via LLM. Falls back to single "conversation" on error, timeout or empty.
@@ -1352,6 +1513,7 @@ pub struct Orchestrator {
     progress: ProgressCache,
     llm_router: Arc<akasha_llm::LLMRouter>,
     task_completion: TaskCompletionRegistry,
+    human_input: HumanInputStore,
     long_term_client: Option<LongTermMemoryClient>,
     short_term: Option<Arc<ShortTermStore>>,
 }
@@ -1366,6 +1528,7 @@ impl Orchestrator {
         progress: ProgressCache,
         llm_router: Arc<akasha_llm::LLMRouter>,
         task_completion: TaskCompletionRegistry,
+        human_input: HumanInputStore,
         long_term_client: Option<LongTermMemoryClient>,
         short_term: Option<Arc<ShortTermStore>>,
     ) -> Self {
@@ -1378,6 +1541,7 @@ impl Orchestrator {
             progress,
             llm_router,
             task_completion,
+            human_input,
             long_term_client,
             short_term,
         }
@@ -1396,6 +1560,7 @@ impl Orchestrator {
             let progress = self.progress.clone();
             let llm_router = self.llm_router.clone();
             let task_completion = self.task_completion.clone();
+            let human_input = self.human_input.clone();
             let long_term_client = self.long_term_client.clone();
             let short_term = self.short_term.clone();
             let root_task_id = task.task_id;
@@ -1418,6 +1583,7 @@ impl Orchestrator {
                     progress,
                     llm_router,
                     task_completion,
+                    human_input,
                     long_term_client,
                     short_term,
                     execution_mode,
@@ -1445,6 +1611,7 @@ async fn process_root_task(
     progress: ProgressCache,
     llm_router: Arc<akasha_llm::LLMRouter>,
     task_completion: TaskCompletionRegistry,
+    human_input: HumanInputStore,
     long_term_client: Option<LongTermMemoryClient>,
     short_term: Option<Arc<ShortTermStore>>,
     execution_mode: Option<ExecutionMode>,
@@ -1518,6 +1685,9 @@ async fn process_root_task(
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
                     if let Ok(s) = TaskStore::open(&lease_store_path) {
+                        if !s.get(root_task_id).ok().flatten().is_some_and(|root| orchestration_is_active(&root.status)) {
+                            break;
+                        }
                         let _ = s.upsert_lease(root_task_id, "orchestrator", 90);
                     }
                 }
@@ -1960,6 +2130,12 @@ async fn process_root_task(
     let aggregate_scope=crate::privacy::task_scope(store_path,root_task_id);
     tokio::spawn(akasha_core::privacy::scoped(aggregate_scope,async move {
         let _active_execution = _active_execution;
+        let stop_if_needed = || stop_orchestration_if_needed(
+            &store_path_buf, root_task_id, &human_input, &task_completion, &bus,
+        );
+        if stop_if_needed().await {
+            return;
+        }
         let workspace_root = store_path_buf
             .parent()
             .map(Path::to_path_buf)
@@ -1996,17 +2172,18 @@ async fn process_root_task(
         let mut first_child_spawned = false;
         let mut recovery_used = false;
         let mut cumulative_problem_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut child_was_stopped = false;
         let root_studio_project_id: Option<String> = TaskStore::open(&store_path_buf)
             .ok()
             .and_then(|st| st.get(root_task_id).ok().flatten())
             .and_then(|t| t.studio_project_id.clone());
-        let stop_requested = || TaskStore::open(&store_path_buf).ok()
-            .and_then(|store| store.get(root_task_id).ok().flatten())
-            .is_some_and(|task| task.status == TaskStatus::Cancelled);
         for (wave_idx, wave) in waves.iter().enumerate() {
-            if stop_requested() { break; }
+            if stop_if_needed().await { return; }
             let mut batch: Vec<(Uuid, Arc<tokio::sync::Notify>, String, Vec<String>)> = Vec::new();
             for &idx in wave {
+                if stop_if_needed().await {
+                    return;
+                }
                 let step = match plan_spawn.steps.get(idx) {
                     Some(s) => s,
                     None => continue,
@@ -2053,25 +2230,6 @@ async fn process_root_task(
                         );
                     }
                 }
-                sub_message = format!(
-                    r#"{base}
-
-## Ordre obligatoire (étape `{step_id}`)
-
-1. **Lire** le plan partagé : `read_file workspace:/{plan_rel}` — voir le contexte global et votre section **Fait (agent)** / **Reste (agent)** sous `### {step_id}`.
-2. **Mettre à jour le fichier de trace** :
-   - a. Modifier les sections **Fait (agent)** et **Reste (agent)** (ce qui est fait, ce qu'il reste).
-   - b. Réécrire avec `write_file workspace:/{plan_rel} <contenu complet>`.
-   - (`edit_file workspace:/{plan_rel}` et `search_replace workspace:/{plan_rel}` sont également acceptés — les chemins `workspace:/` sont résolus vers le disque.)
-3. **Créer ou mettre à jour chaque livrable** listé ci-dessous avec `write_file`, `edit_file`, ou `search_replace` aux chemins exacts indiqués.
-
-L'orchestrateur ne marque cette étape **terminée (done)** que si **tous** les livrables de l'étape existent sur disque à la fin. Sinon l'étape est marquée **échec** même si vous avez répondu en texte.
-
-Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file workspace:/{plan_rel}` pour mettre à jour le fichier de trace."#,
-                    base = sub_message,
-                    step_id = step.step_id,
-                    plan_rel = plan_trace_rel
-                );
                 let agent_type = step.agent_type.as_str();
                 let shared = plan_spawn.shared_context_markdown(&user_message, step);
                 let deliverables_required = step
@@ -2110,7 +2268,7 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                 // Open TaskStore in a short scope so it is dropped before any .await.
                 {
                     let Ok(store) = TaskStore::open(&store_path_buf) else { continue };
-                    if store.insert(&task).is_err() {
+                    if !store.insert_child_if_parent_running(&task).unwrap_or(false) {
                         continue;
                     }
                     let at = Utc::now().to_rfc3339();
@@ -2210,6 +2368,9 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                 .await;
                 let notify = Arc::new(tokio::sync::Notify::new());
                 task_completion.write().await.insert(child_id, notify.clone());
+                if stop_if_needed().await {
+                    return;
+                }
                 if conversation_tx_aggregator
                     .send(OrchestratorTask {
                         task_id: child_id,
@@ -2252,28 +2413,27 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                     let n = n.clone();
                     let cid = *cid;
                     let sid = sid.clone();
-                    let path = &store_path_buf;
+                    let human_input = &human_input;
+                    let store_path = &store_path_buf;
                     async move {
-                        let timed_out = wait_for_child(path, cid, &n, per_child_timeout).await;
-                        (cid, sid, timed_out)
+                        let waited = wait_for_child(&n, human_input, store_path, root_task_id, cid, per_child_timeout).await;
+                        (cid, sid, waited)
                     }
                 })
                 .collect();
-            let timeout_results = join_all(futs).await;
-            if stop_requested() { break; }
-            let timeout_by_child: std::collections::HashMap<Uuid, bool> = timeout_results
+            let wait_results = join_all(futs).await;
+            if stop_if_needed().await {
+                return;
+            }
+            let wait_by_child: std::collections::HashMap<Uuid, ChildWait> = wait_results
                 .into_iter()
-                .map(|(cid, _sid, timed_out)| (cid, timed_out))
+                .map(|(cid, _sid, waited)| (cid, waited))
                 .collect();
             // Pre-collect child failed statuses in a synchronous scope before any further .await.
-            let child_failed: std::collections::HashMap<Uuid, bool> = {
+            let child_status: std::collections::HashMap<Uuid, TaskStatus> = {
                 match TaskStore::open(&store_path_buf) {
-                    Ok(s) => batch.iter().map(|(cid, _, _, _)| {
-                        let failed = matches!(
-                            s.get(*cid).ok().flatten().map(|t| t.status),
-                            Some(TaskStatus::Failed | TaskStatus::Interrupted | TaskStatus::Cancelled)
-                        );
-                        (*cid, failed)
+                    Ok(s) => batch.iter().filter_map(|(cid, _, _, _)| {
+                        s.get(*cid).ok().flatten().map(|task| (*cid, task.status))
                     }).collect(),
                     Err(_) => std::collections::HashMap::new(),
                 }
@@ -2310,13 +2470,13 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                     .and_then(|outcome| outcome["verification"].as_array().map(|checks|
                         checks.iter().any(|check| check["kind"] == "verified_copy" && check["status"] == "passed")))
                     .unwrap_or(false);
-                let mut failed = child_failed.get(&child_id).copied().unwrap_or(false) || (is_copy && !copy_verified);
-                let mut timed_out = timeout_by_child.get(&child_id).copied().unwrap_or(false);
-                if timed_out {
-                    failed = true;
-                }
-                let needs_quality_retry = !is_copy && !read_bindings.contains_key(&sid)
-                    && (timed_out || child_output_needs_retry(&content));
+                let mut stopped = wait_by_child.get(&child_id) == Some(&ChildWait::ChildStopped)
+                    || child_status.get(&child_id).is_some_and(operator_stopped_child);
+                child_was_stopped |= stopped;
+                let mut timed_out = wait_by_child.get(&child_id) == Some(&ChildWait::TimedOut);
+                let mut failed = timed_out || stopped || (is_copy && !copy_verified)
+                    || matches!(child_status.get(&child_id), Some(TaskStatus::Failed | TaskStatus::Interrupted));
+                let needs_quality_retry = !stopped && !is_copy && !read_bindings.contains_key(&sid) && (timed_out || child_output_needs_retry(&content));
                 if needs_quality_retry {
                     if let Some(step) = step_ref {
                         let retry_agent_type = step.agent_type.clone();
@@ -2348,12 +2508,15 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                         };
                         let retry_inserted = {
                             TaskStore::open(&store_path_buf)
-                                .map(|s| s.insert(&retry_task).is_ok())
+                                .and_then(|s| s.insert_child_if_parent_running(&retry_task))
                                 .unwrap_or(false)
                         };
                         if retry_inserted {
                             let notify_retry = Arc::new(tokio::sync::Notify::new());
                             task_completion.write().await.insert(retry_id, notify_retry.clone());
+                            if stop_if_needed().await {
+                                return;
+                            }
                             let _ = conversation_tx_aggregator
                                 .send(OrchestratorTask {
                                     task_id: retry_id,
@@ -2365,7 +2528,14 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                                     incognito: false,
                                 })
                                 .await;
-                            let retry_timed_out = wait_for_child(&store_path_buf, retry_id, &notify_retry, per_child_retry_timeout).await;
+                            let retry_wait = wait_for_child(
+                                &notify_retry, &human_input, &store_path_buf, root_task_id, retry_id, per_child_retry_timeout,
+                            ).await;
+                            if stop_if_needed().await {
+                                return;
+                            }
+                            stopped |= retry_wait == ChildWait::ChildStopped;
+                            child_was_stopped |= stopped;
                             task_completion.write().await.remove(&retry_id);
                             let retry_content = {
                                 let g = progress.read().await;
@@ -2379,7 +2549,7 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                             if !retry_content.trim().is_empty() {
                                 content = retry_content;
                             }
-                            if !retry_timed_out && !child_output_needs_retry(&content) {
+                            if retry_wait == ChildWait::Finished && !child_output_needs_retry(&content) {
                                 timed_out = false;
                                 failed = false;
                             }
@@ -2394,8 +2564,8 @@ Shared trace file: `workspace:/{plan_rel}` — toujours utiliser `write_file wor
                 // didn't time out, give the agent a second targeted attempt to create
                 // the required files before declaring the step failed.
                 // This allows downstream dependent steps to work with real files
-                // rather than end-of-pipeline stubs.
-                let missing_after_retry: Vec<String> = if !is_copy && !missing_deliverables.is_empty() && !timed_out {
+                // before final verification.
+                let missing_after_retry: Vec<String> = if !missing_deliverables.is_empty() && !timed_out && !stopped {
                     let retry_agent_type = step_ref
                         .map(|s| s.agent_type.clone())
                         .unwrap_or_else(|| "conversation".to_string());
@@ -2434,12 +2604,15 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                     };
                     let retry_inserted = {
                         TaskStore::open(&store_path_buf)
-                            .map(|s| s.insert(&retry_task).is_ok())
+                            .and_then(|s| s.insert_child_if_parent_running(&retry_task))
                             .unwrap_or(false)
                     };
                     if retry_inserted {
                         let notify_retry = Arc::new(tokio::sync::Notify::new());
                         task_completion.write().await.insert(retry_id, notify_retry.clone());
+                        if stop_if_needed().await {
+                            return;
+                        }
                         let _ = conversation_tx_aggregator
                             .send(OrchestratorTask {
                                 task_id: retry_id,
@@ -2451,7 +2624,13 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                                 incognito: false,
                             })
                             .await;
-                        let _ = wait_for_child(&store_path_buf, retry_id, &notify_retry, retry_timeout).await;
+                        let retry_wait = wait_for_child(
+                            &notify_retry, &human_input, &store_path_buf, root_task_id, retry_id, retry_timeout,
+                        ).await;
+                        if stop_if_needed().await {
+                            return;
+                        }
+                        child_was_stopped |= retry_wait == ChildWait::ChildStopped;
                         task_completion.write().await.remove(&retry_id);
                         if let Ok(s) = TaskStore::open(&store_path_buf) {
                             settle_child_wait(&s, retry_id);
@@ -2549,6 +2728,7 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
             cumulative_problem_sids.extend(problematic_this_wave.iter().cloned());
 
             if copy_bindings.is_empty() && !recovery_used
+                && !child_was_stopped
                 && !problematic_this_wave.is_empty()
                 && wave_idx + 1 < waves.len()
             {
@@ -2617,7 +2797,7 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                         studio_project_id: root_studio_project_id.clone(),
                     };
                     let recovery_ok = TaskStore::open(&store_path_buf)
-                        .map(|s| s.insert(&recovery_task).is_ok())
+                        .and_then(|s| s.insert_child_if_parent_running(&recovery_task))
                         .unwrap_or(false);
                     if recovery_ok {
                         let notify_r = Arc::new(tokio::sync::Notify::new());
@@ -2625,6 +2805,9 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                             .write()
                             .await
                             .insert(recovery_id, notify_r.clone());
+                        if stop_if_needed().await {
+                            return;
+                        }
                         let _ = conversation_tx_aggregator
                             .send(OrchestratorTask {
                                 task_id: recovery_id,
@@ -2636,8 +2819,13 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                                 incognito: false,
                             })
                             .await;
-                        let _ =
-                            wait_for_child(&store_path_buf, recovery_id, &notify_r, per_child_timeout).await;
+                        let recovery_wait = wait_for_child(
+                            &notify_r, &human_input, &store_path_buf, root_task_id, recovery_id, per_child_timeout,
+                        ).await;
+                        if stop_if_needed().await {
+                            return;
+                        }
+                        child_was_stopped |= recovery_wait == ChildWait::ChildStopped;
                         task_completion.write().await.remove(&recovery_id);
                         let recovery_text = {
                             let g = progress.read().await;
@@ -2655,80 +2843,91 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                 }
             }
         }
-        if stop_requested() {
-            if let Ok(store) = TaskStore::open(&store_path_buf) { let _ = store.clear_lease(root_task_id); }
-            let _ = lease_stop_tx.send(());
-            return;
-        }
-        let missing_deliverables = collect_missing_plan_deliverables(&plan_spawn, &workspace_root);
-        if copy_bindings.is_empty() && !missing_deliverables.is_empty() {
-            const REMEDIATION_ROUNDS: usize = 2;
-            for _round in 0..REMEDIATION_ROUNDS {
-                if missing_deliverables.is_empty() {
-                    break;
-                }
-                let remediation_body = format!(
-                    r#"Fix missing orchestrated deliverables. These paths are still ABSENT on disk (create each now):
+        const REMEDIATION_ROUNDS: usize = 2;
+        for _round in 0..REMEDIATION_ROUNDS {
+            if stop_if_needed().await {
+                return;
+            }
+            if child_was_stopped || !copy_bindings.is_empty() {
+                break;
+            }
+            let missing_deliverables = collect_missing_safe_deliverables(&plan_spawn, &workspace_root);
+            if missing_deliverables.is_empty() {
+                break;
+            }
+            let remediation_body = format!(
+                r#"Fix missing orchestrated deliverables. These paths are absent or invalid. Repair only these paths:
 
 {}
 
-You MUST use TOOL: write_file once per missing path with the EXACT prefix shown (e.g. workspace:/folder/file.md). Use multiple write_file calls in this turn. Create real, substantive content (not a single-line stub). For .ipynb output valid JSON notebook text. For paths ending in .pdf or .pptx, write_file to that exact path using UTF-8 text (placeholder is OK; file must exist). For paths ending with / (directory deliverables), create the directory tree (e.g. TOOL: run_command with mkdir) then optionally add a marker file inside.
+You MUST use TOOL: write_file once per missing path with the EXACT prefix shown (e.g. workspace:/folder/file.md). When issuing a multiline write, end the turn after the tool calls so prose is not appended to the file. Produce substantive content that matches the original request. For .ipynb output valid JSON notebook text. Use an appropriate generator for binary formats. If that generator is unavailable, leave the file missing and explain the blocker. For paths ending with / (directory deliverables), create the directory tree (e.g. TOOL: run_command with mkdir) then optionally add a marker file inside.
 
 Do not only describe the files — execute the tools."#,
-                    missing_deliverables
-                        .iter()
-                        .map(|d| format!("- {}", d))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                );
-                let remediation_shared = format!(
-                    "## Orchestrator remediation\n\n- root_task_id: `{}`\n- Create every listed path under the task workspace; this run uses the same disk checks as normal subtasks.\n",
-                    root_task_id
-                );
-                let remediation_message = compose_orchestrated_child_message(
-                    "code",
-                    &remediation_body,
-                    &remediation_shared,
-                    true,
-                );
-                let remediation_id = Uuid::new_v4();
-                let remediation_task = Task {
-                    id: remediation_id,
-                    parent_task_id: Some(root_task_id),
-                    status: TaskStatus::Pending,
-                    assigned_agent: "code".to_string(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                    initial_message: Some(remediation_message.chars().take(500).collect()),
-                    studio_project_id: root_studio_project_id.clone(),
-                };
-                let remediation_ok = TaskStore::open(&store_path_buf)
-                    .map(|s| s.insert(&remediation_task).is_ok())
-                    .unwrap_or(false);
-                if remediation_ok {
-                    let notify_r = Arc::new(tokio::sync::Notify::new());
-                    task_completion
-                        .write()
-                        .await
-                        .insert(remediation_id, notify_r.clone());
-                    let _ = conversation_tx_aggregator
-                        .send(OrchestratorTask {
-                            task_id: remediation_id,
-                            message: remediation_message,
-                            session_id: session_id_aggregator.clone(),
-                            image_data_urls: None,
-                            execution_mode: None,
-                            preferred_task_type: None,
-                            incognito: false,
-                        })
-                        .await;
-                    let _ = wait_for_child(&store_path_buf, remediation_id, &notify_r, per_child_timeout).await;
-                    task_completion.write().await.remove(&remediation_id);
-                    if let Ok(s) = TaskStore::open(&store_path_buf) {
-                        settle_child_wait(&s, remediation_id);
-                    }
+                missing_deliverables
+                    .iter()
+                    .map(|d| format!("- {}", d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let remediation_shared = format!(
+                "## Orchestrator remediation\n\n- root_task_id: `{}`\n- Create every listed path under the task workspace; this run uses the same disk checks as normal subtasks.\n\n## Original request\n{}\n",
+                root_task_id, user_message
+            );
+            let remediation_message = compose_orchestrated_child_message(
+                "code",
+                &remediation_body,
+                &remediation_shared,
+                true,
+            );
+            let remediation_id = Uuid::new_v4();
+            let remediation_task = Task {
+                id: remediation_id,
+                parent_task_id: Some(root_task_id),
+                status: TaskStatus::Pending,
+                assigned_agent: "code".to_string(),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+                initial_message: Some(remediation_message.chars().take(500).collect()),
+                studio_project_id: root_studio_project_id.clone(),
+            };
+            let remediation_ok = TaskStore::open(&store_path_buf)
+                .and_then(|s| s.insert_child_if_parent_running(&remediation_task))
+                .unwrap_or(false);
+            if remediation_ok {
+                let notify_r = Arc::new(tokio::sync::Notify::new());
+                task_completion
+                    .write()
+                    .await
+                    .insert(remediation_id, notify_r.clone());
+                if stop_if_needed().await {
+                    return;
+                }
+                let _ = conversation_tx_aggregator
+                    .send(OrchestratorTask {
+                        task_id: remediation_id,
+                        message: remediation_message,
+                        session_id: session_id_aggregator.clone(),
+                        image_data_urls: None,
+                        execution_mode: None,
+                        preferred_task_type: None,
+                        incognito: false,
+                    })
+                    .await;
+                let remediation_wait = wait_for_child(
+                    &notify_r, &human_input, &store_path_buf, root_task_id, remediation_id, per_child_timeout,
+                ).await;
+                if stop_if_needed().await {
+                    return;
+                }
+                child_was_stopped |= remediation_wait == ChildWait::ChildStopped;
+                task_completion.write().await.remove(&remediation_id);
+                if let Ok(s) = TaskStore::open(&store_path_buf) {
+                    settle_child_wait(&s, remediation_id);
                 }
             }
+        }
+        if stop_if_needed().await {
+            return;
         }
         // Collect final child statuses in a synchronous scope before the await-heavy aggregation.
         // TaskStore wraps rusqlite::Connection which must not be held across .await points.
@@ -2744,11 +2943,38 @@ Do not only describe the files — execute the tools."#,
             if children.is_empty() {
                 return;
             }
-            let all_done = children.iter().all(|t| matches!(t.status,
-                TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted));
+            let all_done = children.iter().all(|t|
+                matches!(t.status, TaskStatus::Completed | TaskStatus::Failed)
+                    || operator_stopped_child(&t.status)
+            );
             if !all_done {
                 // Persist timeout truth while preserving a concurrent operator stop.
-                let (status,outcome) = match store.finalize_outcome(root_task_id,TaskStatus::Failed,serde_json::json!({"schema_version":1,"termination_reason":"timeout","result":if children.iter().any(|child|child.status==TaskStatus::Completed){"partial"}else{"failed"},"reason":"Subtasks did not reach a terminal result before timeout","acceptance_verified":false,"verification":[],"subtasks":children.iter().map(|child|serde_json::json!({"task_id":child.id,"status":child.status})).collect::<Vec<_>>()})) {
+                let checks = collect_plan_deliverable_checks(&plan_spawn, &workspace_root);
+                let missing: Vec<_> = checks.iter().filter(|(_, present)| !present)
+                    .map(|(path, _)| path.clone()).collect();
+                let completed = step_states.values().filter(|state| state.as_str() == "done").count();
+                let french = matches!(crate::api::studio_verify_detect_user_language(&user_message), crate::api::StudioVerifyUserLanguage::French);
+                let mut response = if french {
+                    "Le délai d’exécution d’au moins un sous-agent a expiré.\n\n".to_string()
+                } else {
+                    "At least one sub-agent exceeded its execution deadline.\n\n".to_string()
+                };
+                response.push_str(&root_failure_message(true, completed, &missing, french));
+                append_present_deliverables(&mut response, &checks, french);
+                let partial = completed > 0 || checks.iter().any(|(_, present)| *present);
+                let proposed = serde_json::json!({
+                    "schema_version": 1,
+                    "termination_reason": "timeout",
+                    "result": if partial { "partial" } else { "failed" },
+                    "response": response,
+                    "reason": response.chars().take(2_000).collect::<String>(),
+                    "acceptance_verified": false,
+                    "verification": artifact_observations(&checks),
+                    "subtasks": children.iter().map(|child| serde_json::json!({
+                        "task_id": child.id, "status": child.status
+                    })).collect::<Vec<_>>()
+                });
+                let (status,outcome) = match store.finalize_outcome(root_task_id, TaskStatus::Failed, proposed) {
                     Ok(value)=>value,Err(error)=>{tracing::error!(%root_task_id,%error,"Cannot persist orchestration timeout");let _=store.clear_lease(root_task_id);let _=lease_stop_tx.send(());return;}
                 };
                 let _=store.clear_lease(root_task_id);
@@ -2981,12 +3207,15 @@ Formatting rules (Markdown):
             // Open store in a short scope so it is dropped before the awaits below.
             let refinement_inserted = {
                 TaskStore::open(&store_path_buf)
-                    .map(|s| s.insert(&refinement_task).is_ok())
+                    .and_then(|s| s.insert_child_if_parent_running(&refinement_task))
                     .unwrap_or(false)
             };
             if refinement_inserted {
                 let notify_refinement = Arc::new(tokio::sync::Notify::new());
                 task_completion.write().await.insert(refinement_child_id, notify_refinement.clone());
+                if stop_if_needed().await {
+                    return;
+                }
                 let _ = conversation_tx_aggregator
                     .send(OrchestratorTask {
                         task_id: refinement_child_id,
@@ -2998,9 +3227,14 @@ Formatting rules (Markdown):
                         incognito: false,
                     })
                     .await;
-                if !wait_for_child(&store_path_buf, refinement_child_id, &notify_refinement, per_child_timeout).await
-                {
-                    task_completion.write().await.remove(&refinement_child_id);
+                let refinement_wait = wait_for_child(
+                    &notify_refinement, &human_input, &store_path_buf, root_task_id, refinement_child_id, per_child_timeout,
+                ).await;
+                if stop_if_needed().await {
+                    return;
+                }
+                task_completion.write().await.remove(&refinement_child_id);
+                if refinement_wait == ChildWait::Finished {
                     let refinement_content = {
                         let g = progress.read().await;
                         g.get(&refinement_child_id)
@@ -3015,6 +3249,9 @@ Formatting rules (Markdown):
                     settle_child_wait(&s, refinement_child_id);
                 }
             }
+        }
+        if stop_if_needed().await {
+            return;
         }
         emit_orchestration_state(&bus, root_task_id, OrchestrationState::Evaluating, None);
         // Auto QA gate: prevent publishing clearly incomplete output.
@@ -3070,8 +3307,8 @@ Formatting rules (Markdown):
         let copies = plan_spawn.steps.iter().filter(|step| copy_bindings.contains_key(&step.step_id))
             .flat_map(|step| step.deliverables.iter().flatten().map(move |path| (path, &step.step_id)))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let missing_deliverables = collect_missing_plan_deliverables(&plan_spawn, &workspace_root)
-            .into_iter().filter(|path| !copies.contains_key(path)).collect::<Vec<_>>();
+        let missing_deliverables = collect_plan_deliverable_checks(&plan_spawn, &workspace_root)
+            .into_iter().filter_map(|(path, present)| (!present && !copies.contains_key(&path)).then_some(path)).collect::<Vec<_>>();
         let incomplete_copy = copies.values().any(|id| step_states.get(*id).is_none_or(|status| status != "done"));
         let any_failed = root_work_failed(&children, &step_states);
         let proposed = compute_root_status(any_failed, incomplete_copy || !missing_deliverables.is_empty(),
@@ -3176,7 +3413,10 @@ Formatting rules (Markdown):
                 "qa_gate_failed": !qa_pass,
             })),
         );
-        let summary_preview: String = display_message.chars().take(300).collect();
+        let summary_preview: String = outcome.get("response")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .chars().take(300).collect();
         let sid_merge = session_id_aggregator.clone();
         let plan_id_merge = root_plan_id.clone();
         if let Ok(st) = session_state::merge(&data_dir_buf, &sid_merge, |s| {
@@ -3211,7 +3451,7 @@ Formatting rules (Markdown):
         // Persist user-visible exchange for session reload (sub-agent turns skip short_term in run_message_via_llm).
         if let Some(ref st) = short_term_aggregator {
             let u = user_message.trim().to_string();
-            let a = display_message.trim().to_string();
+            let a = outcome["response"].as_str().unwrap_or_default().trim().to_string();
             if !u.is_empty() && !a.is_empty() {
                 st.append(&session_id_aggregator, "user", u).await;
                 st.append(&session_id_aggregator, "assistant", a).await;
@@ -3277,8 +3517,197 @@ mod tests {
     use akasha_store::TaskStatus;
     use uuid::Uuid;
 
+    fn wait_fixture() -> (tempfile::TempDir, std::path::PathBuf, Uuid, akasha_store::Task) {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("tasks.db");
+        let store = akasha_store::TaskStore::open(&db_path).unwrap();
+        let root = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let parent = akasha_store::Task {
+            id: root,
+            parent_task_id: None,
+            status: TaskStatus::Running,
+            assigned_agent: "orchestrator".into(),
+            created_at: now,
+            updated_at: now,
+            initial_message: None,
+            studio_project_id: None,
+        };
+        store.insert(&parent).unwrap();
+        let child = akasha_store::Task {
+            id: Uuid::new_v4(),
+            parent_task_id: Some(root),
+            assigned_agent: "conversation".into(),
+            ..parent
+        };
+        assert!(store.insert_child_if_parent_running(&child).unwrap());
+        (temp, db_path, root, child)
+    }
+
+    #[tokio::test]
+    async fn live_child_question_outlasts_work_budget_and_completion_still_wakes_parent() {
+        use std::time::Duration;
+        let (_temp, db_path, root, child) = wait_fixture();
+        let child = child.id;
+        let waiting = crate::api::new_human_input_store();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        waiting.write().await.insert(child, crate::api::PendingHumanInput {
+            round_limit_expires_at: None,
+            request_id: Some("continue".into()),
+            question: "Continue?".into(),
+            context: String::new(),
+            choices: None,
+            response_tx,
+        });
+        let notify = tokio::sync::Notify::new();
+        let mut waiting_for_child = std::pin::pin!(super::wait_for_child(
+            &notify, &waiting, &db_path, root, child, Duration::from_millis(20),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(300), &mut waiting_for_child).await.is_err());
+        waiting.write().await.remove(&child).unwrap().response_tx.send("Continue".into()).unwrap();
+        assert_eq!(response_rx.await.unwrap(), "Continue");
+        notify.notify_one();
+        assert_eq!(waiting_for_child.await, super::ChildWait::Finished);
+    }
+
+    #[tokio::test]
+    async fn abandoned_child_question_does_not_suspend_timeout() {
+        use std::time::Duration;
+        let (_temp, db_path, root, child) = wait_fixture();
+        let child = child.id;
+        let waiting = crate::api::new_human_input_store();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        drop(response_rx);
+        waiting.write().await.insert(child, crate::api::PendingHumanInput {
+            round_limit_expires_at: None,
+            request_id: None,
+            question: "Expired".into(),
+            context: String::new(),
+            choices: None,
+            response_tx,
+        });
+        let notify = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(Duration::from_secs(2), super::wait_for_child(
+            &notify, &waiting, &db_path, root, child, Duration::from_millis(20),
+        )).await.unwrap();
+        assert_eq!(result, super::ChildWait::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn cancelled_root_stops_live_wait_and_rejects_new_child_registration() {
+        use std::{sync::Arc, time::Duration};
+
+        let (_temp, db_path, root, child) = wait_fixture();
+        let waiting = crate::api::new_human_input_store();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        waiting.write().await.insert(child.id, crate::api::PendingHumanInput {
+            round_limit_expires_at: None,
+            request_id: None,
+            question: "Parent is about to be cancelled".into(),
+            context: String::new(),
+            choices: None,
+            response_tx,
+        });
+        let bus = std::sync::Arc::new(tokio::sync::broadcast::channel(16).0);
+        let registry: crate::api::TaskCompletionRegistry = Default::default();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        registry.write().await.insert(child.id, notify.clone());
+        let mut waiting_for_child = std::pin::pin!(super::wait_for_child(
+            &notify, &waiting, &db_path, root, child.id, Duration::from_secs(60),
+        ));
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut waiting_for_child).await.is_err());
+        {
+            let store = akasha_store::TaskStore::open(&db_path).unwrap();
+            assert!(store.transition_if(root, &[TaskStatus::Running], TaskStatus::Cancelled).unwrap());
+            let next_child = akasha_store::Task { id: Uuid::new_v4(), ..child.clone() };
+            assert!(!store.insert_child_if_parent_running(&next_child).unwrap());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), waiting_for_child).await.unwrap();
+        assert_eq!(result, super::ChildWait::RootStopped);
+        assert!(super::stop_orchestration_if_needed(&db_path, root, &waiting, &registry, &bus).await);
+        assert!(registry.read().await.is_empty());
+        assert!(response_rx.await.is_err());
+        let store = akasha_store::TaskStore::open(&db_path).unwrap();
+        assert_eq!(store.get(child.id).unwrap().unwrap().status, TaskStatus::Cancelled);
+        assert_eq!(store.get_children(root).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_child_leaves_its_sibling_and_parent_running() {
+        use std::time::Duration;
+
+        let (_temp, db_path, root, child) = wait_fixture();
+        let sibling = akasha_store::Task { id: Uuid::new_v4(), ..child.clone() };
+        {
+            let store = akasha_store::TaskStore::open(&db_path).unwrap();
+            assert!(store.insert_child_if_parent_running(&sibling).unwrap());
+            assert!(store.transition_if(child.id, &[TaskStatus::Running], TaskStatus::Cancelled).unwrap());
+        }
+        let waiting = crate::api::new_human_input_store();
+        let notify = tokio::sync::Notify::new();
+        let result = tokio::time::timeout(Duration::from_secs(2), super::wait_for_child(
+            &notify, &waiting, &db_path, root, child.id, Duration::from_secs(60),
+        )).await.unwrap();
+        assert_eq!(result, super::ChildWait::ChildStopped);
+        let bus = std::sync::Arc::new(tokio::sync::broadcast::channel(16).0);
+        let registry: crate::api::TaskCompletionRegistry = Default::default();
+        assert!(!super::stop_orchestration_if_needed(&db_path, root, &waiting, &registry, &bus).await);
+        let store = akasha_store::TaskStore::open(&db_path).unwrap();
+        assert_eq!(store.get(sibling.id).unwrap().unwrap().status, TaskStatus::Running);
+        assert_eq!(store.get(root).unwrap().unwrap().status, TaskStatus::Running);
+    }
+
     fn step(agent: &str, msg: &str) -> Subtask {
         (agent.to_string(), msg.to_string())
+    }
+
+    #[test]
+    fn final_checks_keep_valid_partial_artifacts_and_reject_invalid_ones() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("report.txt"), "valid report").unwrap();
+        std::fs::write(workspace.path().join("detail.json"), "not JSON").unwrap();
+        std::fs::write(workspace.path().join("fake.pdf"), "Text stub").unwrap();
+        std::fs::write(workspace.path().join("fake.pptx"), "Text stub").unwrap();
+        std::fs::write(workspace.path().join("stub.json"),
+            r#"{"_akasha_auto_deliverable":true,"note":"Placeholder JSON"}"#).unwrap();
+        for path in ["fake.pdf", "fake.pptx", "stub.json"] {
+            assert!(!super::workspace_deliverable_satisfied(workspace.path(), path), "{path}");
+        }
+        let mut plan = build_deterministic_project_fallback_plan("Build a project");
+        for step in &mut plan.steps {
+            step.deliverables = None;
+        }
+        plan.steps[0].deliverables = Some(vec![
+            "workspace:/report.txt".into(),
+            "workspace:/detail.json".into(),
+            "workspace:/missing.txt".into(),
+            "workspace:/../outside.txt".into(),
+        ]);
+        assert_eq!(super::collect_plan_deliverable_checks(&plan, workspace.path()), [
+            ("workspace:/report.txt".into(), true),
+            ("workspace:/detail.json".into(), false),
+            ("workspace:/missing.txt".into(), false),
+            ("workspace:/../outside.txt".into(), false),
+        ]);
+        let checks = super::collect_plan_deliverable_checks(&plan, workspace.path());
+        assert_eq!(super::artifact_observations(&checks)[0]["status"], "present");
+        assert_eq!(super::artifact_observations(&checks)[1]["status"], "missing_or_invalid");
+        let mut response = String::new();
+        super::append_present_deliverables(&mut response, &checks, false);
+        assert!(response.contains("report.txt"));
+        assert!(!response.contains("detail.json"));
+        assert_eq!(super::collect_missing_safe_deliverables(&plan, workspace.path()),
+            ["workspace:/detail.json", "workspace:/missing.txt"]);
+        assert_eq!(std::fs::read_to_string(workspace.path().join("detail.json")).unwrap(), "not JSON");
+        assert!(!workspace.path().join("missing.txt").exists());
+    }
+
+    #[test]
+    fn failed_root_reports_verified_progress_and_missing_output() {
+        let response = super::root_failure_message(true, 1, &["report.txt".into()], false);
+        assert!(response.starts_with("The task did not succeed."));
+        assert!(response.contains("Completed steps: 1."));
+        assert!(response.contains("Missing or invalid required deliverables:\n- report.txt"));
     }
 
     #[test]
@@ -3624,9 +4053,10 @@ mod tests {
             assert!(store.resume_waiting_with_lease(id, chrono::Utc::now()).unwrap());
             notify.notify_one();
         };
-        let (timed_out, ()) = tokio::join!(wait_for_child(&db, id, &notify, Duration::from_millis(15)), decision);
-        assert!(!timed_out);
-        assert!(wait_for_child(&db, id, &notify, Duration::from_millis(15)).await);
+        let waiting = crate::api::new_human_input_store();
+        let (timed_out, ()) = tokio::join!(wait_for_child(&notify, &waiting, &db, id, id, Duration::from_millis(15)), decision);
+        assert_eq!(timed_out, super::ChildWait::Finished);
+        assert_eq!(wait_for_child(&notify, &waiting, &db, id, id, Duration::from_millis(15)).await, super::ChildWait::TimedOut);
     }
 
     #[tokio::test]
@@ -3678,6 +4108,19 @@ mod tests {
             Path::new("/nonexistent_workspace_root_xyz"),
             "output/report.md"
         ));
+    }
+
+    #[test]
+    fn workspace_json_deliverable_requires_a_parseable_regular_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rapport.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(!super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "invented response").unwrap();
+        assert!(!super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
+        std::fs::write(&path, r#"{"missing":180}"#).unwrap();
+        assert!(super::workspace_deliverable_satisfied(root.path(), "workspace:/rapport.json"));
     }
 
     #[test]

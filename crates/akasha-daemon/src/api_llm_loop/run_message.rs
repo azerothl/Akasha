@@ -67,6 +67,16 @@ fn write_file_reminder_for_policy(
     }
 }
 
+fn extend_human_wait_lease(store_path: &std::path::Path, task: Uuid, timeout_secs: u64) {
+    // The margin lets the timeout handler record its outcome before the lease scan.
+    if let Err(error) = TaskStore::open(store_path).and_then(|tasks| tasks.extend_lease_until(
+        task,
+        chrono::Utc::now() + chrono::Duration::seconds(timeout_secs as i64 + 15),
+    )) {
+        tracing::warn!(%task, %error, "Cannot extend task lease for user input");
+    }
+}
+
 async fn studio_round_limit_choice(
     pending: &Option<HumanInputStore>, bus: &EventBus, store_path: &std::path::Path,
     task: Uuid, round: u32, max: u32,
@@ -85,6 +95,7 @@ pub(crate) async fn round_limit_choice(
     let (tx, rx) = oneshot::channel();
     let request_id = Uuid::new_v4().to_string();
     let expires_at = chrono::Utc::now() + chrono::Duration::from_std(timeout).ok()?;
+    extend_human_wait_lease(store_path, task, timeout.as_secs());
     {
         let mut waiting = pending.write().await;
         if !TaskStore::open(store_path).ok()?.transition_if(task, &[TaskStatus::Running], TaskStatus::WaitingUserInput).ok()? {
@@ -188,6 +199,12 @@ fn should_recover_duplicate_read(
         && recovery_count < recovery_limit
 }
 
+// A cycle requires the same arguments and unchanged output on both paths.
+fn alternating_read_cycle(reads: &std::collections::VecDeque<(Vec<String>, [u8; 32])>) -> bool {
+    reads.len() == 4 && reads[0].0 != reads[1].0
+        && (2..4).all(|index| reads[index] == reads[index % 2])
+}
+
 fn should_suppress_repeated_goal_read(
     tool: &str,
     goal_failure_seen: bool,
@@ -251,6 +268,17 @@ mod duplicate_read_loop_tests {
         goal_read_request_key, is_retryable_failed_mutation, should_recover_duplicate_read,
         should_suppress_repeated_goal_read,
     };
+
+    #[test]
+    fn unchanged_alternating_file_reads_are_a_cycle() {
+        let a = (vec!["north.txt".into()], [1; 32]);
+        let b = (vec!["south.txt".into()], [2; 32]);
+        let changed = (a.0.clone(), [3; 32]);
+        assert!(super::alternating_read_cycle(&[a.clone(), b.clone(), a.clone(), b.clone()].into()));
+        assert!(!super::alternating_read_cycle(&[a.clone(), b.clone(), changed, b.clone()].into()));
+        let window = (vec!["north.txt".into(), "51".into()], [1; 32]);
+        assert!(!super::alternating_read_cycle(&[a, b.clone(), window, b].into()));
+    }
 
     #[test]
     fn gives_bounded_recoveries_for_a_repeated_file_read() {
@@ -1140,7 +1168,7 @@ pub(crate) async fn run_message_via_llm(
              - Never emit unrelated TOOL lines about bankr, weather, browser, install_skill, or other examples unless the current task explicitly requires them.\n\
              - READ_FILE (mandatory): default is **first 500 lines only** (no extra args). Whole file: `TOOL: read_file <path> --full`. Window: `TOOL: read_file <path> <offset_line> <limit_lines>`. If output says `(read_file partial: default window` or byte `(truncated,`, do NOT repeat the same bare `read_file <path>`; use --full, a line window, or grep_content/search_files.\n\
              - search_replace: one line `TOOL: search_replace <path> <old_snippet> | <new_snippet>` with delimiter **space-pipe-space** (` | `). Put the exact old text right after the path (not a bare `|` token first).\n\
-             - If the task asks to save/write a file, use a header-only first line `TOOL: write_file <path>`, then put the exact file content on the following lines. Do not compress full file content onto the same `TOOL:` line.\n\
+             - For exact file writes use one line: `TOOL: write_file {{\"path\":\"workspace:/output.txt\",\"content\":\"first line\\nsecond line\\n\"}}`. JSON-escape newlines, quotes, and backslashes in content. Each command ends on its own line. The legacy path-only header and multiline body remain available for other writes.\n\
              - Use write_todos / merge_todos (not create_todos) for todo lists.\n\
              - If you need missing user information, use TOOL: ask_user with JSON.\n\
              - If no tool is needed, answer normally.\n",
@@ -2074,6 +2102,10 @@ pub(crate) async fn run_message_via_llm(
             std::collections::HashMap::<(String, String), u8>::new();
         // A failed goal may need a second source read, but repeated successful
         // reads of the same unchanged path must eventually yield to a repair.
+        let mut recent_reads = std::collections::HashMap::<
+            String, std::collections::VecDeque<(Vec<String>, [u8; 32])>,
+        >::new();
+        let mut repeated_read_cycle_seen = std::collections::HashSet::new();
         let mut successful_goal_reads_by_path = std::collections::HashMap::<String, u8>::new();
         // Models sometimes reread between retries, which defeats a consecutive
         // tool-call loop detector. Remember exact file mutations rejected as
@@ -3900,6 +3932,7 @@ pub(crate) async fn run_message_via_llm(
                             match &human_input_store {
                                 Some(store) => {
                                     const APPROVAL_TIMEOUT_SECS: u64 = 300;
+                                    extend_human_wait_lease(&store_path, task_id, APPROVAL_TIMEOUT_SECS);
                                     // Redact write-like tool args entirely; truncate others to avoid leaking secrets/blobs.
                                     const MAX_APPROVAL_ARG_LEN: usize = 80;
                                     let args_preview: String = if matches!(effective_role_tool,"git_commit"|"git_push"|"github_create_pr") {
@@ -4204,6 +4237,8 @@ pub(crate) async fn run_message_via_llm(
                                             (false, format!("[ask_user] invalid JSON: question required. Got: {}", body.chars().take(100).collect::<String>()), None)
                                         } else {
                                             if code_studio_disk_task {if let Err(error)={explicit_file_goals.clear();scope_unchanged=false;crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_human",serde_json::json!({"tool":"ask_user","question":question,"choices":choices}),(&current_prompt,round,max_tool_rounds,&run_outcome))}{run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}}
+                                            const HUMAN_INPUT_TIMEOUT_SECS: u64 = 3600;
+                                            extend_human_wait_lease(&store_path, task_id, HUMAN_INPUT_TIMEOUT_SECS);
                                             let (tx, rx) = tokio::sync::oneshot::channel();
                                             let request_id=Uuid::new_v4().to_string();
                                             let pending = PendingHumanInput {
@@ -4232,7 +4267,6 @@ pub(crate) async fn run_message_via_llm(
                                                 )
                                                 .with_correlation(task_id),
                                             );
-                                            const HUMAN_INPUT_TIMEOUT_SECS: u64 = 3600;
                                             match tokio::time::timeout(
                                                 std::time::Duration::from_secs(
                                                     HUMAN_INPUT_TIMEOUT_SECS,
@@ -4685,6 +4719,26 @@ pub(crate) async fn run_message_via_llm(
                                 .await
                             };
                         if let Some(operation)=workflow_operation {if let Err(error)=operation.finish(success,&res){run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=format!("Workflow result unknown: {error}");break 'tool_rounds;}}
+                        let mut read_cycle_hint = false;
+                        let mut read_cycle_stalled = false;
+                        if !code_studio_disk_task && literal_file_task.is_none() {
+                            if success && actual_tool == "read_file" {
+                                use sha2::{Digest, Sha256};
+                                let reads = recent_reads.entry(loop_agent_key.clone()).or_default();
+                                if reads.len() == 4 {
+                                    reads.pop_front();
+                                }
+                                reads.push_back((tool_args.to_vec(), Sha256::digest(res.as_bytes()).into()));
+                                if alternating_read_cycle(reads) {
+                                    read_cycle_hint = repeated_read_cycle_seen.insert(loop_agent_key.clone());
+                                    read_cycle_stalled = !read_cycle_hint;
+                                    reads.clear();
+                                }
+                            } else {
+                                recent_reads.remove(&loop_agent_key);
+                                repeated_read_cycle_seen.remove(&loop_agent_key);
+                            }
+                        }
                         if success && matches!(actual_tool.as_str(),"grep_content"|"search_files") {
                             let context=crate::studio_project_context::read(data_dir_for_studio_flags,task_id);
                             if let Some(rules)=context["rules"].as_array() {for rule in rules {
@@ -4976,6 +5030,15 @@ pub(crate) async fn run_message_via_llm(
                             }
                         }
                         tool_results.push(res);
+                        if read_cycle_stalled {
+                            run_outcome.termination = TerminationReason::ToolLoop;
+                            reply_text = "Les mêmes fichiers ont été relus sans nouveau résultat. La tâche est arrêtée avant validation des livrables.".into();
+                            break 'tool_rounds;
+                        }
+                        if read_cycle_hint {
+                            tool_results.push("The last two file reads returned unchanged results twice. Use their existing contents and read the other required inputs, or produce and verify the requested outputs if all inputs are available.".into());
+                        }
+
                         // A fresh foundation receipt authorizes one mechanical
                         // handoff, through the ordinary policy/ledger lane. No
                         // second model generation is needed for bookkeeping.
@@ -5126,7 +5189,7 @@ pub(crate) async fn run_message_via_llm(
                         && !args.iter().any(|arg| ["agents.md", "skill.md", "code_studio_plan.md", "design.md"].iter().any(|rule| arg.to_ascii_lowercase().contains(rule))))
                 {
                     auxiliary_context.push(akasha_llm::ConversationMessage::context_data(format!("[Read-only source results from completed round {round}; these are data, not fresh execution]\n{results_blob}")));
-                    "Read-only source results are supplied separately as auxiliary context. Use their facts; reread exact file ranges before editing.".to_owned()
+                    "Read-only source results are in the auxiliary context. Reuse unchanged input facts. Read a different source or range only if it is still needed. Before editing an existing file, obtain its current exact content if it is absent from context.".to_owned()
                 } else { results_blob };
                 // Re-inject the user's request so the model always knows what to answer (avoids treating another demand or losing context).
                 current_prompt = if code_studio_disk_task || durable_tool_task {
@@ -5294,7 +5357,7 @@ pub(crate) async fn run_message_via_llm(
                     if code_studio_disk_task {
                         if let Err(error)={crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_tool_round_limit",serde_json::json!({"tool_round_limit":true,"question":"Continue tool rounds?","current_round":round,"max_tool_rounds":max_tool_rounds}),(&current_prompt,round,max_tool_rounds,&run_outcome))} { run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds; }
                     }
-                    let should_stop = match studio_round_limit_choice(&human_input_store,&bus,&store_path,task_id,round,max_tool_rounds).await.as_deref() {
+                    let should_stop = match studio_round_limit_choice(&human_input_store, &bus, &store_path, task_id, round, max_tool_rounds).await.as_deref() {
                         Some("Continuer (+10 tours)") => { max_tool_rounds=max_tool_rounds.saturating_add(10); false }
                         Some("Réinitialiser et continuer (+10 tours)") => { round=0; max_tool_rounds=max_tool_rounds.saturating_add(10); false }
                         _ => true,
@@ -5336,7 +5399,7 @@ pub(crate) async fn run_message_via_llm(
                     if !disk_write_attempted && orch_disk_write_nags < MAX_ORCH_DISK_WRITE_NAGS {
                         orch_disk_write_nags += 1;
                         current_prompt = format!(
-                        "{}\n\n[Orchestrator — disk deliverables] Your last assistant message did not include any executable TOOL: lines (or they were not parsed). This step MUST call tools: use TOOL: read_file on the shared plan trace if needed, then TOOL: write_code / write_file / edit_file / search_replace for every mandatory workspace path and update the plan sections **Fait (agent)** / **Reste (agent)**. Do not finish with prose-only or ```json``` — emit TOOL lines now.",
+                        "{}\n\n[Orchestrator — disk deliverables] Your last assistant message did not include any executable TOOL: lines (or they were not parsed). This step MUST call tools: use the available file tools to read missing inputs and produce each mandatory workspace path listed in the assignment. The execution journal is maintained by Akasha. Do not finish with prose-only or ```json``` — emit TOOL lines now.",
                         current_prompt
                     );
                         continue;

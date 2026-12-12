@@ -787,6 +787,13 @@ pub(crate) fn normalize_response_tool_prefixes(response: &str) -> String {
     out_lines.join("\n")
 }
 
+fn structured_write_payload(line: &str) -> Option<&str> {
+    let (name, payload) = line.trim_start().strip_prefix("TOOL:")?.trim_start()
+        .split_once(char::is_whitespace)?;
+    let payload = payload.trim();
+    (name.eq_ignore_ascii_case("write_file") && payload.starts_with('{')).then_some(payload)
+}
+
 /// Parse tool calls from LLM response: lines "TOOL: tool_name arg1 arg2 ...".
 pub(crate) fn parse_tool_calls(response: &str) -> Vec<(String, Vec<String>)> {
     // Native envelopes contain serialized, untrusted arguments. Keep them out
@@ -797,7 +804,20 @@ pub(crate) fn parse_tool_calls(response: &str) -> Vec<(String, Vec<String>)> {
     let mut in_fence = false;
     for line in response.lines() {
         if line.trim_start().starts_with("```") { in_fence = !in_fence; }
-        if !in_reasoning && !in_fence && line.trim_start().starts_with("TOOL_JSON:") {
+        let structured_write = if !in_reasoning && !in_fence { structured_write_payload(line) } else { None };
+        if let Some(payload) = structured_write {
+            calls.extend(parse_legacy_tool_calls(&legacy));
+            legacy.clear();
+            // The object is one complete command. Never normalize its content
+            // as prose or include later report text in the file.
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+                if value["path"].as_str().is_some_and(|path| !path.trim().is_empty())
+                    && value["content"].is_string()
+                {
+                    calls.push(("write_file".into(), vec![payload.into()]));
+                }
+            }
+        } else if !in_reasoning && !in_fence && line.trim_start().starts_with("TOOL_JSON:") {
             calls.extend(parse_legacy_tool_calls(&legacy));
             legacy.clear();
             calls.extend(parse_tool_calls_strict(line));
@@ -841,6 +861,22 @@ mod native_envelope_tests {
             assert_eq!(path, "C:/audit with spaces/a.json");
             assert_eq!(content, "{\"x\": \"été 🙂\"}\nsecond line");
         }
+    }
+
+    #[test]
+    fn structured_file_write_excludes_trailing_status_and_keeps_literal_lines() {
+        let exact = "entry: 1\r\nTOOL: read_file example.txt\r\n";
+        let payload = serde_json::json!({"path":"workspace:/report with spaces.txt","content":exact});
+        let response = format!("TOOL: write_file {payload}\n\n```json\n{{\"status\":\"done\"}}\n```");
+        let calls = parse_tool_calls(&response);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "write_file");
+        let (path, content) = crate::api::parse_write_file_request(&calls[0].1).unwrap();
+        assert_eq!(path, "workspace:/report with spaces.txt");
+        assert_eq!(content, exact);
+        assert!(parse_tool_calls("TOOL: write_file {\"path\":\"missing-content.txt\"}\nDone.").is_empty());
+        assert!(parse_tool_calls(&format!("```text\nTOOL: write_file {payload}\n```")).is_empty());
+        assert!(parse_tool_calls(&format!("<think>\nTOOL: write_file {payload}\n</think>")).is_empty());
     }
 
     #[test]
