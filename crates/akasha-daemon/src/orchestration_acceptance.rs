@@ -79,12 +79,16 @@ static WEIGHTED_SHORTAGE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("weighted sum over selected references")
 });
 static COLUMN_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:colonne|column|champ|field)\s+["'\x60]?([a-z_][a-z0-9_]*)\b"#)
-        .expect("explicit CSV column")
+    Regex::new(
+        r#"(?i)\b(?:colonne|column|champ|field)\s+(?:(?:de|of|named|nommé[e]?|intitulé[e]?)\s+)?(?:["'«“\x60]\s*)?([\p{L}_][\p{L}\d_]*)\b"#,
+    )
+    .expect("explicit CSV column")
 });
 static FILTERED_SUM: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:uniquement pour|seulement pour|sauf|hors|exclu\w*|filtr\w*|positi\w*|n[ée]gati\w*|sup[ée]rieur\w*|inf[ée]rieur\w*|where|except|excluding|greater than|less than)\b|[<>]")
-        .expect("restricted sum")
+    Regex::new(
+        r"(?i)\b(?:uniquement pour|seulement pour|sauf|hors|exclu(?:s|e|es|re|ant|ez)|filtr(?:e|er|é|ée|és|ées)|positi(?:fs?|ves?)|n[ée]gati(?:fs?|ves?)|sup[ée]rieur(?:e|s|es)?|inf[ée]rieur(?:e|s|es)?|where|except|excluding|greater than|less than)\b|[<>]",
+    )
+    .expect("restricted sum")
 });
 
 #[derive(Debug, Default)]
@@ -953,6 +957,15 @@ mod tests {
         let data = b"\xef\xbb\xbfsource,montant_eur\n91,10\n82,-4\n";
         let request = "Lis la source workspace:/inputs/source.csv et additionne la colonne montant_eur.";
         assert_eq!(integer_sum(data, request).unwrap(), 6);
+        for instruction in [
+            "Additionne la colonne de montant_eur.",
+            "Additionne exclusivement la colonne « montant_eur » en seconde position.",
+            "Sum the column of montant_eur.",
+            "Sum the column named “montant_eur”.",
+        ] {
+            assert_eq!(integer_sum(data, instruction).unwrap(), 6, "{instruction}");
+        }
+        assert_eq!(integer_sum(b"position,other\n10,3\n", "Additionne la colonne position.").unwrap(), 10);
         assert!(integer_sum(data, &request.replace("la colonne montant_eur", "les valeurs")).is_err());
         assert!(integer_sum(data, &request.replace("montant_eur", "inconnu")).is_err());
         assert!(integer_sum(data, &format!("{request} Uniquement pour les valeurs positives.")).is_err());
