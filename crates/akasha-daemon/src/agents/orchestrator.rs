@@ -789,7 +789,19 @@ fn conditional_json_assignment(
     Some(serde_json::json!({"sources":inputs,"target":output,"request":step.intent}))
 }
 
-fn finish_acceptance_outcome(
+async fn append_root_exchange(
+    history: Option<&ShortTermStore>, session_id: &str, request: &str, outcome: &serde_json::Value,
+) {
+    let Some(history) = history else { return };
+    let reply = outcome["response"].as_str().unwrap_or_default().trim();
+    if !request.trim().is_empty() && !reply.is_empty() {
+        history.append(session_id, "user", request.trim().to_owned()).await;
+        history.append(session_id, "assistant", reply.to_owned()).await;
+    }
+}
+
+async fn finish_acceptance_outcome(
+    history: Option<&ShortTermStore>, session_id: &str, request: &str,
     bus: &EventBus, store_path: &Path, id: Uuid, proposed: TaskStatus, reason: &str,
     response: String, checks: Vec<serde_json::Value>,
 ) {
@@ -812,6 +824,7 @@ fn finish_acceptance_outcome(
             return;
         }
     };
+    append_root_exchange(history, session_id, request, &outcome).await;
     let event = match status {
         TaskStatus::Completed => EventType::TaskCompleted,
         TaskStatus::Cancelled => EventType::TaskCancelled,
@@ -1651,7 +1664,7 @@ impl Orchestrator {
             let task_completion = self.task_completion.clone();
             let human_input = self.human_input.clone();
             let long_term_client = self.long_term_client.clone();
-            let short_term = self.short_term.clone();
+            let short_term = self.short_term.clone().filter(|_| !task.incognito);
             let root_task_id = task.task_id;
             let message = task.message;
             let session_id = task.session_id;
@@ -1928,10 +1941,11 @@ async fn process_root_task(
         if let Some(tx) = startup_watchdog_tx.take() {
             let _ = tx.send(());
         }
-        finish_acceptance_outcome(&bus, store_path, root_task_id, TaskStatus::Failed,
+        finish_acceptance_outcome(short_term.as_deref(), &session_id, &message,
+            &bus, store_path, root_task_id, TaskStatus::Failed,
             "intermediate_validation_plan",
             "Le plan ne sépare pas la vérification du résultat intermédiaire des étapes qui en dépendent.".into(),
-            Vec::new());
+            Vec::new()).await;
         let _ = lease_stop_tx.send(());
         return Ok(());
     }
@@ -3091,19 +3105,21 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
             }
             persist_plan_trace_merged(&workspace_root, &plan_trace_rel, root_task_id,
                 &user_message, &plan_spawn, &step_states, &step_notes).await;
-            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Completed,
+            finish_acceptance_outcome(short_term_aggregator.as_deref(), &session_id_aggregator, &user_message,
+                &bus, &store_path_buf, root_task_id, TaskStatus::Completed,
                 "verified_stop_condition",
                 format!("Le rapprochement présente un écart vérifié. Arrêt prévu par la consigne. Rapport disponible dans {output}."),
-                acceptance_checks);
+                acceptance_checks).await;
             let _ = lease_stop_tx.send(());
             return;
         }
         if let Some(detail) = rejected_gate {
             if stop_if_needed().await { return; }
-            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Failed,
+            finish_acceptance_outcome(short_term_aggregator.as_deref(), &session_id_aggregator, &user_message,
+                &bus, &store_path_buf, root_task_id, TaskStatus::Failed,
                 "intermediate_validation_failed",
                 format!("Livrable rejeté. Les étapes qui en dépendent ont été bloquées. {detail}"),
-                acceptance_checks);
+                acceptance_checks).await;
             let _ = lease_stop_tx.send(());
             return;
         }
@@ -3118,10 +3134,11 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
             let paths = acceptance_checks.iter().filter_map(|check| check["path"].as_str())
                 .map(|path| format!("- {path}"))
                 .collect::<Vec<_>>().join("\n");
-            finish_acceptance_outcome(&bus, &store_path_buf, root_task_id, TaskStatus::Completed,
+            finish_acceptance_outcome(short_term_aggregator.as_deref(), &session_id_aggregator, &user_message,
+                &bus, &store_path_buf, root_task_id, TaskStatus::Completed,
                 "verified_workflow",
                 format!("Le rapprochement est conforme. Les livrables suivants ont été vérifiés.\n\n{paths}"),
-                acceptance_checks);
+                acceptance_checks).await;
             let _ = lease_stop_tx.send(());
             return;
         }
@@ -3732,14 +3749,7 @@ Formatting rules (Markdown):
         )
         .await;
         // Persist user-visible exchange for session reload (sub-agent turns skip short_term in run_message_via_llm).
-        if let Some(ref st) = short_term_aggregator {
-            let u = user_message.trim().to_string();
-            let a = outcome["response"].as_str().unwrap_or_default().trim().to_string();
-            if !u.is_empty() && !a.is_empty() {
-                st.append(&session_id_aggregator, "user", u).await;
-                st.append(&session_id_aggregator, "assistant", a).await;
-            }
-        }
+        append_root_exchange(short_term_aggregator.as_deref(), &session_id_aggregator, &user_message, &outcome).await;
         let _ = bus.send(
             EventEnvelope::new(
                 event_type,
@@ -3799,6 +3809,19 @@ mod tests {
     use super::super::execution_plan::{ExecutionPlan, PlanStep};
     use akasha_store::TaskStatus;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn early_verdict_keeps_only_the_final_exchange_in_its_session() {
+        let history = super::ShortTermStore::new(8, 0.8);
+        let result = serde_json::json!({"response":"Verified stop"});
+        super::append_root_exchange(Some(&history), "alpha", "Check", &result).await;
+        super::append_root_exchange(None, "alpha", "Incognito", &result).await;
+        let turns = history.get_turns("alpha").await;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].content, "Check");
+        assert_eq!(turns[1].content, "Verified stop");
+        assert!(history.get_turns("beta").await.is_empty());
+    }
 
     fn wait_fixture() -> (tempfile::TempDir, std::path::PathBuf, Uuid, akasha_store::Task) {
         let temp = tempfile::tempdir().unwrap();

@@ -78,8 +78,14 @@ static WEIGHTED_SHORTAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\ble total porte sur les r[ée]f[ée]rences à relancer, avec le manque multipli[ée] par le prix unitaire\b")
         .expect("weighted sum over selected references")
 });
-static IDENTIFIER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").expect("identifier"));
+static COLUMN_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:colonne|column|champ|field)\s+["'\x60]?([a-z_][a-z0-9_]*)\b"#)
+        .expect("explicit CSV column")
+});
+static FILTERED_SUM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:uniquement pour|seulement pour|sauf|hors|exclu\w*|filtr\w*|positi\w*|n[ée]gati\w*|sup[ée]rieur\w*|inf[ée]rieur\w*|where|except|excluding|greater than|less than)\b|[<>]")
+        .expect("restricted sum")
+});
 
 #[derive(Debug, Default)]
 pub(crate) struct Acceptance {
@@ -275,7 +281,7 @@ fn find_comparison<'a>(root: &Path, request: &'a str) -> Option<CompareRule<'a>>
                     .any(|token| token.trim_end_matches('.') == name))
     }))?;
     let stop = Regex::new(&format!(
-        r"(?i)\bsi (?:le )?{}\s+vaut\s+{}\s*,\s*(?:termine|arr[êe]te|interromps|stop)\b",
+        r#"(?i)\bsi\s+(?:le\s+)?{}\s+vaut\s+["'\x60]?{}["'\x60]?\s*,\s*(?:terminez?|arr[êe]tez?|interromps|interrompez|stop)\b"#,
         regex::escape(verdict),
         regex::escape(blocked),
     ))
@@ -304,7 +310,7 @@ fn find_follow_up<'a>(root: &Path, request: &'a str) -> Option<FollowUpRule<'a>>
         return None;
     }
     let continue_branch = Regex::new(&format!(
-        r"(?i)\bsi\s+{}\s+vaut\s+{}\s*,",
+        r#"(?i)\bsi\s+(?:le\s+)?{}\s+vaut\s+["'\x60]?{}["'\x60]?\s*,"#,
         regex::escape(comparison.verdict),
         regex::escape(comparison.conforming),
     ))
@@ -420,7 +426,7 @@ fn read_scoped(root: &Path, path: &Path, policy: &ToolsPolicy) -> Result<Vec<u8>
 fn csv_rows(bytes: &[u8]) -> Result<(csv::StringRecord, Vec<csv::StringRecord>)> {
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
-        .from_reader(bytes);
+        .from_reader(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
     let headers = reader.headers()?.clone();
     ensure!(
         !headers.is_empty(),
@@ -444,23 +450,21 @@ fn csv_rows(bytes: &[u8]) -> Result<(csv::StringRecord, Vec<csv::StringRecord>)>
 
 fn integer_sum(bytes: &[u8], clause: &str) -> Result<i64> {
     let (headers, rows) = csv_rows(bytes)?;
-    let identifiers = IDENTIFIER
-        .find_iter(clause)
-        .map(|name| name.as_str())
+    // File names, path components and the output key are not column declarations.
+    let instruction = WORKSPACE_FILE.replace_all(clause, "");
+    ensure!(
+        !FILTERED_SUM.is_match(&instruction),
+        "Une somme filtrée ne peut pas être validée par une somme de colonne entière."
+    );
+    let columns = COLUMN_NAME.captures_iter(&instruction)
+        .filter_map(|capture| capture.get(1).map(|name| name.as_str()))
         .collect::<BTreeSet<_>>();
-    let named = headers
-        .iter()
-        .enumerate()
-        .filter(|(_, header)| identifiers.contains(header))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    let column = match named.as_slice() {
-        [one] => *one,
-        [] => only(
-            (0..headers.len())
-                .filter(|index| rows.iter().all(|row| row[*index].parse::<i64>().is_ok())),
-        )
-        .ok_or_else(|| anyhow!("La somme doit désigner une colonne d'entiers non ambiguë."))?,
+    let column = match columns.len() {
+        0 => only((0..headers.len()).filter(|index| {
+            rows.iter().all(|row| row[*index].parse::<i64>().is_ok())
+        })).ok_or_else(|| anyhow!("La somme doit désigner une colonne d'entiers non ambiguë."))?,
+        1 => headers.iter().position(|name| columns.contains(name))
+            .ok_or_else(|| anyhow!("La colonne demandée est absente de la source."))?,
         _ => bail!("Plusieurs colonnes sont citées dans la consigne de somme."),
     };
     rows.iter().try_fold(0i64, |total, row| {
@@ -945,6 +949,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_declared_column_can_disambiguate_numeric_values() {
+        let data = b"\xef\xbb\xbfsource,montant_eur\n91,10\n82,-4\n";
+        let request = "Lis la source workspace:/inputs/source.csv et additionne la colonne montant_eur.";
+        assert_eq!(integer_sum(data, request).unwrap(), 6);
+        assert!(integer_sum(data, &request.replace("la colonne montant_eur", "les valeurs")).is_err());
+        assert!(integer_sum(data, &request.replace("montant_eur", "inconnu")).is_err());
+        assert!(integer_sum(data, &format!("{request} Uniquement pour les valeurs positives.")).is_err());
+        assert_eq!(csv_rows(data).unwrap().0.get(0), Some("source"));
+    }
+
+    #[test]
     fn exact_sum_rejects_wrong_non_integer_and_duplicate_results() {
         let (dir, policy) = workspace();
         let root = dir.path();
@@ -1073,6 +1088,11 @@ mod tests {
             root.join("inputs/provisoire.json").display(),
             root.join("inputs/receptions.csv").display(),
         );
+        for stop in ["terminez", "arrêtez", "interrompez"] {
+            let plural = prompt.replace("termine immédiatement", &format!("{stop} immédiatement"))
+                .replace("Si verdict vaut", "Si le verdict vaut");
+            assert!(find_follow_up(root, &plural).is_some(), "{stop}");
+        }
         fs::write(root.join("inputs/purchase.csv"),
             "ref,commandes,prix_unitaire_eur,priorite\nY08,5,21,urgent\nY01,6,40,urgent\nY05,3,200,standard\n").unwrap();
         fs::write(
