@@ -20,7 +20,7 @@ pub use tool_contract::{
 pub use tools::{
     apply_patch, compare_dirs, edit_file, file_diff, file_diff_unified, git_diff, git_log, git_rev_parse_head,
     git_status, grep_content, move_tree, read_file, rename_path, run_command, search_files, search_replace,
-    write_file, ToolResult,
+    write_file, write_file_with_mode, ToolResult,
 };
 pub use tabular::analyze_table;
 #[cfg(feature = "web")]

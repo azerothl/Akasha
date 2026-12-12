@@ -1926,6 +1926,7 @@ pub(crate) async fn run_message_via_llm(
 
     let mut reply_text = String::new();
     let mut verified_read_for_history = false;
+    let mut reconciliation = None;
     let mut last_llm_model_used: Option<String> = None;
     let mut first_meaningful_progress_sent = false;
 
@@ -2107,6 +2108,18 @@ pub(crate) async fn run_message_via_llm(
         } else {
             None
         };
+        reconciliation = if !code_studio_disk_task && !is_subagent
+            && matches!(assigned_agent.as_str(), "ask" | "conversation") && tools_executor_snapshot.is_some()
+            && image_data_urls.as_ref().is_none_or(Vec::is_empty)
+        {
+            crate::reconciliation::Reconciliation::parse(clean_message)
+        } else { None };
+        if let Some(task) = &reconciliation {
+            if std::env::var_os("AKASHA_MAX_TOOL_ROUNDS").is_none() {
+                max_tool_rounds = max_tool_rounds.max(task.tool_budget());
+            }
+        }
+        let mut read_progress = crate::reconciliation::ReadProgress::default();
         let mut chat_search_succeeded = false;
         let mut chat_source_fetched = false;
         let mut chat_literal_rejections = 0u32;
@@ -2421,7 +2434,7 @@ pub(crate) async fn run_message_via_llm(
                     names.extend(crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && !crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name));
                 }
             }
-            let request = CompletionRequest {
+            let mut request = CompletionRequest {
                 require_tool: compiler_repair.is_some() || foundation_boundary.is_some() || inspection_focus || code_studio_disk_task && (build_missing_target.is_some() || goal_tracker.is_some() || (run_outcome.requires_file_effect() && !run_outcome.confirmed_file_mutation())
                     || (!explicit_file_goals.is_empty() && super::studio_completion::requires_tool_retry(&current_prompt,&run_outcome.checks)))
                     && (matches!(assigned_agent.as_str(),"studio_scaffold"|"studio_frontend"|"studio_backend"|"studio_fullstack"|"code")
@@ -2467,6 +2480,18 @@ pub(crate) async fn run_message_via_llm(
                 crate::studio_execution::mark_bounded_native_wait(&meaningful_progress_flag,llm_timeout_secs);
                 insert_task_tracking_event(&store_path,task_id,"bounded_native_model_wait",serde_json::json!({"round":round+1,"timeout_secs":llm_timeout_secs,"files_changed":false}));
             }
+            if !scope_unchanged {
+                reconciliation = None;
+            }
+            let mapping = reconciliation.as_ref().and_then(|task|task.prompt());
+            if let Some(prompt) = &mapping {
+                request.prompt = prompt.clone();
+                request.tools = None;
+                request.require_tool = false;
+                request.conversation = None;
+                request.system_prompt = Some("Return only the requested JSON column mapping.".into());
+                request.max_tokens = Some(512);
+            }
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
             let literal_file_call = if scope_unchanged {
@@ -2475,6 +2500,7 @@ pub(crate) async fn run_message_via_llm(
                     break 'tool_rounds;
                 }
                 literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::call)
+                    .or_else(|| reconciliation.as_ref().and_then(|task|task.call()))
             } else {
                 None
             };
@@ -2655,6 +2681,7 @@ pub(crate) async fn run_message_via_llm(
                             accumulated.truncate(keep_len);
                         }
                         accumulated.push_str(chunk_ref);
+                        if mapping.is_some() { continue; }
                         let visible = if code_studio_disk_task { accumulated.as_str() }
                             else { crate::chat_contract::visible_stream_prefix(&accumulated) };
                         let visible_delta = if code_studio_disk_task { chunk_ref }
@@ -2922,6 +2949,16 @@ pub(crate) async fn run_message_via_llm(
                 run_outcome.termination = TerminationReason::ModelEmpty;
                 reply_text = String::new();
                 break 'tool_rounds;
+            }
+
+            if mapping.is_some() {
+                let task = reconciliation.as_mut().expect("column mapping requested");
+                if let Err(error) = task.interpret(&response) {
+                    run_outcome.termination = TerminationReason::VerificationFailed;
+                    reply_text = format!("Dictionnaire non interprété : {error}. {}",task.progress());
+                    break 'tool_rounds;
+                }
+                continue 'tool_rounds;
             }
 
             if let Some(intent) = small_talk_intent {
@@ -3371,7 +3408,7 @@ pub(crate) async fn run_message_via_llm(
                         EventType::ProgressUpdate,
                         Some(serde_json::json!({
                             "task_id": task_id.to_string(),
-                            "progress_pct": 50,
+                            "progress_pct": reconciliation.as_ref().map_or(50, |task| task.progress_pct()),
                             "message": format!("Tool lane execution: {} ({} call(s))", lane_name, lane_calls.len())
                         })),
                     )
@@ -3700,7 +3737,9 @@ pub(crate) async fn run_message_via_llm(
                         } else {
                             false
                         };
-                        if repeated_three_times {
+                        // Outside Studio, compare reads after execution so a changed
+                        // file or a different window can make progress.
+                        if repeated_three_times && (code_studio_disk_task || actual_tool != "read_file") {
                             let recovery_key = (loop_agent_key.clone(), args_str.clone());
                             let recovery_count = duplicate_read_recovery_by_agent
                                 .get(&recovery_key)
@@ -3746,7 +3785,8 @@ pub(crate) async fn run_message_via_llm(
                         } else {
                             &actual_tool
                         };
-                        let progress_msg = progress_message_for_tool(display_tool, tool_args);
+                        let progress_msg = reconciliation.as_ref().map(|task|task.progress())
+                            .unwrap_or_else(|| progress_message_for_tool(display_tool, tool_args));
                         if !first_meaningful_progress_sent {
                             first_meaningful_progress_sent = true;
                             meaningful_progress_flag
@@ -3770,7 +3810,7 @@ pub(crate) async fn run_message_via_llm(
                                 EventType::ProgressUpdate,
                                 Some(serde_json::json!({
                                     "task_id": task_id.to_string(),
-                                    "progress_pct": 50,
+                                    "progress_pct": reconciliation.as_ref().map_or(50, |task| task.progress_pct()),
                                     "message": progress_msg
                                 })),
                             )
@@ -4870,6 +4910,17 @@ pub(crate) async fn run_message_via_llm(
                             }
                         }
                         if literal_file_turn && scope_unchanged {
+                            if let Some(task) = reconciliation.as_mut() {
+                                match task.observe(success, &res) {
+                                    Ok(false) => continue 'tool_rounds,
+                                    Ok(true) => reply_text = format!("Rapprochement terminé. {}", task.progress()),
+                                    Err(error) => {
+                                        run_outcome.termination = TerminationReason::VerificationFailed;
+                                        reply_text = format!("Rapprochement bloqué : {error}. {}",task.progress());
+                                    }
+                                }
+                                break 'tool_rounds;
+                            }
                             let task = literal_file_task.as_mut().expect("literal file turn");
                             match task.observe(success, &res) {
                                 Ok(Some(message)) => {
@@ -4887,6 +4938,22 @@ pub(crate) async fn run_message_via_llm(
                                     run_outcome.termination = TerminationReason::ToolError;
                                     reply_text = error;
                                     break 'tool_rounds;
+                                }
+                            }
+                        }
+                        if !code_studio_disk_task {
+                            if success && crate::studio_tool_contract::is_file_mutation(&actual_tool) {
+                                read_progress = Default::default();
+                            } else if actual_tool == "read_file" {
+                                match read_progress.observe(&args_str, &res) {
+                                    2 if !success => tool_results.push("Repeated read failure. Check the path and permissions or report the missing source.".into()),
+                                    2 => tool_results.push("The same inputs have already been read without changes. Use those results. Read the remaining sources or produce the requested outputs now.".into()),
+                                    3.. => {
+                                        run_outcome.termination = TerminationReason::ToolLoop;
+                                        reply_text = format!("Lectures répétées sans progression : {args_str}. Précisez la source manquante ou la prochaine opération à effectuer.");
+                                        break 'tool_rounds;
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
@@ -6087,7 +6154,14 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
     let reason = if run_outcome.failed() {
         Some(studio_verify_display_message.as_deref().unwrap_or(&reply_text).chars().take(2000).collect::<String>())
     } else { None };
+    if let Some(task) = &reconciliation {
+        task.record_checks(&mut run_outcome.checks);
+    }
     let mut terminal_outcome = run_outcome.json(reason);
+    if reconciliation.as_ref().is_some_and(|task| task.none_verified())
+        && proposed == TaskStatus::Failed {
+        terminal_outcome["result"] = serde_json::json!("failed");
+    }
     terminal_outcome["response"] = serde_json::json!(studio_verify_display_message.as_deref().unwrap_or(&reply_text));
     let (final_status, outcome) = match store.finalize_outcome(task_id, proposed, terminal_outcome) {
         Ok(result) => result,

@@ -125,6 +125,7 @@ pub mod agent_profiles;
 pub(crate) mod chat_contract;
 pub(crate) mod web_account_task;
 pub(crate) mod direct_tool_task;
+mod reconciliation;
 mod short_answer;
 mod session_fact;
 pub mod dashboards;

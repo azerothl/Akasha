@@ -137,6 +137,15 @@ pub async fn write_file(
     content: &str,
     policy: &ToolsPolicy,
 ) -> Result<ToolResult> {
+    write_file_with_mode(path, content, policy, false).await
+}
+
+pub async fn write_file_with_mode(
+    path: &Path,
+    content: &str,
+    policy: &ToolsPolicy,
+    create_only: bool,
+) -> Result<ToolResult> {
     if !policy.can_write(path) {
         return Ok(ToolResult {
             tool: "write_file".to_string(),
@@ -151,9 +160,16 @@ pub async fn write_file(
             .await
             .with_context(|| format!("create_dir_all {}", parent.display()))?;
     }
-    tokio::fs::write(path, content)
-        .await
-        .with_context(|| format!("write_file {}", path.display()))?;
+    if create_only {
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::create_new(path).await?;
+        file.write_all(content.as_bytes()).await?;
+        file.flush().await?;
+    } else {
+        tokio::fs::write(path, content)
+            .await
+            .with_context(|| format!("write_file {}", path.display()))?;
+    }
     Ok(ToolResult {
         tool: "write_file".to_string(),
         success: true,
