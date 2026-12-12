@@ -29,6 +29,7 @@ type DiscoveryInstance = {
 type Props = {
   t: (key: string) => string;
   locale?: "fr" | "en";
+  showComposio?: boolean;
   fetchEndpoint?: (path: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; text: string }>;
 };
 
@@ -40,6 +41,7 @@ function SecretInput({
   value,
   onChange,
   placeholder,
+  disabled,
 }: {
   id: string;
   label: string;
@@ -48,6 +50,7 @@ function SecretInput({
   value: string;
   onChange: (v: string) => void;
   placeholder: string;
+  disabled?: boolean;
 }) {
   return (
     <label className="connectors-secret-field" htmlFor={id}>
@@ -61,6 +64,7 @@ function SecretInput({
         className="settings-input"
         value={value}
         autoComplete="off"
+        disabled={disabled}
         placeholder={configured ? placeholder : ""}
         onChange={(e) => onChange(e.target.value)}
       />
@@ -71,7 +75,163 @@ function SecretInput({
   );
 }
 
-export function ConnectorsPanel({ t, locale = "fr", fetchEndpoint }: Props) {
+type ComposioRelayView = {
+  enabled: boolean;
+  ready: boolean;
+  repository: string | null;
+  session_configured: boolean;
+  key_configured: boolean;
+};
+
+const COMPOSIO_RELAY_PATH = "/api/mcp/composio";
+
+function ComposioRelaySection({ t, fetchEndpoint }: {
+  t: Props["t"];
+  fetchEndpoint: NonNullable<Props["fetchEndpoint"]>;
+}) {
+  const [view, setView] = useState<ComposioRelayView | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [enabled, setEnabled] = useState(false);
+  const [repository, setRepository] = useState("");
+  const [sessionUrl, setSessionUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  const applyView = useCallback((next: ComposioRelayView) => {
+    setView(next);
+    setEnabled(next.enabled);
+    setRepository(next.repository ?? "");
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void fetchEndpoint(COMPOSIO_RELAY_PATH).then((response) => {
+      if (!active) return;
+      if (response.status === 404) {
+        setUnavailable(true);
+      } else if (response.ok) {
+        applyView(JSON.parse(response.text) as ComposioRelayView);
+      } else {
+        setError(t("connectors.composio_load_error"));
+      }
+    }).catch(() => {
+      if (active) setError(t("connectors.composio_load_error"));
+    });
+    return () => { active = false; };
+  }, [applyView, fetchEndpoint, t]);
+
+  async function save(clearCredentials = false) {
+    if (!view || saving) return;
+    setSaving(true);
+    setError("");
+    setSaved(false);
+
+    const body = clearCredentials ? { enabled: false, clear_credentials: true } : {
+      enabled,
+      repository: repository.trim() || undefined,
+      session_url: sessionUrl.trim() || undefined,
+      api_key: apiKey.trim() || undefined,
+    };
+
+    try {
+      const response = await fetchEndpoint(COMPOSIO_RELAY_PATH, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const payload = JSON.parse(response.text);
+      if (!response.ok) {
+        setError(typeof payload?.detail === "string" ? payload.detail : t("connectors.composio_save_error"));
+        return;
+      }
+      applyView(payload as ComposioRelayView);
+      setSessionUrl("");
+      setApiKey("");
+      setSaved(true);
+    } catch {
+      setError(t("connectors.composio_save_error"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (unavailable) return null;
+
+  const status = view?.enabled
+    ? t(view.ready ? "connectors.composio_enabled" : "connectors.composio_incomplete")
+    : t("connectors.status_inactive");
+
+  return (
+    <details className="connectors-section">
+      <summary className="connectors-summary">{t("connectors.composio_title")}</summary>
+      <p className="settings-doc muted connectors-section-help">{t("connectors.composio_help")}</p>
+      <p className="settings-doc connectors-section-help">
+        <a href="https://docs.composio.dev/docs/sessions-via-mcp#a-single-url-for-a-fixed-set-of-tools" target="_blank" rel="noopener noreferrer">
+          {t("connectors.composio_docs")}
+        </a>
+      </p>
+      {view ? (
+        <form className="connectors-section-body" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+          <label className="settings-checkbox-label">
+            <input type="checkbox" checked={enabled} disabled={saving} onChange={(event) => setEnabled(event.target.checked)} />
+            {t("connectors.composio_enable")}
+          </label>
+          <span className="settings-doc muted" role="status">{status}</span>
+          <label className="connectors-field" htmlFor="composio-repository">
+            <span className="connectors-field-label">{t("connectors.composio_repository")}</span>
+            <input
+              id="composio-repository"
+              type="text"
+              className="settings-input"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="owner/repository"
+              value={repository}
+              disabled={saving}
+              onChange={(event) => setRepository(event.target.value)}
+            />
+          </label>
+          <SecretInput
+            id="composio-session-url"
+            label={t("connectors.composio_session_url")}
+            hint={t("connectors.composio_session_url_hint")}
+            configured={view.session_configured}
+            value={sessionUrl}
+            onChange={setSessionUrl}
+            placeholder={t("connectors.secret_keep_placeholder")}
+            disabled={saving}
+          />
+          <SecretInput
+            id="composio-api-key"
+            label={t("connectors.composio_api_key")}
+            hint={t("connectors.composio_api_key_hint")}
+            configured={view.key_configured}
+            value={apiKey}
+            onChange={setApiKey}
+            placeholder={t("connectors.secret_keep_placeholder")}
+            disabled={saving}
+          />
+          <div className="settings-row-actions">
+            <button type="submit" className="btn-primary" disabled={saving}>
+              {saving ? t("common.loading") : t("connectors.save")}
+            </button>
+            {view.session_configured || view.key_configured ? (
+              <button type="button" className="btn-secondary" disabled={saving} onClick={() => void save(true)}>
+                {t("connectors.composio_clear_credentials")}
+              </button>
+            ) : null}
+          </div>
+          {saved ? <p className="settings-doc" role="status">{t("connectors.composio_saved")}</p> : null}
+        </form>
+      ) : !error ? <p className="settings-doc muted" aria-busy="true">{t("common.loading")}</p> : null}
+      {error ? <p className="settings-doc" role="alert">{error}</p> : null}
+    </details>
+  );
+}
+
+export function ConnectorsPanel({ t, locale = "fr", showComposio = false, fetchEndpoint }: Props) {
   const [connectors, setConnectors] = useState<ConnectorRow[]>([]);
   const [config, setConfig] = useState<ConnectorsConfigView>({});
   const [telegram, setTelegram] = useState(false);
@@ -378,6 +538,8 @@ export function ConnectorsPanel({ t, locale = "fr", fetchEndpoint }: Props) {
           {restarting ? t("common.loading") : t("connectors.restart_daemon")}
         </button>
       </div>
+
+      {showComposio && fetchEndpoint ? <ComposioRelaySection t={t} fetchEndpoint={fetchEndpoint} /> : null}
 
       <section className="settings-card connectors-oauth-calendar">
         <h4>

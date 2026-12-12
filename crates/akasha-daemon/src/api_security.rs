@@ -72,7 +72,13 @@ pub fn csrf_reject_response(
     // Delivery reads use the operator's GitHub identity, so browser origin checks
     // apply to them as well as mutations (including opaque sandbox origins).
     let delivery_read = method == "GET" && (path.starts_with("/api/studio/projects/") && path.contains("/delivery/") || path=="/api/tasks" || path.starts_with("/api/tasks/") || path=="/api/pending-human-input" || path=="/api/permissions/queue" || path.starts_with("/api/permissions/queue/") || path=="/api/events" || path.starts_with("/api/events/"));
-    let delivery_read=delivery_read || cfg!(feature="consumer-beta") && matches!(method,"GET"|"HEAD") && path.starts_with("/api/");
+    let composio = path == "/api/mcp/composio" || path.starts_with("/api/mcp/composio/");
+    if composio && headers.get("host").is_some_and(|host| {
+        host.contains(['/', '@', '?', '#']) || !origin_is_local(&format!("http://{host}"))
+    }) {
+        return Some(json_response("403 Forbidden", r#"{"error":"host_not_allowed"}"#));
+    }
+    let delivery_read=delivery_read || composio || cfg!(feature="consumer-beta") && matches!(method,"GET"|"HEAD") && path.starts_with("/api/");
     if !delivery_read && !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {return None;}
     // Local webviews/proxies can legitimately be cross-site across loopback hosts.
     if headers.get("origin").is_some_and(|origin|origin_is_local(origin.trim()) && !((delivery_read || cfg!(feature="consumer-beta")) && origin.trim()=="null")) {return None;}
@@ -98,6 +104,18 @@ pub fn csrf_reject_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composio_rejects_foreign_hosts_and_opaque_origins() {
+        let endpoint = "/api/mcp/composio/tools/call";
+        for origin in ["null", "https://external.example"] {
+            assert!(csrf_reject_response("POST", endpoint, &header_map_origin(origin)).is_some());
+        }
+        let mut headers = HashMap::from([("host".into(), "external.example".into())]);
+        assert!(csrf_reject_response("GET", "/api/mcp/composio", &headers).is_some());
+        headers.insert("host".into(), "127.0.0.1:3876".into());
+        assert!(csrf_reject_response("POST", endpoint, &headers).is_none());
+    }
 
     #[cfg(feature="consumer-beta")]
     #[test]

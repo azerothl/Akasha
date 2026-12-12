@@ -236,12 +236,20 @@ impl FileJsonTask {
         if !matches!(self.stage, Stage::Generate) {
             return None;
         }
-        let mut request = crate::consumer_workflow::user_text(user_message).to_owned();
+        // Shorten the source list only. A path repeated in the instructions can
+        // be a required JSON key and must survive unchanged.
+        let request = crate::consumer_workflow::user_text(user_message)
+            .lines()
+            .map(|line| {
+                let Some(path) = quoted_path_line(line) else { return line.to_owned() };
+                self.sources.iter().find(|source| source.path == path)
+                    .map_or_else(|| line.to_owned(), |source| line.replacen(path, &source.name, 1))
+            })
+            .collect::<Vec<_>>().join("\n");
         let sources = self
             .sources
             .iter()
             .map(|source| {
-                request = request.replace(&source.path, &source.name);
                 serde_json::json!({ "file": source.name, "content": source.content })
             })
             .collect::<Vec<_>>();
@@ -337,6 +345,15 @@ mod tests {
             "[read_file file] ({} UTF-8 bytes):\n{content}",
             content.len()
         )
+    }
+
+    #[test]
+    fn explicit_json_key_survives_source_list_shortening() {
+        let file = path("input.csv");
+        let request = format!("Lis le fichier :\n\"{file}\"\nRetourne uniquement un objet JSON avec la clé \"{file}\".");
+        let mut task = FileJsonTask::parse(&request).unwrap();
+        task.observe(true, &input("abc")).unwrap();
+        assert_eq!(task.prompt(&request).unwrap().matches(&file).count(), 1);
     }
 
     #[test]

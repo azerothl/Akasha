@@ -132,7 +132,7 @@ fn execute(
             );
             ensure!(
                 state.inputs == snapshots,
-                "Les fichiers sources ont changé. Ouvrez une nouvelle tâche."
+                "Les fichiers sources ont changé. Conservez les résultats précédents et ouvrez une nouvelle tâche avec des chemins de sortie inutilisés."
             );
             validate_checkpoint(&state, &job.outputs)?;
             state
@@ -149,7 +149,7 @@ fn execute(
             for output in &job.outputs {
                 ensure!(
                     !file_exists(output)?,
-                    "Fichier de sortie déjà présent : {}",
+                    "Fichier de sortie déjà présent : {}. Choisissez des chemins de sortie inutilisés pour la nouvelle tâche.",
                     output.display()
                 );
             }

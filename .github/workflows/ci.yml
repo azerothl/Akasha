@@ -192,6 +192,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Test Expert qualification failure conditions
+        run: python3 -B -m unittest discover -s spec/dev/quality -p 'test_qualify332.py' -v
+      - name: Replay Expert qualification with a local simulated model
+        timeout-minutes: 8
+        run: |
+          python3 -B spec/dev/quality/qualify332.py \
+            --daemon "$PWD/target/debug/akasha-daemon" --model mock \
+            --evidence "$RUNNER_TEMP/qualification-332"
+      - name: Preserve Expert qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification-332-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qualification-332/*.json
+          if-no-files-found: warn
       - name: Chat and agent runtime regressions (isolated local fixtures)
         timeout-minutes: 5
         run: |

@@ -85,8 +85,9 @@ async fn tick(
         // Heartbeat/lease watchdog: interrupted tasks whose lease expired.
         if let Ok(expired) = task_store.expired_leases(now, 100) {
             for task_id in expired {
-                let _ = task_store.update_status(task_id, TaskStatus::Interrupted);
-                let _ = task_store.clear_lease(task_id);
+                if !task_store.interrupt_expired_lease(task_id, now)? {
+                    continue;
+                }
                 let _ = bus.send(
                     EventEnvelope::new(
                         EventType::ProgressUpdate,
