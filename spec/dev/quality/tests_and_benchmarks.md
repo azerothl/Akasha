@@ -2,6 +2,8 @@
 
 Ce document recense les tests unitaires, tests d’intégration et benchmarks du projet Akasha : ce qu’ils couvrent et comment les lancer.
 
+La [qualification Expert #332](QUALIFICATION_332.md) couvre les 34 scénarios du daemon en CI et sur les paquets Windows CPU et CUDA avec Ollama.
+
 ---
 
 ## 1. Lancer tous les tests

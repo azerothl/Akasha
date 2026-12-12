@@ -147,7 +147,8 @@ pub struct MemorySearchFilter {
     /// If true, include entries that have expired (expires_at < now). Default false.
     pub include_expired: bool,
     /// If true, also include unattributed (NULL) rows when filtering by session_id/entity_id/etc.
-    /// Default false (strict attribution). Set to true to include global/legacy entries.
+    /// Session filters only admit unassigned rows explicitly scoped to global_user.
+    /// Default false (strict attribution).
     pub include_global: bool,
 }
 
@@ -348,22 +349,27 @@ impl LongTermStore {
         &self,
         ids: &[String],
     ) -> anyhow::Result<Vec<(String, String)>> {
+        self.get_filtered_entries_content_by_ids(ids, None)
+    }
+
+    pub fn get_filtered_entries_content_by_ids(
+        &self,
+        ids: &[String],
+        filter: Option<&MemorySearchFilter>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let placeholders = ids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let (clause, params) = Self::filter_clause(filter);
+        let join = if clause.is_empty() { "WHERE" } else { "AND" };
+        let placeholders = vec!["?"; ids.len()].join(", ");
         let sql = format!(
-            "SELECT id, content FROM memory_entries WHERE id IN ({})",
-            placeholders
+            "SELECT id, content FROM memory_entries {clause} {join} id IN ({placeholders})"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let param_refs: Vec<&dyn rusqlite::ToSql> =
-            ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        let mut param_refs: Vec<&dyn rusqlite::ToSql> =
+            params.iter().map(|p| p.as_ref()).collect();
+        param_refs.extend(ids.iter().map(|s| s as &dyn rusqlite::ToSql));
         let rows = stmt.query_map(param_refs.as_slice(), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -646,7 +652,7 @@ impl LongTermStore {
             }
             if let Some(ref s) = f.session_id {
                 if f.include_global {
-                    conditions.push("(session_id IS NULL OR session_id = ?)");
+                    conditions.push("((session_id IS NULL AND scope = 'global_user') OR session_id = ?)");
                 } else {
                     conditions.push("session_id = ?");
                 }
@@ -1299,6 +1305,43 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].content, "s1 entry");
+    }
+
+    #[test]
+    fn session_recall_only_includes_own_and_explicit_global_entries() {
+        let f = NamedTempFile::new().unwrap();
+        let store = LongTermStore::open(f.path()).unwrap();
+        let emb = 1.0_f32.to_le_bytes();
+        let mut ids = Vec::new();
+        for (text, session, scope) in [
+            ("token owned", Some("A"), Some("session")),
+            ("token private", Some("B"), Some("session")),
+            ("token legacy", None, None),
+            ("token shared", None, Some("global_user")),
+        ] {
+            let id = store.insert_with_attribution(
+                text, &emb, "test", None, None, session, None, None, None, scope, None,
+            ).unwrap();
+            ids.push(id.to_string());
+        }
+        let filter = MemorySearchFilter {
+            session_id: Some("A".into()),
+            include_global: true,
+            ..Default::default()
+        };
+        let expected = vec!["token owned".to_owned(), "token shared".to_owned()];
+        let mut hits = store.search_by_embedding(&[1.0], 10, Some(&filter)).unwrap()
+            .into_iter().map(|hit| hit.content).collect::<Vec<_>>();
+        hits.sort();
+        assert_eq!(hits, expected);
+        for rows in [
+            store.search_by_keywords("token", 10, Some(&filter)).unwrap(),
+            store.get_filtered_entries_content_by_ids(&ids, Some(&filter)).unwrap(),
+        ] {
+            let mut hits = rows.into_iter().map(|(_, text)| text).collect::<Vec<_>>();
+            hits.sort();
+            assert_eq!(hits, expected);
+        }
     }
 
     #[test]

@@ -309,7 +309,7 @@ fn requested_read_target(request:&str)->Option<String> {
     let pattern=regex::Regex::new(r"(?i)(?:puis|ensuite|then)\s+(?:relis|relire|lis|read|re-read)\b").unwrap();
     let operation=pattern.find(request)?;
     let mut tail=request[operation.end()..].trim_start();
-    for prefix in ["the file ","le fichier ","file ","fichier "] {
+    for prefix in ["this file ","ce fichier ","the file ","le fichier ","file ","fichier "] {
         if tail.to_lowercase().starts_with(prefix) {tail=&tail[prefix.len()..];break;}
     }
     if regex::Regex::new(r"(?i)^(?:-le|-la|-les|it|them|le|la|les|son contenu|ce fichier|this file)(?:\b|$)").unwrap().is_match(tail) {return None;}
@@ -383,6 +383,8 @@ mod tests {
         progress.observe_success(request,"read_file",&["unrelated.txt".into()]);assert!(!progress.verified);
         progress.observe_success(request,"read_file",&[root.path().join("config.txt").display().to_string()]);assert!(progress.verified);
         progress.observe_success(request,"read_file",&["unrelated.txt".into()]);assert!(progress.verified);
+        assert_eq!(requested_read_target("Écris a.json puis relis ce fichier b.json.").as_deref(),Some("b.json"));
+        assert_eq!(requested_read_target("Write a.json then read this file \"b.json\".").as_deref(),Some("b.json"));
         assert!(requested_read_target("Crée le fichier puis relis-le.").is_none());
         assert_eq!(requested_read_target("Create config.txt then read other.txt").as_deref(),Some("other.txt"));
     }

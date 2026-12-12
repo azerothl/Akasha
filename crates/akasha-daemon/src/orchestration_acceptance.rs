@@ -188,9 +188,11 @@ fn only<T>(mut iter: impl Iterator<Item = T>) -> Option<T> {
     iter.next().is_none().then_some(first)
 }
 
+// Bind to the write immediately preceding the stated output contract.
 fn written_output(root: &Path, clause: &str) -> Option<PathBuf> {
     WRITE_JSON
-        .captures(clause)
+        .captures_iter(clause)
+        .last()
         .and_then(|matched| path_under_root(root, matched.get(1)?.as_str()))
 }
 
@@ -205,7 +207,7 @@ fn find_sum<'a>(root: &Path, request: &'a str) -> Option<SumRule<'a>> {
         else {
             continue;
         };
-        let Some(output) = written_output(root, clause) else {
+        let Some(output) = written_output(root, &clause[..field.start()]) else {
             continue;
         };
         let local = explicit_paths(root, clause);
@@ -268,7 +270,9 @@ fn find_comparison<'a>(root: &Path, request: &'a str) -> Option<CompareRule<'a>>
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| before_contract[compare.start()..].contains(name))
+                .is_some_and(|name| before_contract[compare.start()..]
+                    .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'))
+                    .any(|token| token.trim_end_matches('.') == name))
     }))?;
     let stop = Regex::new(&format!(
         r"(?i)\bsi (?:le )?{}\s+vaut\s+{}\s*,\s*(?:termine|arr[êe]te|interromps|stop)\b",
@@ -345,6 +349,38 @@ fn find_follow_up<'a>(root: &Path, request: &'a str) -> Option<FollowUpRule<'a>>
         count_field,
         total_field,
     })
+}
+
+/// A declared output cannot redirect this step into another file through a link.
+pub(crate) fn unlinked_output(root: &Path, path: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else { return false };
+    let root = crate::api_path_utils::strip_verbatim_prefix(root);
+    let path = crate::api_path_utils::strip_verbatim_prefix(path.to_path_buf());
+    let Ok(relative) = path.strip_prefix(&root) else { return false };
+    if relative.as_os_str().is_empty() { return false; }
+    let mut current = root;
+    for part in relative.components() {
+        let Component::Normal(name) = part else { return false };
+        current.push(name);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.is_symlink() { return false; }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 { return false; }
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.is_file() && meta.nlink() > 1 { return false; }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn read_scoped(root: &Path, path: &Path, policy: &ToolsPolicy) -> Result<Vec<u8>> {
@@ -788,8 +824,9 @@ pub(crate) fn recognized_outputs(user_request: &str) -> Vec<String> {
     }
     let mut outputs = BTreeSet::new();
     for clause in user_request.split("\n\n") {
-        if SUM_INTENT.is_match(clause) && INTEGER_FIELD.is_match(clause) {
-            if let Some(output) = written_output(Path::new(""), clause) {
+        if SUM_INTENT.is_match(clause) {
+            let Some(field) = INTEGER_FIELD.find(clause) else { continue };
+            if let Some(output) = written_output(Path::new(""), &clause[..field.end()]) {
                 outputs.insert(display_path(&output));
             }
         }
@@ -939,6 +976,37 @@ mod tests {
         }
         let denied = ToolsPolicy::default();
         assert!(validate_step(root, SUM, &deliverables, &denied).is_err());
+    }
+
+    #[test]
+    fn comparisons_use_complete_filenames_and_the_contract_output() {
+        let root = Path::new("");
+        let inputs = "workspace:/in/provisoire.json workspace:/in/receptions.csv";
+        let wrong = CONTROL_TAIL.replace("receptions.csv", "my_receptions.csv");
+        assert!(find_comparison(root, &format!("{inputs}\n{wrong}")).is_none());
+        let request = format!("{inputs} workspace:/in/my_receptions.csv\n{wrong}");
+        assert_eq!(find_comparison(root, &request).unwrap().source, Path::new("in/my_receptions.csv"));
+        let sum = format!("Écris workspace:/log.json. {SUM} Puis écris workspace:/fin.json.");
+        assert_eq!(find_sum(root, &sum).unwrap().output, Path::new("outputs/intermediaire.json"));
+        let request = CONTROL_TAIL.replace("Écris ", "Écris workspace:/log.json. Écris ");
+        assert_eq!(control_output(&request).as_deref(), Some("workspace:/outputs/controle.json"));
+    }
+
+    #[test]
+    fn guarded_writes_reject_redirected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(unlinked_output(root, &root.join("new/result.json")));
+        assert!(!unlinked_output(root, &root.join("../unexpected.json")));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::write(root.join("source.json"), "{}").unwrap();
+            symlink("source.json", root.join("output.json")).unwrap();
+            symlink(".", root.join("alias")).unwrap();
+            assert!(!unlinked_output(root, &root.join("output.json")));
+            assert!(!unlinked_output(root, &root.join("alias/source.json")));
+        }
     }
 
     #[test]

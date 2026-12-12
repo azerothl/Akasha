@@ -611,7 +611,7 @@ User message:\n{}",
                 store.insert_event(task_id, crate::file_json_task::ROUTE_EVENT, None,
                     &Utc::now().to_rfc3339())?;
             }
-            if let Some(payload) = logistics_request {
+            if let Some(payload) = &logistics_request {
                 store.insert_event(task_id, crate::logistics_workflow::REQUEST_EVENT,
                     Some(&serde_json::json!({"payload": payload, "incognito": incognito})),
                     &Utc::now().to_rfc3339())?;
@@ -679,6 +679,8 @@ User message:\n{}",
         {
             crate::direct_tool_task::LiteralFileTask::parse(&original_user_message_owned)
                 .map(|task| task.reason())
+                .or_else(|| crate::reconciliation::Reconciliation::parse(&original_user_message_owned)
+                    .map(|_| "purchase_reconciliation"))
                 .or(explicit_file_json.then_some(crate::file_json_task::ROUTE_EVENT))
                 .or(logistics_request.is_some().then_some(crate::logistics_workflow::REQUEST_EVENT))
         } else {

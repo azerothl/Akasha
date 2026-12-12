@@ -762,7 +762,7 @@ pub(crate) async fn execute_tool_call_impl(
         }
         "read_file" => {
             if let [path, mode] = args {
-                if mode == "--exact-utf8" && Path::new(path).is_absolute() {
+                if matches!(mode.as_str(), "--exact-utf8" | "--probe-utf8") && Path::new(path).is_absolute() {
                     use tokio::io::AsyncReadExt;
                     let path = resolve_tool_disk_path(path, workspace_root);
                     let result = async {
@@ -778,6 +778,9 @@ pub(crate) async fn execute_tool_call_impl(
                     }.await;
                     return match result {
                         Ok(content) => (true, format!("[read_file {}] full file ({} UTF-8 bytes):\n{}", path.display(), content.len(), content), None),
+                        Err(error) if mode == "--probe-utf8" && error.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                            (true, "[read_file] absent".into(), None),
                         Err(error) => (false, format!("[read_file] {error}"), None),
                     };
                 }
@@ -2927,7 +2930,9 @@ pub(crate) async fn execute_tool_call_impl(
                     return (false, format!("[{usage_tag}] {}", msg), None);
                 }
             }
-            match executor.write_file(&disk_path, &content).await {
+            let create_only = preserve_text && serde_json::from_str::<serde_json::Value>(&args[0])
+                .is_ok_and(|value| value["create_only"] == true);
+            match akasha_tools::write_file_with_mode(&disk_path, &content, &executor.policy, create_only).await {
                 Ok(res) => {
                     let msg = if res.success {
                         format!("[{usage_tag} {}] {}", disk_path.display(), res.summary)
