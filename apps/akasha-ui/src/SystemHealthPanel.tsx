@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNotifyOnMessage } from "./notifications/useNotifyOnMessage";
 import { PermissionsQueuePanel } from "./PermissionsQueuePanel";
+import { BrainPilotPanel } from "./BrainPilotPanel";
 
 type LocaleId = "fr" | "en";
 
@@ -90,6 +91,15 @@ function summarizeRecall(jsonStr: string, summaryUnavailable: string, locale: Lo
       : [`${keys.length} indicateur(s) disponibles (voir détails techniques).`];
   }
   return [parts.slice(0, 4).join(" · ")];
+}
+
+function isBrainPilotConfigured(statusText: string): boolean {
+  try {
+    const { server_names: servers } = JSON.parse(statusText);
+    return Array.isArray(servers) && servers.includes("akasha_brain");
+  } catch {
+    return false;
+  }
 }
 
 function summarizeMcp(statusText: string, runtimeText: string, summaryUnavailable: string, locale: LocaleId): string[] {
@@ -446,6 +456,9 @@ export function SystemHealthPanel({ sessionId, fetchEndpoint, requestEndpoint, e
         expert={expert}
         detailsLabel={labels.detailsToggle}
       />
+      {expert && requestEndpoint && isBrainPilotConfigured(mcpStatusJson) ? (
+        <BrainPilotPanel request={requestEndpoint} locale={locale} />
+      ) : null}
       <HealthCard
         title={labels.terminalHeading}
         lines={terminalLines}
