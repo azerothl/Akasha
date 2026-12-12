@@ -874,6 +874,15 @@ pub(crate) async fn run_message_via_llm(
     let direct_tool = if code_studio_disk_task || web_account_task {None}else{crate::direct_tool_task::named_tool(clean_message)};
     let durable_tool_task = web_account_task || direct_tool.is_some();
     let orch_disk_deliverables = clean_message.contains(ORCH_DISK_DELIVERABLES_MARKER);
+    let guarded_stage = if is_subagent && clean_message.contains(crate::orchestration_acceptance::WRITE_SCOPE_MARKER) {
+        Some(TaskStore::open(&store_path).and_then(|store| store.get_events(task_id)).ok()
+            .and_then(|events| events.into_iter()
+                .find(|event| event.event_type == "orchestration_stage_write_scope"))
+            .and_then(|event| event.payload)
+            .unwrap_or_default())
+    } else {
+        None
+    };
     // Slim prompt for embedded + small Ollama (also for subagents — full RULE dumps cause rule-echo).
     let embedded_compact = embedded_primary_route && !code_studio_disk_task;
     // Code Studio tasks run on studio-projects/* disk roots: do not treat user prompts as
@@ -2190,7 +2199,20 @@ pub(crate) async fn run_message_via_llm(
         let mut chat_effect_repairs = 0u32;
         let mut chat_completion_repairs = 0u32;
         let mut chat_readback = crate::chat_contract::PostMutationRead::new(tool_disk_workspace_root.clone());
-        let mut literal_file_task = if !code_studio_disk_task && is_subagent
+        let prepared_json_task = guarded_stage.as_ref().and_then(|scope| {
+            let item = &scope["document"];
+            let path = item["path"].as_str()?;
+            let read_path = crate::api::resolve_tool_disk_path(path, Some(&tool_disk_workspace_root));
+            Some(crate::direct_tool_task::LiteralFileTask::PreparedJson {
+                path: path.to_owned(),
+                read_path: read_path.to_str()?.to_owned(),
+                content: item["content"].as_str()?.to_owned(),
+                written: false,
+            })
+        });
+        let mut literal_file_task = if prepared_json_task.is_some() {
+            prepared_json_task
+        } else if guarded_stage.is_none() && !code_studio_disk_task && is_subagent
             && tools_executor_snapshot.is_some()
         {
             crate::direct_tool_task::LiteralFileTask::parse(clean_message)
@@ -2216,7 +2238,21 @@ pub(crate) async fn run_message_via_llm(
             }
         }
         let mut read_progress = crate::reconciliation::ReadProgress::default();
-        let mut file_json_task = if literal_file_task.is_none() && reconciliation.is_none()
+        let stage_json = guarded_stage.as_ref().and_then(|scope| {
+            let job = &scope["json_assignment"];
+            let paths = serde_json::from_value::<Vec<String>>(job["sources"].clone()).ok()?;
+            let request = job["request"].as_str()?;
+            let target = job["target"].as_str()?.to_owned();
+            let task = crate::file_json_task::FileJsonTask::from_scoped_files(&paths, target, request)?;
+            Some((task, request))
+        });
+        let (scoped_json_task, scoped_json_request) = match stage_json {
+            Some((task, request)) => (Some(task), Some(request)),
+            None => (None, None),
+        };
+        let mut file_json_task = if scoped_json_task.is_some() {
+            scoped_json_task
+        } else if literal_file_task.is_none() && reconciliation.is_none()
             && !code_studio_disk_task && !is_subagent
             && assigned_agent == "conversation"
             && store.has_event(task_id, crate::file_json_task::ROUTE_EVENT).unwrap_or(false)
@@ -2577,7 +2613,7 @@ pub(crate) async fn run_message_via_llm(
             };
             let file_json_prompt = file_json_task.as_ref()
                 .filter(|_| scope_unchanged)
-                .and_then(|task| task.prompt(clean_message));
+                .and_then(|task| task.prompt(scoped_json_request.unwrap_or(clean_message)));
             let file_json_generation = file_json_prompt.is_some();
             if let Some(mut prompt) = file_json_prompt {
                 if let Some(error) = &file_json_retry {
@@ -3003,7 +3039,8 @@ pub(crate) async fn run_message_via_llm(
                             local_protocol_error && protocol_retry_count < 3
                                 && (code_studio_disk_task || !error_text.contains("Unadvertised Qwen function"))
                         };
-                        if (code_studio_disk_task || durable_tool_task || (provider_parse_error && request_had_native_tools)) && retry_allowed {
+                        if (code_studio_disk_task || durable_tool_task || (provider_parse_error && request_had_native_tools)
+                            || guarded_stage.is_some() && protocol_retry_count == 0) && retry_allowed {
                             if provider_parse_error && !code_studio_disk_task && !durable_tool_task {
                                 current_prompt.push_str("\nIn the next native tool call, use forward slashes in Windows filesystem arguments. Preserve the exact path and operation.\n");
                             }
@@ -3148,7 +3185,9 @@ pub(crate) async fn run_message_via_llm(
             let mut parsed_tool_calls = literal_file_call.map(|call| vec![call]).or_else(|| tools_executor_snapshot.as_ref().filter(|_| !requested_tool_example).and_then(|_| {
                 let calls = if code_studio_disk_task {super::studio_conversation::parse_calls_for_turn(&response,turn_tool_names.as_deref())}
                     else if let Some(name)=direct_tool {super::studio_conversation::parse_calls_for_turn(&response,Some(&[name.to_owned(),"ask_user".into()]))}
-                    else {parse_tool_calls(&response)};
+                    else if is_subagent && orch_disk_deliverables {
+                        crate::api_tool_parser::parse_orchestrated_tool_calls(&response)
+                    } else {parse_tool_calls(&response)};
                 if calls.is_empty() {
                     None
                 } else {
@@ -3639,6 +3678,34 @@ pub(crate) async fn run_message_via_llm(
                         let effective_role_tool = if actual_tool.is_empty() {
                             if tool_args.is_empty() { "read_skill" } else { "run_command" }
                         } else { actual_tool.as_str() };
+                        if let Some(scope) = guarded_stage.as_ref() {
+                            let paths = scope["paths"].as_array().into_iter().flatten()
+                                .filter_map(serde_json::Value::as_str).collect::<Vec<_>>();
+                            let allowed = actual_tool == "read_file" || actual_tool == "write_file"
+                                && crate::api::parse_write_file_request(tool_args).is_some_and(|(path, _)| {
+                                    let root = &tool_disk_workspace_root;
+                                    crate::studio_tool_contract::bounded_path(root, &path).ok().is_some_and(|candidate| {
+                                        crate::orchestration_acceptance::unlinked_output(root, &candidate)
+                                            && paths.iter().any(|expected| {
+                                            crate::studio_tool_contract::bounded_path(root, expected)
+                                                .is_ok_and(|allowed| {
+                                                    let allowed = crate::api_path_utils::strip_verbatim_prefix(allowed);
+                                                    let candidate = crate::api_path_utils::strip_verbatim_prefix(candidate.clone());
+                                                    crate::chat_contract::path_key(&allowed.to_string_lossy())
+                                                        == crate::chat_contract::path_key(&candidate.to_string_lossy())
+                                                })
+                                        })
+                                    })
+                                });
+                            if !allowed {
+                                run_outcome.failed_tool_calls += 1;
+                                tool_results.push(format!(
+                                    "[{actual_tool}] Non exécuté. Cette étape accepte la lecture et l'écriture de ses seuls livrables : {}.",
+                                    paths.join(", ")
+                                ));
+                                continue;
+                            }
+                        }
                         if web_account_task && !crate::web_account_task::supported_tool(effective_role_tool) {
                             run_outcome.failed_tool_calls += 1;
                             tool_results.push(format!("[{effective_role_tool}] Not executed: this account operation supports only its advertised synchronous tools. Preserve any verified account; never register it again."));
@@ -4867,7 +4934,12 @@ pub(crate) async fn run_message_via_llm(
                                 web_account_action_succeeded = true;
                             }
                             if actual_tool == "web_fetch" { chat_source_fetched = true; }
-                            chat_readback.observe_success(clean_message,&actual_tool,tool_args);
+                            let readback_request = if guarded_stage.is_some() {
+                                "puis relis ce fichier"
+                            } else {
+                                clean_message
+                            };
+                            chat_readback.observe_success(readback_request, &actual_tool, tool_args);
                             if crate::studio_tool_contract::is_file_mutation(&actual_tool)
                                 || matches!(actual_tool.as_str(), "run_command" | "run_terminal" | "run_in_container" | "rename_path" | "move_tree" | "copy_path") {
                                 chat_mutation_succeeded = true;
@@ -5717,7 +5789,8 @@ pub(crate) async fn run_message_via_llm(
             let missing_source = !code_studio_disk_task && crate::chat_contract::requires_source_fetch(clean_message)
                 && chat_search_succeeded && !chat_source_fetched;
             let missing_read = !code_studio_disk_task && chat_mutation_succeeded
-                && crate::chat_contract::requires_post_write_read(clean_message) && !chat_readback.verified;
+                && (guarded_stage.is_some() || crate::chat_contract::requires_post_write_read(clean_message))
+                && !chat_readback.verified;
             if missing_source || missing_read {
                 let missing = if missing_source { "Open the actual result source with web_fetch and cite its content; search snippets alone do not fulfill the user's explicit request to open the source." }
                     else { "Use read_file for the subsequent read requested by the user: respect its explicit target, or the changed file when the user refers back to it. Answer from the observed contents. This requested read is still missing." };

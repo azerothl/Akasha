@@ -128,6 +128,7 @@ pub(crate) mod direct_tool_task;
 mod file_json_task;
 mod logistics_rules;
 mod logistics_workflow;
+mod orchestration_acceptance;
 mod reconciliation;
 mod short_answer;
 mod session_fact;

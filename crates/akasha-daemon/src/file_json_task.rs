@@ -77,6 +77,34 @@ pub(crate) struct FileJsonTask {
 }
 
 impl FileJsonTask {
+    /// An already scoped orchestration step reads its sources once, then
+    /// generates one JSON object. The regular tool lane enforces file policy.
+    pub(crate) fn from_scoped_files(paths: &[String], target: String, request: &str) -> Option<Self> {
+        if paths.is_empty() || paths.len() > MAX_SOURCES {
+            return None;
+        }
+        local_absolute_file(&target)?;
+        if !Path::new(&target).extension()?.eq_ignore_ascii_case("json") {
+            return None;
+        }
+        let target_key = crate::chat_contract::path_key(&target);
+        let mut names = std::collections::HashSet::new();
+        let mut sources = Vec::with_capacity(paths.len());
+        for path in paths {
+            let name = local_absolute_file(path)?;
+            if crate::chat_contract::path_key(path) == target_key
+                || !names.insert(crate::chat_contract::path_key(name))
+            {
+                return None;
+            }
+            sources.push(Source { path: path.clone(), name: name.into(), content: None });
+        }
+        Some(Self {
+            sources, next_source: 0, input_bytes: 0, destination: Some(target),
+            french: FRENCH.is_match(request), stage: Stage::Read,
+        })
+    }
+
     pub(crate) fn parse(message: &str) -> Option<Self> {
         let request = crate::consumer_workflow::user_text(message).trim();
         if request.len() > MAX_INPUT_BYTES {

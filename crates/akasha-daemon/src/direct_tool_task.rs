@@ -148,6 +148,7 @@ impl VerifiedCopy {
 
 pub(crate) enum LiteralFileTask {
     Copy(VerifiedCopy),
+    PreparedJson { path: String, read_path: String, content: String, written: bool },
     Read { path: String, french: bool },
     Search { path: String, query: String, french: bool },
     Calendar(crate::calendar_intent::CalendarIntent),
@@ -223,6 +224,7 @@ impl LiteralFileTask {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::Copy(_) => "verified_file_copy",
+            Self::PreparedJson { .. } => "verified_json_write",
             Self::Read { .. } => "literal_file_read",
             Self::Search { .. } => "literal_file_search",
             Self::Calendar(_) => "local_calendar_query",
@@ -244,7 +246,7 @@ impl LiteralFileTask {
             Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
             Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
             Self::Calendar(calendar) => calendar.preview(),
-            Self::MemoryStore { .. } | Self::Schedule { .. } => return None,
+            Self::MemoryStore { .. } | Self::Schedule { .. } | Self::PreparedJson { .. } => return None,
             Self::Preview(_) => return None,
         })
     }
@@ -252,6 +254,15 @@ impl LiteralFileTask {
     pub(crate) fn call(&self) -> Option<(String, Vec<String>)> {
         match self {
             Self::Copy(copy) => copy.call(),
+            Self::PreparedJson { path, read_path, content, written } => {
+                if *written {
+                    Some(("read_file".into(), vec![read_path.clone(), "--exact-utf8".into()]))
+                } else {
+                    Some(("write_file".into(), vec![serde_json::json!({
+                        "path":path,"content":content,"preserve_text":true
+                    }).to_string()]))
+                }
+            }
             Self::Read { path, .. } | Self::Search { path, .. } => {
                 Some(("read_file".into(), vec![path.clone(), "--exact-utf8".into()]))
             }
@@ -270,6 +281,16 @@ impl LiteralFileTask {
         }
         match self {
             Self::Copy(copy) => copy.observe(success, result).map(|answer| answer.map(str::to_owned)),
+            Self::PreparedJson { path, content, written, .. } => {
+                if !*written {
+                    *written = true;
+                    return Ok(None);
+                }
+                if exact_read_body(result)? != content {
+                    return Err(format!("Le fichier {path} diffère du document JSON préparé."));
+                }
+                Ok(Some(format!("Document JSON écrit et relu dans {path}.")))
+            }
             Self::Read { french, .. } => {
                 let body = exact_read_body(result)?;
                 let reply = if body.is_empty() {
