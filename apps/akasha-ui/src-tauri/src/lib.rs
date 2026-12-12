@@ -2,6 +2,7 @@
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 mod startup_probe;
+mod brain_review;
 
 const DAEMON_PORT: u16 = 3876;
 const TASK_POLL_INTERVAL_MS: u64 = 1500;
@@ -2895,6 +2896,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             startup_probe::record_startup_probe,
+            brain_review::brain_review,
             check_health,
             get_daemon_launch_config,
             get_router_metrics,
