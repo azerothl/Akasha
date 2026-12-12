@@ -110,6 +110,10 @@ pub mod cron_watch;
 pub mod terminal_pty;
 pub mod http_get_cache;
 pub mod mcp_runtime;
+#[cfg(not(feature = "consumer-beta"))]
+mod composio_relay;
+#[cfg(not(feature = "consumer-beta"))]
+mod composio_config;
 pub mod plugin_install;
 pub mod plugin_hook_bus;
 pub mod plugins;
@@ -121,6 +125,7 @@ pub mod agent_profiles;
 pub(crate) mod chat_contract;
 pub(crate) mod web_account_task;
 pub(crate) mod direct_tool_task;
+mod reconciliation;
 mod short_answer;
 mod session_fact;
 pub mod dashboards;

@@ -944,6 +944,17 @@ impl LLMRouter {
                             return Ok(resp);
                         }
                         Err(e) => {
+                            let detail = e.to_string();
+                            if entry.provider == "ollama"
+                                && request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                                && detail.contains("error parsing tool call")
+                                && detail.contains("string escape code")
+                            {
+                                // The unchanged native schema will repeat this parse failure.
+                                // Let the agent repair its transport before trying again.
+                                let _ = bridge_handle.await;
+                                return Err(crate::provider::format_provider_error(&entry.provider, &e));
+                            }
                             if provider_error_is_context_window_exceeded(&e) {
                                 warn!(
                                     error = %e,

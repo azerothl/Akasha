@@ -648,6 +648,8 @@ User message:\n{}",
         {
             crate::direct_tool_task::LiteralFileTask::parse(&original_user_message_owned)
                 .map(|task| task.reason())
+                .or_else(|| crate::reconciliation::Reconciliation::parse(&original_user_message_owned)
+                    .map(|_| "purchase_reconciliation"))
         } else {
             None
         };
