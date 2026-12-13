@@ -48,6 +48,12 @@ export function NavIcon({ id }: Props) {
           <path d="M8 7h8M8 11h8" />
         </svg>
       );
+    case "illustrationStudio":
+      return (
+        <svg {...svgProps}>
+          <path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3zM4 7.5l8 4.5 8-4.5M12 12v9" />
+        </svg>
+      );
     case "notes":
       return (
         <svg {...svgProps}>

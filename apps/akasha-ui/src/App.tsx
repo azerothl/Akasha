@@ -102,6 +102,7 @@ const UsageDashboardPanel = deferPanel(() => import("./components/UsageDashboard
 const ComparePanel = deferPanel(() => import("./panels/ComparePanel").then(m => ({ default: m.ComparePanel })));
 const CookbookPanel = deferPanel(() => import("./panels/CookbookPanel").then(m => ({ default: m.CookbookPanel })));
 const DeepResearchPanel = deferPanel(() => import("./panels/DeepResearchPanel").then(m => ({ default: m.DeepResearchPanel })));
+const IllustrationStudioPanel = deferPanel(() => import("./illustration/IllustrationStudioPanel").then(m => ({ default: m.IllustrationStudioPanel })));
 const NotesPanel = deferPanel(() => import("./components/NotesPanel").then(m => ({ default: m.NotesPanel })));
 const CreateTaskDialog = deferPanel(() => import("./components/CreateTaskDialog").then(m => ({ default: m.CreateTaskDialog })));
 const ThemeEditorPanel = deferPanel(() => import("./components/ThemeEditorPanel").then(m => ({ default: m.ThemeEditorPanel })));
@@ -7529,6 +7530,12 @@ function App() {
         {(tab === "modules" || visitedTabs.has("modules")) && (
           <section id="panel-modules" role="tabpanel" aria-labelledby="tab-modules" className="panel modules-panel-wrap" hidden={tab !== "modules"}>
             <ModulesPanel fetchEndpoint={fetchSystemEndpoint} locale={locale} />
+          </section>
+        )}
+
+        {(tab === "illustrationStudio" || visitedTabs.has("illustrationStudio")) && (
+          <section id="panel-illustrationStudio" role="tabpanel" aria-labelledby="tab-illustrationStudio" className="panel" hidden={tab !== "illustrationStudio"}>
+            <IllustrationStudioPanel />
           </section>
         )}
 

@@ -4,6 +4,7 @@ export type Tab =
   | "research"
   | "cookbook"
   | "notes"
+  | "illustrationStudio"
   | "modules"
   | "scheduled"
   | "router"
@@ -28,6 +29,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: "compare", labelKey: "tabs.compare", group: "workspace", shortcut: "2" },
   { id: "research", labelKey: "tabs.research", group: "workspace", shortcut: "3" },
   { id: "cookbook", labelKey: "tabs.cookbook", group: "workspace" },
+  { id: "illustrationStudio", labelKey: "tabs.illustrationStudio", group: "workspace" },
   { id: "notes", labelKey: "tabs.notes", group: "workspace" },
   { id: "modules", labelKey: "tabs.modules", group: "workspace" },
   { id: "tasks", labelKey: "tabs.tasks", group: "operations", shortcut: "4" },
