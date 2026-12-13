@@ -19,11 +19,3 @@ export function getCached<T>(key: string, ttlMs: number = CACHE_TTL_MS): T | nul
 export function setCached<T>(key: string, data: T): void {
   cache.set(key, { data, ts: Date.now() });
 }
-
-export function isCacheFresh(key: string, ttlMs: number = CACHE_TTL_MS): boolean {
-  const entry = cache.get(key);
-  if (!entry) return false;
-  return Date.now() - entry.ts < ttlMs;
-}
-
-export const TAB_CACHE_TTL = CACHE_TTL_MS;

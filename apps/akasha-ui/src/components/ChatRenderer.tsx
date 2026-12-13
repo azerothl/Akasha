@@ -1,4 +1,4 @@
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, memo, type ReactNode } from "react";
 import { ModelUsageBadge } from "./ModelUsageBadge";
 import { preprocessDataUrlImages } from "../preprocessDataUrlImages";
 import { preprocessMessagePaths } from "../preprocessMessagePaths";
@@ -38,10 +38,28 @@ type Props = {
   agentAvatar?: string;
   agentName?: string;
   renderMapVisual?: (m: ChatMessage) => ReactNode;
-  renderAskUserChoice?: (choice: string, index: number) => ReactNode;
+  renderAskUserChoice?: (choice: string, index: number, row: ChatMessage, ask: AskUserData) => ReactNode;
   onOpenTaskDetail?: (taskId: string) => void;
   taskDetailLabel?: string;
+  locale?: string;
 };
+
+// Keep controls, live maps and task metadata outside the memoized subtree. The
+// previous render is retained only for this mounted row, not in a global cache.
+const ChatMarkdown = memo(function ChatMarkdown({ role, text, onPathClick }: {
+  role: "user" | "assistant" | "question";
+  text: string;
+  onPathClick?: Props["onPathClick"];
+}) {
+  const display = role === "question" ? text : preprocessMessagePaths(
+    preprocessDataUrlImages(blurSecrets(role === "assistant" ? redactDisplaySecrets(text) : text)),
+  );
+  return (
+    <Suspense fallback={<span className="markdown-rendered">…</span>}>
+      <LazyMarkdownContent onPathClick={onPathClick}>{display}</LazyMarkdownContent>
+    </Suspense>
+  );
+});
 
 export function ChatRenderer({
   messages,
@@ -54,7 +72,10 @@ export function ChatRenderer({
   renderAskUserChoice,
   onOpenTaskDetail,
   taskDetailLabel = "View task",
+  locale = "fr",
 }: Props) {
+  const userLabel = locale === "en" ? "You" : "Vous";
+  const systemLabel = locale === "en" ? "System" : "Système";
   return (
     <div className="chat-messages-column">
       {messages.map((m, i) => {
@@ -72,7 +93,7 @@ export function ChatRenderer({
                 <img src={agentAvatar} alt="" className="message-avatar message-avatar-assistant" />
               ) : null}
               <span className="role" aria-hidden>
-                {m.role === "user" ? "Vous" : m.role === "system" ? "Système" : agentName}
+                {m.role === "user" ? userLabel : m.role === "system" ? systemLabel : agentName}
               </span>
             </div>
             {m.role === "system" ? (
@@ -82,16 +103,14 @@ export function ChatRenderer({
             ) : askUserData ? (
               <div className="message-ask-user-card">
                 <div className="message-ask-user-question markdown-rendered">
-                  <Suspense fallback={<span>…</span>}>
-                    <LazyMarkdownContent>{askUserData.question}</LazyMarkdownContent>
-                  </Suspense>
+                  <ChatMarkdown role="question" text={askUserData.question} />
                 </div>
                 {askUserData.context ? <p className="message-ask-user-context">{askUserData.context}</p> : null}
                 {askUserData.choices?.length ? (
                   <div className="message-ask-user-choices">
                     {askUserData.choices.map((choice, j) =>
                       renderAskUserChoice ? (
-                        renderAskUserChoice(choice, j)
+                        renderAskUserChoice(choice, j, m, askUserData)
                       ) : (
                         <span key={j} className="message-ask-user-choice-tag">
                           {choice}
@@ -103,17 +122,7 @@ export function ChatRenderer({
               </div>
             ) : (
               <div className="text markdown-rendered">
-                <Suspense fallback={<span className="markdown-rendered">…</span>}>
-                  <LazyMarkdownContent onPathClick={onPathClick}>
-                    {preprocessMessagePaths(
-                      preprocessDataUrlImages(
-                        m.role === "assistant"
-                          ? blurSecrets(redactDisplaySecrets(m.text))
-                          : blurSecrets(m.text),
-                      ),
-                    )}
-                  </LazyMarkdownContent>
-                </Suspense>
+                <ChatMarkdown role={m.role} text={m.text} onPathClick={onPathClick} />
                 {m.streaming ? <span className="message-streaming-caret" aria-hidden /> : null}
               </div>
             )}
