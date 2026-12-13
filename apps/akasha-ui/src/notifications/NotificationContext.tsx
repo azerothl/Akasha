@@ -106,11 +106,3 @@ export function useNotifications(): NotificationContextValue {
   }
   return ctx;
 }
-
-/** Safe hook for optional notification usage outside provider (returns no-op). */
-export function useNotifyOptional(): Pick<NotificationContextValue, "notify"> {
-  const ctx = useContext(NotificationContext);
-  return {
-    notify: ctx?.notify ?? (() => ""),
-  };
-}

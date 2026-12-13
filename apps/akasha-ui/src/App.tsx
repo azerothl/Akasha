@@ -17,13 +17,8 @@ import { useI18n } from "./useI18n";
 
 
 import { AppNavigation } from "./components/AppNavigation";
-import { FreeModelsPanel } from "./components/FreeModelsPanel";
 import "./components/consumerFlows.css";
 import {MemoryEntryActions} from "./components/MemoryEntryActions";
-import {ConsumerOrganizationPanel} from "./components/ConsumerOrganizationPanel";
-import {ConsumerWatchPanel} from "./components/ConsumerWatchPanel";
-import {ConsumerHome} from "./components/ConsumerHome";
-import {ConsumerBackupPanel} from "./components/ConsumerBackupPanel";
 import {useConsumerProfile} from "./components/useConsumerProfile";
 import { RemoteConsentPicker, type RemoteConsent } from "./components/RemotePrivacy";
 import { PermissionsBell } from "./components/PermissionsBell";
@@ -42,6 +37,7 @@ import { AppNotificationsSync } from "./components/AppNotificationsSync";
 import { useNotify } from "./notifications/useNotifyOnMessage";
 import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
+import { ChatViewport } from "./components/ChatViewport";
 import { ChatCompositionBar, type ComposerMode } from "./components/ChatCompositionBar";
 import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
 
@@ -88,6 +84,11 @@ const RelationGraph = deferPanel(() => import("relation-graph/react"));
 const GeoMapView = deferPanel(() => import("./GeoMapView").then(m => ({ default: m.GeoMapView })));
 const SystemHealthPanel = deferPanel(() => import("./SystemHealthPanel").then(m => ({ default: m.SystemHealthPanel })));
 import type { UserRagDocument } from "./components/UserRagPanel";
+const FreeModelsPanel = deferPanel(() => import("./components/FreeModelsPanel").then(m => ({ default: m.FreeModelsPanel })));
+const ConsumerOrganizationPanel = deferPanel(() => import("./components/ConsumerOrganizationPanel").then(m => ({ default: m.ConsumerOrganizationPanel })));
+const ConsumerWatchPanel = deferPanel(() => import("./components/ConsumerWatchPanel").then(m => ({ default: m.ConsumerWatchPanel })));
+const ConsumerHome = deferPanel(() => import("./components/ConsumerHome").then(m => ({ default: m.ConsumerHome })));
+const ConsumerBackupPanel = deferPanel(() => import("./components/ConsumerBackupPanel").then(m => ({ default: m.ConsumerBackupPanel })));
 const UserRagPanel = deferPanel(() => import("./components/UserRagPanel").then(m => ({ default: m.UserRagPanel })));
 const PluginCatalogPanel = deferPanel(() => import("./components/PluginCatalogPanel").then(m => ({ default: m.PluginCatalogPanel })));
 const ModulesPanel = deferPanel(() => import("./components/ModulesPanel").then(m => ({ default: m.ModulesPanel })));
@@ -689,6 +690,16 @@ type ChatMessageRow = {
   mapVisual?: ChatMapVisual;
   usage?: ModelUsageStats;
 };
+
+type ChatHistory = { session_id?: string; turns?: Array<{ role: string; content: string }> };
+
+function historyRows(sid: string, turns: ChatHistory["turns"] = []): ChatMessageRow[] {
+  return turns.map(({ role, content: text }) => {
+    if (role !== "assistant") return { role: role === "user" ? "user" : "system", text };
+    const mapVisual = extractChatMapVisualFromAssistantText(text) ?? tryLoadCachedChatMapVisual(sid, text);
+    return mapVisual ? { role, text, mapVisual } : { role, text };
+  });
+}
 
 function findLastChatAssistantIndex(messages: ChatMessageRow[], taskId: string): number {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -2459,6 +2470,7 @@ function App() {
       return null;
     }
   });
+  const initialSessionId = useRef(sessionId);
   useChatDraftRecovery(message, sessionId);
   const [chatThreads, setChatThreads] = useState<ChatThreadEntry[]>(() => loadChatThreadsInitial());
   const [chatThreadSearch, setChatThreadSearch] = useState("");
@@ -2565,7 +2577,24 @@ function App() {
   const [cannotDoDraft, setCannotDoDraft] = useState("");
   /** Attachments for the next message: images (vision) and documents (text appended to message). */
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; typ: "image" | "document"; content_base64: string; mime_type: string }>>([]);
-  const chatEndRef = useRef<HTMLDivElement>(null);
+  // IPC reads cannot be aborted; only the latest requested history may populate the chat.
+  const historyVersion = useRef(0);
+  // History turns have no stable IDs. Keep the draft editable, but do not
+  // race a send against a read or try to deduplicate equal message texts.
+  const [historyLoading, setHistoryLoading] = useState(true);
+  // Slash results are not part of daemon history. Hold late confirmations only
+  // in memory until the originating thread is visible and its history is ready.
+  const [lateSlashResults, setLateSlashResults] = useState<Array<{ sid: string; row: ChatMessageRow }>>([]);
+  useEffect(() => {
+    if (!lateSlashResults.length) return;
+    const ready = lateSlashResults.filter(item => item.sid === sessionId && !historyLoading);
+    const consumed = new Set(ready);
+    for (const item of lateSlashResults) {
+      if (!chatThreads.some(thread => thread.id === item.sid)) consumed.add(item);
+    }
+    if (ready.length) setMessages(prev => [...prev, ...ready.map(item => item.row)]);
+    if (consumed.size) setLateSlashResults(prev => prev.filter(item => !consumed.has(item)));
+  }, [lateSlashResults, sessionId, historyLoading, chatThreads]);
   const subagentsDetailRef = useRef<HTMLDivElement>(null);
   const chatInlineReplyRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
@@ -2894,50 +2923,36 @@ function App() {
   // Load conversation history on mount (use persisted session_id so it survives UI restart).
   // If session is empty, fetch user profile and optionally first-message (onboarding or daily greeting).
   useEffect(() => {
+    const version = ++historyVersion.current;
     let cancelled = false;
+    const stale = () => cancelled || version !== historyVersion.current;
     (async () => {
       try {
-        const data = await invoke<{ session_id?: string; turns?: Array<{ role: string; content: string }> }>(
+        const data = await invoke<ChatHistory>(
           "get_memory_short_term",
-          { sessionId: sessionId ?? undefined, port: DAEMON_PORT }
+          { sessionId: initialSessionId.current ?? undefined, port: DAEMON_PORT }
         );
-        if (cancelled) return;
-        if (data?.session_id && (data.turns?.length ?? 0) > 0) {
-          const sid = data.session_id;
-          const rows = data.turns!.map((t) => ({
-            role: (t.role === "user" ? "user" : t.role === "assistant" ? "assistant" : "system") as "user" | "assistant" | "system",
-            text: t.content,
-          }));
-          setMessages(
-            rows.map((m) => {
-              if (m.role !== "assistant") return m;
-              const mapVisual =
-                extractChatMapVisualFromAssistantText(m.text) ?? tryLoadCachedChatMapVisual(sid, m.text);
-              return mapVisual ? { ...m, mapVisual } : m;
-            }),
-          );
+        if (stale()) return;
+        // Only wait for the history itself, not optional onboarding/greetings.
+        setHistoryLoading(false);
+        if (data?.session_id) {
           setSessionId(data.session_id);
           try {
             localStorage.setItem(AKASHA_SESSION_ID_KEY, data.session_id);
           } catch {
             /* ignore */
           }
-        } else if (data?.session_id) {
-          setSessionId(data.session_id);
-          try {
-            localStorage.setItem(AKASHA_SESSION_ID_KEY, data.session_id);
-          } catch {
-            /* ignore */
-          }
-          // Session empty: show onboarding, or proactive check-in, or first-today greeting
-          if ((data.turns?.length ?? 0) === 0) {
+          if (data.turns?.length) {
+            setMessages(historyRows(data.session_id, data.turns));
+          } else {
+            // Session empty: onboarding, proactive check-in, or first-today greeting.
             try {
               const profile = await invoke<{ how_to_call?: string; onboarding_completed?: boolean }>("get_user_profile", { port: DAEMON_PORT });
-              if (cancelled) return;
+              if (stale()) return;
               const needsOnboarding = !profile?.how_to_call?.trim() || !profile?.onboarding_completed;
               if (needsOnboarding) {
                 const first = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "onboarding", port: DAEMON_PORT });
-                if (cancelled) return;
+                if (stale()) return;
                 const msg = first?.message?.trim();
                 if (msg && first?.session_id) {
                   setMessages([{ role: "assistant", text: msg }]);
@@ -2950,12 +2965,12 @@ function App() {
                 }
               } else {
                 const proactive = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "proactive", port: DAEMON_PORT });
-                if (cancelled) return;
+                if (stale()) return;
                 let msg = proactive?.message?.trim();
                 let sid = proactive?.session_id;
                 if (!msg && sid) {
                   const firstToday = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "first_today", port: DAEMON_PORT });
-                  if (cancelled) return;
+                  if (stale()) return;
                   msg = firstToday?.message?.trim();
                   sid = firstToday?.session_id;
                 }
@@ -2975,7 +2990,7 @@ function App() {
           }
         }
       } catch {
-        /* ignore */
+        if (!stale()) setHistoryLoading(false);
       }
     })();
     return () => {
@@ -3006,31 +3021,17 @@ function App() {
   }, [sessionId]);
 
   const hydrateChatMessagesForSession = useCallback(async (sid: string) => {
+    const version = ++historyVersion.current;
+    setHistoryLoading(true);
+    setMessages([]);
     try {
-      const data = await invoke<{ session_id?: string; turns?: Array<{ role: string; content: string }> }>(
-        "get_memory_short_term",
-        { sessionId: sid, port: DAEMON_PORT }
-      );
-      const resolved = data?.session_id ?? sid;
-      const turns = data?.turns ?? [];
-      if (turns.length === 0) {
-        setMessages([]);
-        return;
-      }
-      const rows = turns.map((turn) => ({
-        role: (turn.role === "user" ? "user" : turn.role === "assistant" ? "assistant" : "system") as "user" | "assistant" | "system",
-        text: turn.content,
-      }));
-      setMessages(
-        rows.map((m) => {
-          if (m.role !== "assistant") return m;
-          const mapVisual =
-            extractChatMapVisualFromAssistantText(m.text) ?? tryLoadCachedChatMapVisual(resolved, m.text);
-          return mapVisual ? { ...m, mapVisual } : m;
-        }),
-      );
+      const data = await invoke<ChatHistory>("get_memory_short_term", { sessionId: sid, port: DAEMON_PORT });
+      if (version !== historyVersion.current || (data?.session_id && data.session_id !== sid)) return;
+      setMessages(historyRows(sid, data?.turns));
     } catch {
-      setMessages([]);
+      // Keep the new history empty, never clear a newer conversation.
+    } finally {
+      if (version === historyVersion.current) setHistoryLoading(false);
     }
   }, []);
 
@@ -3063,15 +3064,24 @@ function App() {
     );
   }, []);
 
+  const sortedChatThreads = useMemo(
+    () => [...chatThreads].sort((a, b) => {
+      const pin = Number(!!b.pinned) - Number(!!a.pinned);
+      return pin || b.updatedAt.localeCompare(a.updatedAt);
+    }),
+    [chatThreads],
+  );
+
+  const chatThreadOptions = useMemo(() => sortedChatThreads.map((th) => (
+    <option key={th.id} value={th.id}>
+      {th.folder ? th.folder + " / " : ""}{chatThreadLabel(th)}
+    </option>
+  )), [sortedChatThreads, chatThreadLabel]);
+
   const filteredChatThreads = useMemo(() => {
     const q = chatThreadSearch.trim().toLowerCase();
     const folderQ = chatThreadFolderFilter.trim().toLowerCase();
-    const base = [...chatThreads].sort((a, b) => {
-      const pin = Number(!!b.pinned) - Number(!!a.pinned);
-      if (pin !== 0) return pin;
-      return b.updatedAt.localeCompare(a.updatedAt);
-    });
-    return base.filter((th) => {
+    return sortedChatThreads.filter((th) => {
       if (folderQ && (th.folder ?? "").trim().toLowerCase() !== folderQ) return false;
       if (!q) return true;
       const label = chatThreadLabel(th).toLowerCase();
@@ -3079,7 +3089,7 @@ function App() {
       const folder = (th.folder ?? "").toLowerCase();
       return label.includes(q) || snippet.includes(q) || th.id.toLowerCase().includes(q) || folder.includes(q);
     });
-  }, [chatThreads, chatThreadLabel, chatThreadSearch, chatThreadFolderFilter]);
+  }, [sortedChatThreads, chatThreadLabel, chatThreadSearch, chatThreadFolderFilter]);
 
   const togglePinChatThread = useCallback((id: string) => {
     setChatThreads((prev) =>
@@ -3130,6 +3140,8 @@ function App() {
         },
         ...prev,
       ]);
+      historyVersion.current++;
+      setHistoryLoading(false);
       setSessionId(newId);
       sessionIdRef.current = newId;
       try {
@@ -3166,6 +3178,8 @@ function App() {
 
   const createChatThread = useCallback(() => {
     const id = crypto.randomUUID();
+    historyVersion.current++;
+    setHistoryLoading(false);
     const now = new Date().toISOString();
     setChatThreads((prev) => [{ id, title: "", createdAt: now, updatedAt: now, pendingTitle: true }, ...prev]);
     setSessionId(id);
@@ -3223,6 +3237,8 @@ function App() {
         const nid = crypto.randomUUID();
         const now = new Date().toISOString();
         setChatThreads([{ id: nid, title: "", createdAt: now, updatedAt: now, pendingTitle: true }]);
+        historyVersion.current++;
+        setHistoryLoading(false);
         setSessionId(nid);
         sessionIdRef.current = nid;
         try {
@@ -3262,15 +3278,6 @@ function App() {
     }
   }, []);
 
-  // Scroll chat to bottom when opening the chat tab or when messages/loading change
-  useEffect(() => {
-    if (tab === "chat") {
-      requestAnimationFrame(() => {
-        if (messages.length > 0) chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-        else chatEndRef.current?.parentElement?.scrollTo({ top: 0, behavior: "auto" });
-      });
-    }
-  }, [messages, loading, tab]);
   // Keep sub-agent activity scrolled to latest events inside the detail panel
   useEffect(() => {
     if (tab !== "chat" || subAgentPanelCollapsed) return;
@@ -5880,8 +5887,9 @@ function App() {
   const handleSend = async (overrideMessage?: string, fromVoice?: boolean, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
     const content = overrideMessage ?? message;
     const hasContent = content.trim() || attachments.length > 0;
-    if (!hasContent || loading) return;
+    if (!hasContent || loading || historyLoading) return;
 
+    const versionAtSend = ++historyVersion.current;
     if (fromVoice) replyWithTtsRef.current = true;
     const userMessage = content || "(Pièce(s) jointe(s))";
     const researchCtx = chatResearchContext;
@@ -5922,12 +5930,18 @@ function App() {
         pendingNewSessionAfterSlashRef.current = true;
         setSessionId(null);
       }
+      const showResult = (row: ChatMessageRow) => {
+        if (versionAtSend === historyVersion.current) {
+          setMessages(prev => [...prev, row]);
+        } else if (sessionId) {
+          setLateSlashResults(prev => [...prev, { sid: sessionId, row }]);
+        }
+      };
       setLoading(true);
       try {
-        const result = await runSlashCommand(userMessage);
-        setMessages((prev) => [...prev, { role: "system", text: result }]);
+        showResult({ role: "system", text: await runSlashCommand(userMessage) });
       } catch (err) {
-        setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+        showResult({ role: "assistant", text: `Erreur : ${String(err)}`, error: true });
       } finally {
         setLoading(false);
       }
@@ -5943,8 +5957,9 @@ function App() {
     setAttachments([]);
     setLoading(true);
     try {
-      const useNewSession = pendingNewSessionAfterSlashRef.current;
-      if (useNewSession) pendingNewSessionAfterSlashRef.current = false;
+      // An explicit thread selection after /newsession takes precedence.
+      const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
+      pendingNewSessionAfterSlashRef.current = false;
       const sessionAtSend = sessionId;
       const runningIds = Object.keys(runningTaskChips);
       const deliveryMode = deliveryOverride ?? chatDeliveryMode;
@@ -5968,7 +5983,10 @@ function App() {
         composerMode: composerMode !== "agent" ? composerMode : undefined,
         port: DAEMON_PORT,
       });
-      if (ack?.queued) {
+      // Changing conversations before IPC acknowledges must not switch us back
+      // or display a reply in the wrong thread. Tracking still uses the original ID.
+      const current = versionAtSend === historyVersion.current;
+      if (current && ack?.queued) {
         setMessages((prev) => [
           ...prev,
           {
@@ -5981,7 +5999,7 @@ function App() {
         ]);
       }
       setLoading(false);
-      if (ack?.session_id) {
+      if (current && ack?.session_id) {
         setSessionId(ack.session_id);
         sessionIdRef.current = ack.session_id;
         try {
@@ -6034,10 +6052,12 @@ function App() {
           taskIdToSessionIdRef.current[ack.task_id] = sidResolved;
           persistTaskSession(ack.task_id, sidResolved);
         }
-        lastChatTaskIdRef.current = ack.task_id;
         ackTextByTaskRef.current[ack.task_id] = ackText;
-        setMessages((prev) => [...prev, { role: "assistant", text: ackText, taskId: ack.task_id }]);
-      } else {
+        if (current) {
+          lastChatTaskIdRef.current = ack.task_id;
+          setMessages((prev) => [...prev, { role: "assistant", text: ackText, taskId: ack.task_id }]);
+        }
+      } else if (current) {
         lastChatTaskIdRef.current = null;
         setMessages((prev) => [...prev, { role: "assistant", text: ackText }]);
       }
@@ -6051,11 +6071,19 @@ function App() {
       }
     } catch (err) {
       setLoading(false);
+      if (versionAtSend !== historyVersion.current) {
+        notify({ level: "error", source: "chat", title: locale === "en" ? "Message failed in another conversation" : "Échec de l’envoi dans une autre discussion" });
+        return;
+      }
       setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
     }
-    chatInputRef.current?.focus();
+    if (versionAtSend === historyVersion.current) chatInputRef.current?.focus();
   };
   handleSendRef.current = handleSend;
+
+  const sidebarToggleLabel = tab === "chat"
+    ? t(rightSidebarOpen ? "sidebar.hide_threads" : "sidebar.show_threads")
+    : t(rightSidebarOpen ? "sidebar.hide_tasks" : "sidebar.show_tasks");
 
   return (
     <div className={`app ui-mode-${uiMode}${mobileSidebarOpen ? " app--sidebar-open" : ""}`}>
@@ -6208,7 +6236,7 @@ function App() {
 
         <div className="container-main" ref={contentRef}>
           <div className="container-main-inner">
-            <header className="view-header">
+            <header className={tab === "chat" ? "view-header chat-header" : "view-header"}>
               <div className="view-header-main">
                 <h2 className="view-title">
                   {t("tabs." + tab)}
@@ -6247,15 +6275,15 @@ function App() {
                   </span>
                 </Tooltip>
                 {tab !== "tasks" && !(tab==="chat"&&isSimpleMode&&consumerBuild&&consumerHome) && (
-                  <Tooltip content={rightSidebarOpen ? t("sidebar.hide_tasks") : t("sidebar.show_tasks")}>
+                  <Tooltip content={sidebarToggleLabel}>
                     <button
                       type="button"
-                      className="sidebar-right-toggle"
+                      className={tab === "chat" ? "sidebar-right-toggle chat-history-toggle" : "sidebar-right-toggle"}
                       onClick={() => setTaskSidebarOpen(!rightSidebarOpen)}
                       aria-expanded={rightSidebarOpen}
-                      aria-label={rightSidebarOpen ? t("sidebar.hide_tasks") : t("sidebar.show_tasks")}
+                      aria-label={sidebarToggleLabel}
                     >
-                      {rightSidebarOpen ? "▐" : "▌"}
+                      {tab === "chat" ? t("chat.threads_title") : rightSidebarOpen ? "▐" : "▌"}
                     </button>
                   </Tooltip>
                 )}
@@ -6668,6 +6696,28 @@ function App() {
               }}
             />
             <div className="chat-dual-pane-toolbar">
+              <select
+                className="chat-thread-picker"
+                aria-label={t("chat.threads_title")}
+                value={sessionId ?? ""}
+                onChange={(e) => void selectChatThread(e.target.value)}
+              >
+                {!sessionId && <option value="" disabled>{t("chat.thread_new")}</option>}
+                {chatThreadOptions}
+              </select>
+              <button
+                type="button"
+                className="btn-secondary btn-tiny chat-thread-new"
+                title={t("chat.new_thread")}
+                aria-label={t("chat.new_thread")}
+                onClick={() => {
+                  createChatThread();
+                  chatInputRef.current?.focus();
+                }}
+              >
+                <span aria-hidden="true">+</span>
+                <span className="chat-toolbar-long">{t("chat.new_thread")}</span>
+              </button>
               <button
                 type="button"
                 className={`btn-secondary btn-tiny ${chatDualPane ? "active" : ""}`}
@@ -6742,11 +6792,13 @@ function App() {
                         void loadHandoffModels();
                       }}
                     >
-                      {locale === "en" ? "Resume with another model" : "Reprendre avec un autre modèle"}
+                      <span className="chat-toolbar-long">{locale === "en" ? "Resume with another model" : "Reprendre avec un autre modèle"}</span>
+                      <span className="chat-toolbar-short">{locale === "en" ? "Switch model" : "Changer de modèle"}</span>
                     </button>
                     {messages.length > 0 && (
                       <button type="button" className="btn-secondary chat-toolbar-btn" onClick={exportChatTranscript}>
-                        {t("chat.export_transcript")}
+                        <span className="chat-toolbar-long">{t("chat.export_transcript")}</span>
+                        <span className="chat-toolbar-short">{locale === "en" ? "Export" : "Exporter"}</span>
                       </button>
                     )}
                     {Object.keys(runningTaskChips).length > 0 && (
@@ -6779,8 +6831,10 @@ function App() {
                 ) : null}
               </div>
             )}
-            <div className="chat-area">
-              {messages.length === 0 ? (
+            <ChatViewport key={sessionId} jumpLabel={t("chat.jump_latest")}>
+              {historyLoading && messages.length === 0 ? (
+                <p className="chat-placeholder" role="status">{t("chat.history_loading")}</p>
+              ) : messages.length === 0 ? (
                 <div className="chat-placeholder">
                   <h3>{t("chat.start_title")}</h3>
                   <p>{t("chat.start_hint")}</p>
@@ -6797,6 +6851,7 @@ function App() {
               ) : (
                 <ChatRenderer
                   messages={messages}
+                  locale={locale}
                   parseAskUser={parseAskUserMessage}
                   onPathClick={handlePathClick}
                   userAvatar={userAvatar}
@@ -6804,8 +6859,16 @@ function App() {
                   agentName={agentProfile.name || "Akasha"}
                   onOpenTaskDetail={openChatTaskDetail}
                   taskDetailLabel={t("chat.view_task_detail")}
-                  renderAskUserChoice={(choice, j) => {
-                    const pendingTaskIdForReply = Object.keys(pendingHumanInput)[0] ?? null;
+                  renderAskUserChoice={(choice, j, row, ask) => {
+                    // Restored history has no task ID. A question can recur in the same
+                    // session, so only the live dialog may answer an unbound question.
+                    const matches = Object.entries(pendingHumanInput).filter(([id, pending]) => {
+                      const sameTask = row.taskId && (id === row.taskId || pending.parent_task_id === row.taskId);
+                      return sameTask && pending.question.trim() === ask.question.trim()
+                        && (pending.context ?? "").trim() === (ask.context ?? "").trim()
+                        && (!pending.choices?.length || pending.choices.includes(choice));
+                    });
+                    const pendingTaskIdForReply = matches.length === 1 ? matches[0][0] : null;
                     return pendingTaskIdForReply ? (
                       <button
                         key={j}
@@ -6901,8 +6964,7 @@ function App() {
                   {chatToolBatchSummary}
                 </div>
               )}
-              <div ref={chatEndRef} aria-hidden />
-            </div>
+            </ChatViewport>
             {!isSimpleMode && Object.keys(runningTaskChips).length > 0 && (
                 <div className="chat-subagents-panel">
                   <button
@@ -7355,7 +7417,7 @@ function App() {
                       type="button"
                       className={`input-group-btn btn-secondary chat-voice-btn ${voiceRecording ? "recording" : ""}`}
                       onClick={handleVoiceMessageToggle}
-                      disabled={loading}
+                      disabled={loading || (historyLoading && !voiceRecording)}
                       aria-label={
                         voiceRecording
                           ? locale === "en"
@@ -7388,6 +7450,7 @@ function App() {
                   onKeyDown={(e) => {
                     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
                     e.preventDefault();
+                    if (historyLoading) return;
                     const mode = e.altKey ? "follow_up"
                       : Object.keys(runningTaskChips).length > 0 ? "steering" : "immediate";
                     setChatDeliveryMode(mode);
@@ -7402,7 +7465,7 @@ function App() {
                     type="button"
                     className="input-group-btn btn-primary"
                     onClick={() => handleSend()}
-                    disabled={loading || (!message.trim() && attachments.length === 0)}
+                    disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
                     aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
                   >
                     {locale === "en" ? "Send" : "Envoyer"}
@@ -11251,7 +11314,7 @@ function App() {
                 type="button"
                 className="sidebar-right-close"
                 onClick={() => setTaskSidebarOpen(false)}
-                aria-label={tab === "chat" ? t("sidebar.hide_tasks") : t("sidebar.hide_tasks")}
+                aria-label={tab === "chat" ? t("sidebar.hide_threads") : t("sidebar.hide_tasks")}
               >
                 ×
               </button>

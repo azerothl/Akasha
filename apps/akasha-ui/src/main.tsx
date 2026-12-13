@@ -3,7 +3,6 @@ import ReactDOM from "react-dom/client";
 import { I18nProvider } from "./useI18n";
 import { NotificationProvider } from "./notifications/NotificationContext";
 import App from "./App";
-import { ResearchPreviewPage } from "./ResearchPreviewPage";
 import "./styles.css";
 import {invoke} from "@tauri-apps/api/core";
 import {initializeDaemonPort} from "./daemonPort";
@@ -18,6 +17,7 @@ const root = ReactDOM.createRoot(document.getElementById("root") as HTMLElement)
 async function start(){
 await initializeDaemonPort("__TAURI_INTERNALS__" in window,()=>invoke("get_daemon_launch_config"));
 if (isResearchPreviewRoute()) {
+  const { ResearchPreviewPage } = await import("./ResearchPreviewPage");
   root.render(
     <React.StrictMode>
       <ResearchPreviewPage />

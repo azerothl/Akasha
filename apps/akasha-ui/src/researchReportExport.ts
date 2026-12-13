@@ -66,13 +66,6 @@ export function storeResearchPreviewHtml(html: string): string {
   return key;
 }
 
-export function consumeResearchPreviewHtml(key: string): string | null {
-  const storageKey = RESEARCH_PREVIEW_STORAGE_PREFIX + key;
-  const html = localStorage.getItem(storageKey);
-  if (html) localStorage.removeItem(storageKey);
-  return html;
-}
-
 export function readResearchPreviewHtml(key: string): string | null {
   return localStorage.getItem(RESEARCH_PREVIEW_STORAGE_PREFIX + key);
 }
