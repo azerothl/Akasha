@@ -153,7 +153,7 @@ test("a late acknowledgement stays in the original conversation", async ({ page 
 test("a late slash command result stays out of the selected conversation", async ({ page }) => {
   await page.evaluate(() => sessionStorage.setItem("test-hold-ack", "1"));
   const input = page.locator("#chat-input");
-  await input.fill('/task create "Verifier le brouillon"');
+  await input.fill('/task create "Vérifier le brouillon"');
   await page.getByRole("button", { name: "Envoyer le message" }).click();
   await expect(input).toBeDisabled();
   await page.locator(".chat-thread-picker").selectOption("three");
@@ -163,6 +163,46 @@ test("a late slash command result stays out of the selected conversation", async
   await expect(page.locator(".message")).toHaveCount(40);
   await expect(page.getByText(/Accepted/)).toHaveCount(0);
 });
+
+for (const timing of ["away", "loading", "restored"]) {
+  test("a delayed slash result returns once to its original thread, completion while " + timing, async ({ page }) => {
+    const input = page.locator("#chat-input");
+    const picker = page.locator(".chat-thread-picker");
+    await page.evaluate(() => sessionStorage.setItem("test-hold-ack", "1"));
+    await input.fill('/task create "Vérifier le brouillon"');
+    await input.press("Enter");
+    await expect(input).toBeDisabled();
+    await picker.selectOption("three");
+    await expect(page.locator(".message strong").last()).toHaveText("three-39");
+    if (timing === "loading") {
+      await page.evaluate(() => sessionStorage.setItem("test-hold-history", "one"));
+    }
+    if (timing !== "away") {
+      await picker.selectOption("one");
+      if (timing === "restored") await expect(page.locator(".message strong").last()).toHaveText("one-39");
+    }
+    await page.evaluate(() => window.dispatchEvent(new Event("release-ack")));
+    await expect(input).toBeEnabled();
+    if (timing === "away") {
+      await expect(page.getByText(/Accepted/)).toHaveCount(0);
+      await picker.selectOption("one");
+    } else if (timing === "loading") {
+      await expect(page.getByText(/Accepted/)).toHaveCount(0);
+      await page.evaluate(() => {
+        sessionStorage.removeItem("test-hold-history");
+        window.dispatchEvent(new Event("release-one"));
+      });
+    }
+    await expect(page.locator(".message strong").last()).toHaveText("one-39");
+    await expect(page.locator(".message").last()).toContainText("Accepted");
+    await expect(page.getByText(/Accepted/)).toHaveCount(1);
+    await picker.selectOption("three");
+    await expect(page.locator(".message strong").last()).toHaveText("three-39");
+    await picker.selectOption("one");
+    await expect(page.locator(".message strong").last()).toHaveText("one-39");
+    await expect(page.getByText(/Accepted/)).toHaveCount(0);
+  });
+}
 
 test("selecting a conversation supersedes a pending /newsession", async ({ page }) => {
   const input = page.locator("#chat-input");

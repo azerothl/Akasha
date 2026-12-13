@@ -2582,6 +2582,19 @@ function App() {
   // History turns have no stable IDs. Keep the draft editable, but do not
   // race a send against a read or try to deduplicate equal message texts.
   const [historyLoading, setHistoryLoading] = useState(true);
+  // Slash results are not part of daemon history. Hold late confirmations only
+  // in memory until the originating thread is visible and its history is ready.
+  const [lateSlashResults, setLateSlashResults] = useState<Array<{ sid: string; row: ChatMessageRow }>>([]);
+  useEffect(() => {
+    if (!lateSlashResults.length) return;
+    const ready = lateSlashResults.filter(item => item.sid === sessionId && !historyLoading);
+    const consumed = new Set(ready);
+    for (const item of lateSlashResults) {
+      if (!chatThreads.some(thread => thread.id === item.sid)) consumed.add(item);
+    }
+    if (ready.length) setMessages(prev => [...prev, ...ready.map(item => item.row)]);
+    if (consumed.size) setLateSlashResults(prev => prev.filter(item => !consumed.has(item)));
+  }, [lateSlashResults, sessionId, historyLoading, chatThreads]);
   const subagentsDetailRef = useRef<HTMLDivElement>(null);
   const chatInlineReplyRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
@@ -5917,14 +5930,18 @@ function App() {
         pendingNewSessionAfterSlashRef.current = true;
         setSessionId(null);
       }
+      const showResult = (row: ChatMessageRow) => {
+        if (versionAtSend === historyVersion.current) {
+          setMessages(prev => [...prev, row]);
+        } else if (sessionId) {
+          setLateSlashResults(prev => [...prev, { sid: sessionId, row }]);
+        }
+      };
       setLoading(true);
       try {
-        const result = await runSlashCommand(userMessage);
-        if (versionAtSend !== historyVersion.current) return;
-        setMessages((prev) => [...prev, { role: "system", text: result }]);
+        showResult({ role: "system", text: await runSlashCommand(userMessage) });
       } catch (err) {
-        if (versionAtSend !== historyVersion.current) return;
-        setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+        showResult({ role: "assistant", text: `Erreur : ${String(err)}`, error: true });
       } finally {
         setLoading(false);
       }
