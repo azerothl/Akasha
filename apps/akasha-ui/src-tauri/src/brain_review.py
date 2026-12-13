@@ -48,7 +48,8 @@ def review(request, registry, user, confirm):
     project = str(item.project)
     ticket = digest(encode([view, project, context, binding["public_key"]]))
     if request["action"] == "status":
-        return {"status": state, "ticket": ticket, "project": project, "user": user}
+        return {"status": state, "ticket": ticket, "project": project, "user": user,
+                "context": context}
     if request["action"] != "approve" or request.get("ticket") != ticket:
         return {"status": "refused"}
     expiry = min(int(time.time()) + 90, int(item.approval_expires_at.timestamp()))
@@ -63,10 +64,12 @@ def review(request, registry, user, confirm):
         return {"status": "refused"}
     try:
         result = brain.consume(registry, {"payload": payload, "signature": signature})
-    except ProjectError:
-        # A concurrent application or a lost response must be reconciled via status.
+        if result["status"] != "applied" or result["receipt_id"] != receipt["nonce"]:
+            return {"status": "needs_reconciliation"}
+        return {"status": "applied", "receipt_id": result["receipt_id"]}
+    except (ProjectError, sqlite3.Error, OSError, TypeError, KeyError, ValueError, RuntimeError):
+        # The write may have landed even if its acknowledgement was lost.
         return {"status": "needs_reconciliation"}
-    return {"status": "applied", "receipt_id": result["receipt_id"]}
 
 
 def windows_session():

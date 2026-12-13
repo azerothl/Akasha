@@ -41,7 +41,7 @@ mod native {
 
     type Result<T> = std::result::Result<T, &'static str>;
     static KEY: OnceLock<Option<Ed25519KeyPair>> = OnceLock::new();
-    static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static ACTIVE: tokio::sync::Mutex<Option<Value>> = tokio::sync::Mutex::const_new(None);
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -89,7 +89,19 @@ mod native {
         }
     }
 
-    fn validate(request: &Value, c: &Value) -> Result<(Vec<u8>, String)> {
+    fn now() -> Result<i64> {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .map_err(|_| "Clock unavailable")
+    }
+
+    fn validate(
+        request: &Value,
+        c: &Value,
+        reviewed: &Value,
+        at: i64,
+    ) -> Result<(Vec<u8>, String, i64)> {
         let raw = STANDARD
             .decode(c["payload"].as_str().ok_or("Missing payload")?)
             .map_err(|_| "Invalid encoding")?;
@@ -97,8 +109,34 @@ mod native {
         let view = &c["view"];
         let diff = c["diff"].as_str().ok_or("Missing diff")?;
         let hash = hex(digest(&SHA256, diff.as_bytes()).as_ref());
+        let expires = receipt["expires_at"].as_i64().ok_or("Missing expiry")?;
+        let limit = chrono::DateTime::parse_from_rfc3339(
+            view["approval_expires_at"].as_str().ok_or("No deadline")?,
+        )
+        .map_err(|_| "Invalid deadline")?
+        .timestamp();
+        let nonce = receipt["nonce"].as_str().ok_or("Missing nonce")?;
+        uuid::Uuid::parse_str(nonce).map_err(|_| "Invalid nonce")?;
+        let context = &reviewed["context"];
         if request["action"] != "approve"
+            || !request["ticket"].is_string()
+            || request["ticket"] != reviewed["ticket"]
             || request["view"] != *view
+            || reviewed["view"] != *view
+            || reviewed["project"] != c["project"]
+            || expires <= at
+            || expires > (at + 90).min(limit)
+            || receipt["user"] != reviewed["user"]
+            || [
+                "user",
+                "scope",
+                "proposal_sha256",
+                "proposal_id",
+                "diff_sha256",
+            ]
+            .iter()
+            .any(|k| context[*k].as_str().is_none_or(str::is_empty) || receipt[*k] != context[*k])
+            || receipt.as_object().map(|o| o.len()) != Some(10)
             || receipt["version"] != 1
             || receipt["host"] != "akasha"
             || receipt["decision"] != "approve"
@@ -112,7 +150,15 @@ mod native {
         let target = view["file"].as_str().ok_or("Missing file")?;
         let project = c["project"].as_str().ok_or("Missing project")?;
         let message = format!("Akasha Brain · Appliquer {target} ?\nSHA-256 {hash}\n{project}");
-        Ok((raw, message))
+        if [target, project].iter().any(|s| {
+            s.is_empty()
+                || s.chars().any(|ch| {
+                    ch.is_control() || matches!(ch,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                })
+        }) {
+            return Err("Invalid prompt text");
+        }
+        Ok((raw, message, expires))
     }
 
     pub(super) async fn review(
@@ -120,7 +166,10 @@ mod native {
         mut request: Value,
         python: &str,
     ) -> Result<Value> {
-        let _guard = ACTIVE.try_lock().map_err(|_| "Review in progress")?;
+        let mut active = ACTIVE.try_lock().map_err(|_| "Review in progress")?;
+        // Never reconstruct the previous review from webview-supplied data.
+        // Consume it even on cancellation, timeout or lost acknowledgement.
+        let reviewed = active.take();
         if !matches!(request["action"].as_str(), Some("approve" | "status"))
             || !Path::new(python).is_absolute()
             || !Path::new(python).is_file()
@@ -178,8 +227,14 @@ mod native {
             .ok_or("Review interrupted")?;
         let first: Value = serde_json::from_str(&line).map_err(|_| "Invalid review")?;
         if let Some(c) = first.get("challenge") {
-            let (raw, message) = validate(&request, c)?;
+            let (raw, message, expires) = validate(
+                &request,
+                c,
+                reviewed.as_ref().ok_or("Refresh required")?,
+                now()?,
+            )?;
             let signature = match verify(&window, message).await {
+                Ok(true) if now()? >= expires => return Ok(json!({"status":"expired"})),
                 Ok(true) => Some(STANDARD.encode(key.sign(&raw).as_ref())),
                 Ok(false) => None,
                 Err("expired") => return Ok(json!({"status":"expired"})),
@@ -207,10 +262,73 @@ mod native {
         {
             return Err("Review interrupted");
         }
-        let result: Value = serde_json::from_str(&line).map_err(|_| "Invalid result")?;
+        let mut result: Value = serde_json::from_str(&line).map_err(|_| "Invalid result")?;
         if !result["status"].is_string() || result.get("challenge").is_some() {
             return Err("Invalid result");
         }
+        if request["action"] == "status" && result["status"] == "awaiting_approval" {
+            let mut snapshot = result.clone();
+            snapshot["view"] = request["view"].clone();
+            *active = Some(snapshot);
+            result
+                .as_object_mut()
+                .ok_or("Invalid result")?
+                .remove("context");
+        }
         Ok(result)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn signer_checks_native_snapshot_deadlines_and_prompt_text() {
+            let hash = hex(digest(&SHA256, b"diff").as_ref());
+            let view = json!({"proposal_id":"id","file":"value.py","diff_sha256":hash,
+                "approval_expires_at":"1970-01-01T00:02:30Z"});
+            let ctx = json!({"user":"session","host":"akasha","scope":"scope","proposal_sha256":"manifest",
+                "proposal_id":"id","diff_sha256":hash});
+            let mut receipt = ctx.clone();
+            receipt["version"] = json!(1);
+            receipt["decision"] = json!("approve");
+            receipt["nonce"] = json!("550e8400-e29b-41d4-a716-446655440000");
+            receipt["expires_at"] = json!(150);
+            let request = json!({"ticket":"t","action":"approve","view":view,"proposal_id":"id"});
+            let reviewed = json!({"ticket":"t","project":"C:/pilot","view":view,"context":ctx,"user":"session"});
+            let encode = |r: &Value| {
+                json!({"view":view,"project":"C:/pilot","diff":"diff",
+                "payload":STANDARD.encode(r.to_string())})
+            };
+            let good = encode(&receipt);
+            assert!(validate(&request, &good, &reviewed, 60).is_ok());
+            for field in [
+                "user",
+                "scope",
+                "proposal_sha256",
+                "diff_sha256",
+                "host",
+                "proposal_id",
+                "nonce",
+            ] {
+                let mut changed = receipt.clone();
+                changed[field] = json!("changed");
+                assert!(
+                    validate(&request, &encode(&changed), &reviewed, 60).is_err(),
+                    "{field}"
+                );
+            }
+            assert!(validate(&request, &good, &reviewed, 59).is_err());
+            assert!(validate(&request, &good, &reviewed, 150).is_err());
+            receipt["expires_at"] = json!(151);
+            assert!(validate(&request, &encode(&receipt), &reviewed, 61).is_err());
+            let mut prompt = good.clone();
+            prompt["project"] = json!("C:/other");
+            assert!(validate(&request, &prompt, &reviewed, 60).is_err());
+            let mut unsafe_review = reviewed.clone();
+            unsafe_review["project"] = json!("C:/pilot\nanother prompt");
+            prompt["project"] = unsafe_review["project"].clone();
+            assert!(validate(&request, &prompt, &unsafe_review, 60).is_err());
+        }
     }
 }

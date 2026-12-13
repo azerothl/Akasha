@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -71,6 +72,28 @@ class BrainReview(unittest.TestCase):
 
     def approve(self):
         return self.run_bridge(action="approve", ticket=self.ticket)
+
+    def test_uncertain_acknowledgement(self):
+        for result in ({}, {"status": "applied"}, {"status": "applied", "receipt_id": "wrong"}):
+            with patch.object(brain, "consume", return_value=result):
+                self.assertEqual(self.approve()["status"], "needs_reconciliation")
+        for error in (sqlite3.Error(), OSError(), RuntimeError()):
+            with patch.object(brain, "consume", side_effect=error):
+                self.assertEqual(self.approve()["status"], "needs_reconciliation")
+
+    @unittest.skipUnless(sys.platform == "win32", "Native replacement")
+    def test_lost_acknowledgement_after_real_write(self):
+        consume = brain.consume
+
+        def interrupted(*args):
+            consume(*args)
+            self.expected = b"VALUE = 2\n"
+            raise OSError("lost response")
+
+        with patch.object(brain, "consume", side_effect=interrupted):
+            self.assertEqual(self.approve()["status"], "needs_reconciliation")
+        self.assertEqual(self.run_bridge()["status"], "applied")
+        self.assertEqual(self.calls, 1)
 
     def test_refusal(self):
         with patch.object(self, "sign", return_value=None):
