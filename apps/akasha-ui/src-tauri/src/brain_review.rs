@@ -96,6 +96,18 @@ mod native {
             .map_err(|_| "Clock unavailable")
     }
 
+    // Never strip or normalize the name of the file being authorized.
+    // Reject invisible formatting (including bidi marks), line separators
+    // and default-ignorable characters instead of displaying a different path.
+    fn safe_prompt_text(text: &str) -> bool {
+        static HIDDEN: OnceLock<regex::Regex> = OnceLock::new();
+        let hidden = HIDDEN.get_or_init(|| {
+            regex::Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]")
+                .expect("valid Unicode character classes")
+        });
+        !text.trim().is_empty() && !hidden.is_match(text)
+    }
+
     fn validate(
         request: &Value,
         c: &Value,
@@ -149,15 +161,10 @@ mod native {
         }
         let target = view["file"].as_str().ok_or("Missing file")?;
         let project = c["project"].as_str().ok_or("Missing project")?;
-        let message = format!("Akasha Brain · Appliquer {target} ?\nSHA-256 {hash}\n{project}");
-        if [target, project].iter().any(|s| {
-            s.is_empty()
-                || s.chars().any(|ch| {
-                    ch.is_control() || matches!(ch,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                })
-        }) {
+        if !safe_prompt_text(target) || !safe_prompt_text(project) {
             return Err("Invalid prompt text");
         }
+        let message = format!("Akasha Brain · Appliquer {target} ?\nSHA-256 {hash}\n{project}");
         Ok((raw, message, expires))
     }
 
@@ -267,6 +274,18 @@ mod native {
             return Err("Invalid result");
         }
         if request["action"] == "status" && result["status"] == "awaiting_approval" {
+            if [
+                &result["project"],
+                &result["user"],
+                &request["view"]["file"],
+                &request["view"]["test"],
+                &request["view"]["proposal_path"],
+            ]
+            .iter()
+            .any(|field| !field.as_str().is_some_and(safe_prompt_text))
+            {
+                return Ok(json!({"status":"mismatch"}));
+            }
             let mut snapshot = result.clone();
             snapshot["view"] = request["view"].clone();
             *active = Some(snapshot);
@@ -281,6 +300,26 @@ mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn prompt_paths_reject_invisible_and_directional_controls() {
+            for ch in [
+                '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202e}',
+                '\u{2060}', '\u{2069}', '\u{feff}', '\u{034f}', '\u{fe0f}', '\u{2028}', '\u{2029}',
+                '\r', '\n', '\0',
+            ] {
+                assert!(!safe_prompt_text(&format!("value{ch}.py")));
+                assert!(!safe_prompt_text(&format!("C:/pilot{ch}/project")));
+            }
+            for path in [
+                "value.py",
+                "C:/Données/Mon projet",
+                "ファイル.py",
+                "العربية.py",
+            ] {
+                assert!(safe_prompt_text(path));
+            }
+        }
 
         #[test]
         fn signer_checks_native_snapshot_deadlines_and_prompt_text() {
