@@ -22,8 +22,11 @@ name = "akasha-ui"
 version = "0.13.0-beta.4"
 dependencies = [
  "base64 0.22.1",
+ "chrono",
  "enigo",
+ "regex",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "tauri",
@@ -34,6 +37,9 @@ dependencies = [
  "tokio",
  "url",
  "urlencoding",
+ "uuid",
+ "windows",
+ "windows-future",
 ]
 
 [[package]]
