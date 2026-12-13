@@ -1,20 +1,18 @@
 """Akasha Expert native bridge for Brain's experimental host-approval v1.
 
-Embedded by Tauri. The independently protected signer must authenticate the
-caller, display the review and require user presence. No signing key lives here.
+Only the native window holds the transient signing key. The isolated child
+reads the paired project and verifies decisions through Brain.
 """
 import base64
 import hashlib
 import json
-from pathlib import Path
-import subprocess
+import sqlite3
 import sys
 import time
 from uuid import UUID, uuid4
 
 from akasha_brain import host_approval as brain
 from akasha_brain.desktop_settings import app_directory
-from akasha_brain.project import check_current
 from akasha_brain.project_common import ProjectError
 
 
@@ -28,7 +26,14 @@ def digest(data):
 
 def review(request, registry, user, confirm):
     identifier = str(UUID(request["proposal_id"]))
-    binding = brain.trusted_host(registry, "akasha", user)
+    try:
+        binding = brain.trusted_host(registry, "akasha", user)
+    except ProjectError:
+        binding = None
+    if not binding or binding["public_key"] != request["public_key"]:
+        if request["action"] == "status":
+            return {"status": "unpaired", "public_key": request["public_key"], "user": user}
+        return {"status": "refused"}
     item, manifest = brain.load_proposal(binding, identifier)
     view = dict(proposal_id=identifier, file=item.target, test=item.test,
                 proposal_path=str(item.proposal), diff_sha256=digest(item.diff.encode()),
@@ -38,10 +43,6 @@ def review(request, registry, user, confirm):
     state = brain.proposal_state(item, manifest)
     if state != "awaiting_approval":
         return {"status": state}
-    try:
-        check_current(item.project, manifest)
-    except ProjectError:
-        return {"status": "stale_target"}
     context = dict(host="akasha", user=user, scope=binding["scope"], proposal_id=identifier,
                    proposal_sha256=item.approval_sha256, diff_sha256=view["diff_sha256"])
     project = str(item.project)
@@ -82,22 +83,11 @@ def windows_session():
 
 
 def main():
-    signer = Path(sys.argv[1])
-    if not signer.is_absolute() or not signer.is_file():
-        return {"status": "unavailable"}
-
     def confirm(challenge):
-        # Only the protected component can authorize and sign this exact review.
-        reply = subprocess.run([str(signer)], input=encode(challenge), capture_output=True,
-                               timeout=90, check=True, cwd=signer.parent)
-        result = json.loads(reply.stdout)
-        if result.get("decision") == "reject":
-            return None
-        if result.get("decision") != "approve" or not isinstance(result.get("signature"), str):
-            raise ValueError("Invalid decision")
-        return result["signature"]
+        print(json.dumps({"challenge": challenge}), flush=True)
+        return json.loads(sys.stdin.buffer.readline(256)).get("signature")
 
-    request = json.loads(sys.stdin.buffer.read(32769))
+    request = json.loads(sys.stdin.buffer.readline(32769))
     return review(request, app_directory() / "trusted-project-hosts.json", windows_session(), confirm)
 
 
@@ -106,5 +96,5 @@ if __name__ == "__main__":
         print(json.dumps(main()))
     except ProjectError:
         print(json.dumps({"status": "refused"}))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, sqlite3.Error):
         print(json.dumps({"status": "unavailable"}))

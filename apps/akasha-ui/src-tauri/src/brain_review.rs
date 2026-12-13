@@ -1,60 +1,216 @@
-//! Native-only bridge. Paths come from a controlled build, never MCP or web content.
+//! Native-only approval. No key, receipt payload or signer is exposed to MCP.
 use serde_json::{json, Value};
-use std::path::Path;
-use tokio::io::AsyncWriteExt;
 
 #[tauri::command]
 pub async fn brain_review(window: tauri::Window, request: Value) -> Result<Value, String> {
-    if window.label() != "main" || !cfg!(windows) {
-        return Ok(json!({"status":"unavailable"}));
+    #[cfg(windows)]
+    if window.label() == "main" && option_env!("AKASHA_BRAIN_WINDOWS_HELLO") == Some("1") {
+        if let Some(python) = option_env!("AKASHA_BRAIN_REVIEW_PYTHON") {
+            return tokio::time::timeout(
+                std::time::Duration::from_secs(110),
+                native::review(window, request, python),
+            )
+            .await
+            .map_err(|_| "Review timeout")?
+            .map_err(String::from);
+        }
     }
-    let (Some(python), Some(signer)) = (
-        option_env!("AKASHA_BRAIN_REVIEW_PYTHON"),
-        option_env!("AKASHA_BRAIN_REVIEW_SIGNER"),
-    ) else {
-        return Ok(json!({"status":"unavailable"}));
+    let _ = (window, request);
+    Ok(json!({"status":"unavailable"}))
+}
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use ring::{
+        digest::{digest, SHA256},
+        rand::SystemRandom,
+        signature::{Ed25519KeyPair, KeyPair},
     };
-    if ![python, signer]
-        .iter()
-        .all(|p| Path::new(p).is_absolute() && Path::new(p).is_file())
-    {
-        return Ok(json!({"status":"unavailable"}));
+    use std::{path::Path, process::Stdio, sync::OnceLock};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use windows::{
+        core::{factory, HSTRING},
+        Security::Credentials::UI::{
+            UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
+        },
+        Win32::System::WinRT::IUserConsentVerifierInterop,
+    };
+    use windows_future::IAsyncOperation;
+
+    type Result<T> = std::result::Result<T, &'static str>;
+    static KEY: OnceLock<Option<Ed25519KeyPair>> = OnceLock::new();
+    static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
-    if !matches!(request["action"].as_str(), Some("status" | "approve")) {
-        return Err("Invalid review action".into());
+
+    async fn verify(window: &tauri::Window, message: String) -> Result<bool> {
+        use windows_future::AsyncStatus;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let parent = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let start = || -> Result<IAsyncOperation<UserConsentVerificationResult>> {
+                    let verifier = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()
+                        .map_err(|_| "No verifier")?;
+                    let hwnd = parent.hwnd().map_err(|_| "No parent window")?;
+                    // SAFETY: this is the owning thread of the live Tauri window.
+                    // The operation interface matches RequestVerificationForWindowAsync.
+                    unsafe {
+                        verifier.RequestVerificationForWindowAsync(hwnd, &HSTRING::from(message))
+                    }
+                    .map_err(|_| "Verification unavailable")
+                };
+                let _ = send.send(start());
+            })
+            .map_err(|_| "Window unavailable")?;
+        let op = receive.await.map_err(|_| "Verification interrupted")??;
+        // Don't rely on a completion callback reaching a particular COM
+        // apartment. Stop the prompt before the 90-second receipt expires.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(85);
+        loop {
+            match op.Status().map_err(|_| "Verification interrupted")? {
+                AsyncStatus::Started if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                }
+                AsyncStatus::Completed => {
+                    return Ok(op.GetResults().map_err(|_| "No verification result")?
+                        == UserConsentVerificationResult::Verified)
+                }
+                AsyncStatus::Started => {
+                    let _ = op.Cancel();
+                    return Err("expired");
+                }
+                _ => return Ok(false),
+            }
+        }
     }
-    let bytes = request.to_string().into_bytes();
-    if bytes.len() > 32768 {
-        return Err("Review metadata too large".into());
+
+    fn validate(request: &Value, c: &Value) -> Result<(Vec<u8>, String)> {
+        let raw = STANDARD
+            .decode(c["payload"].as_str().ok_or("Missing payload")?)
+            .map_err(|_| "Invalid encoding")?;
+        let receipt: Value = serde_json::from_slice(&raw).map_err(|_| "Invalid receipt")?;
+        let view = &c["view"];
+        let diff = c["diff"].as_str().ok_or("Missing diff")?;
+        let hash = hex(digest(&SHA256, diff.as_bytes()).as_ref());
+        if request["action"] != "approve"
+            || request["view"] != *view
+            || receipt["version"] != 1
+            || receipt["host"] != "akasha"
+            || receipt["decision"] != "approve"
+            || receipt["proposal_id"] != request["proposal_id"]
+            || receipt["proposal_id"] != view["proposal_id"]
+            || receipt["diff_sha256"] != hash
+            || view["diff_sha256"] != hash
+        {
+            return Err("Invalid approval challenge");
+        }
+        let target = view["file"].as_str().ok_or("Missing file")?;
+        let project = c["project"].as_str().ok_or("Missing project")?;
+        let message = format!("Akasha Brain · Appliquer {target} ?\nSHA-256 {hash}\n{project}");
+        Ok((raw, message))
     }
-    tokio::time::timeout(std::time::Duration::from_secs(110), async {
-        let mut command = tokio::process::Command::new(python);
-        #[cfg(windows)]
-        command.creation_flags(0x08000000);
-        let mut child = command
-            .args(["-I", "-B", "-c", include_str!("brain_review.py"), signer])
+
+    pub(super) async fn review(
+        window: tauri::Window,
+        mut request: Value,
+        python: &str,
+    ) -> Result<Value> {
+        let _guard = ACTIVE.try_lock().map_err(|_| "Review in progress")?;
+        if !matches!(request["action"].as_str(), Some("approve" | "status"))
+            || !Path::new(python).is_absolute()
+            || !Path::new(python).is_file()
+        {
+            return Err("Invalid review");
+        }
+        if UserConsentVerifier::CheckAvailabilityAsync()
+            .map_err(|_| "No verifier")?
+            .await
+            .map_err(|_| "No verifier")?
+            != UserConsentVerifierAvailability::Available
+        {
+            return Ok(json!({"status":"unavailable"}));
+        }
+        let key = KEY
+            .get_or_init(|| {
+                let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).ok()?;
+                Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).ok()
+            })
+            .as_ref()
+            .ok_or("Key unavailable")?;
+        request["public_key"] = Value::String(hex(key.public_key().as_ref()));
+        let bytes = format!("{request}\n");
+        if bytes.len() > 32768 {
+            return Err("Review metadata too large");
+        }
+        let mut child = tokio::process::Command::new(python)
+            .creation_flags(0x08000000)
+            .args(["-I", "-B", "-c", include_str!("brain_review.py")])
             .current_dir(Path::new(python).parent().ok_or("Missing directory")?)
             .kill_on_drop(true)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "Review unavailable")?;
-        let mut input = child.stdin.take().ok_or("Review unavailable")?;
+        let mut input = child.stdin.take().ok_or("No input")?;
+        let mut output = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or("No output")?
+                .take(2 * 1024 * 1024),
+        )
+        .lines();
         input
-            .write_all(&bytes)
+            .write_all(bytes.as_bytes())
             .await
             .map_err(|_| "Review interrupted")?;
-        drop(input);
-        let output = child
-            .wait_with_output()
+        let mut line = output
+            .next_line()
             .await
-            .map_err(|_| "Review interrupted")?;
-        if !output.status.success() || output.stdout.len() > 32768 {
-            return Err("Review interrupted".to_string());
+            .ok()
+            .flatten()
+            .ok_or("Review interrupted")?;
+        let first: Value = serde_json::from_str(&line).map_err(|_| "Invalid review")?;
+        if let Some(c) = first.get("challenge") {
+            let (raw, message) = validate(&request, c)?;
+            let signature = match verify(&window, message).await {
+                Ok(true) => Some(STANDARD.encode(key.sign(&raw).as_ref())),
+                Ok(false) => None,
+                Err("expired") => return Ok(json!({"status":"expired"})),
+                Err(_) => return Ok(json!({"status":"unavailable"})),
+            };
+            let reply = json!({"signature":signature});
+            input
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .map_err(|_| "Review interrupted")?;
+            line = output
+                .next_line()
+                .await
+                .ok()
+                .flatten()
+                .ok_or("Missing result")?;
         }
-        serde_json::from_slice::<Value>(&output.stdout).map_err(|_| "Invalid review result".into())
-    })
-    .await
-    .map_err(|_| "Review timeout")?
+        drop(input);
+        if line.len() > 32768
+            || !child
+                .wait()
+                .await
+                .map_err(|_| "Review interrupted")?
+                .success()
+        {
+            return Err("Review interrupted");
+        }
+        let result: Value = serde_json::from_str(&line).map_err(|_| "Invalid result")?;
+        if !result["status"].is_string() || result.get("challenge").is_some() {
+            return Err("Invalid result");
+        }
+        Ok(result)
+    }
 }

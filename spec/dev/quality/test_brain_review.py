@@ -40,7 +40,7 @@ class BrainReview(unittest.TestCase):
             project.prepare(root, proposal, "value.py", candidate, "check.py", base)
         scope = brain.project_scope(root)
         (proposal.parent / "report.json").write_text(json.dumps({
-            "scope": scope, "status": "awaiting_approval"}), encoding="utf-8")
+            "scope": scope, "status": "awaiting_approval", "validation": verdict}), encoding="utf-8")
         self.registry = base / "trusted-project-hosts.json"
         self.key = Ed25519PrivateKey.generate()
         binding = dict(user="pilot", scope=scope, project=str(root), runs=str(runs),
@@ -50,7 +50,7 @@ class BrainReview(unittest.TestCase):
         self.view = dict(proposal_id=identifier, file="value.py", test="check.py", proposal_path=str(proposal),
                          approval_expires_at=item.approval_expires_at.isoformat(),
                          diff_sha256=bridge.digest(item.diff.encode()))
-        self.request = dict(action="status", proposal_id=identifier, view=self.view)
+        self.request = dict(action="status", public_key=binding["public_key"], proposal_id=identifier, view=self.view)
         self.calls = 0
         self.ticket = self.run_bridge()["ticket"]
         self.assertEqual(self.calls, 0)
@@ -86,8 +86,13 @@ class BrainReview(unittest.TestCase):
 
     def test_revoked(self):
         self.registry.write_text("{}", encoding="utf-8")
-        with self.assertRaises(brain.ProjectError):
-            self.approve()
+        self.assertEqual(self.approve()["status"], "refused")
+        self.assertEqual(self.calls, 0)
+
+    def test_unpaired_process(self):
+        self.assertEqual(self.run_bridge(public_key="0" * 64)["status"], "unpaired")
+        result = self.run_bridge(public_key="0" * 64, action="approve", ticket=self.ticket)
+        self.assertEqual(result["status"], "refused")
         self.assertEqual(self.calls, 0)
 
     def test_stale(self):

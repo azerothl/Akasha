@@ -9,6 +9,8 @@ type Props = {
 type Proposal = {
   proposal_id: string;
   status: string;
+  project_path?: string;
+  application_status?: string;
   file?: string;
   test?: string;
   validation?: { status?: string };
@@ -29,6 +31,7 @@ type Review = {
   project?: string;
   user?: string;
   receipt_id?: string;
+  public_key?: string;
 };
 
 async function review(proposal: Proposal, ticket?: string): Promise<Review> {
@@ -64,6 +67,8 @@ export function BrainPilotPanel({ locale, request }: Props) {
     applied: label("Diff applied by Brain", "Diff appliqué par Brain"),
     rejected: label("Approval declined", "Accord refusé"),
     refused: label("Approval not authorized", "Approbation non autorisée"),
+    unpaired: label("Pair this window with Brain or use the Brain desktop.",
+      "Associez cette fenêtre à Brain ou utilisez le bureau Brain."),
     unavailable: label("Integrated review unavailable", "Approbation intégrée indisponible"),
     expired: label("Approval expired", "Accord expiré"),
     stale_target: label("Target changed. Prepare a new diff.", "Cible modifiée. Préparez un nouveau diff."),
@@ -109,9 +114,18 @@ export function BrainPilotPanel({ locale, request }: Props) {
           setProblem(states.mismatch);
           return;
         }
-        const status = isTauri() ? await review(received).catch(() => ({ status: "unavailable" })) : null;
+        const effect = received.application_status;
+        if (effect && effect !== "awaiting_approval") {
+          setDecision({ status: ["applied", "expired", "application_in_doubt", "stale_target"].includes(effect)
+            ? effect : "needs_reconciliation" });
+          setProposal(received);
+          return;
+        }
+        const status: Review | null = isTauri() ? await review(received).catch(() => ({ status: "unavailable" })) : null;
         const expired = Date.parse(received.approval_expires_at ?? "") <= Date.now();
-        if (expired && (!status || ["awaiting_approval", "unavailable"].includes(status.status))) {
+        if (status?.project && received.project_path && status.project !== received.project_path) {
+          setDecision({ status: "mismatch" });
+        } else if (expired && (!status || ["awaiting_approval", "unavailable"].includes(status.status))) {
           setDecision({ status: "expired" });
         } else if (status?.status === "awaiting_approval" && !Number.isFinite(Date.parse(received.approval_expires_at ?? ""))) {
           setDecision({ status: "mismatch" });
@@ -137,7 +151,7 @@ export function BrainPilotPanel({ locale, request }: Props) {
     setDecision(null);
     try {
       const result = await review(proposal, decision.ticket);
-      setDecision(["applied", "rejected", "expired", "refused", "mismatch", "stale_target"].includes(result.status)
+      setDecision(["applied", "rejected", "expired", "unavailable", "refused", "mismatch", "stale_target"].includes(result.status)
         ? result : { status: "needs_reconciliation" });
     } catch {
       setDecision({ status: "needs_reconciliation" });
@@ -181,7 +195,13 @@ export function BrainPilotPanel({ locale, request }: Props) {
           {proposal.status === "awaiting_approval" && proposal.verified_diff && (
             <>
               <dl style={{ overflowWrap: "anywhere" }}>
-                {decision?.project && <><dt>{label("Project", "Projet")}</dt><dd>{decision.project}</dd></>}
+                {(decision?.project || proposal.project_path) && <>
+                  <dt>{label("Project", "Projet")}</dt><dd>{decision?.project ?? proposal.project_path}</dd>
+                </>}
+                {decision?.status === "unpaired" && decision.public_key && <>
+                  <dt>{label("Session public key", "Clé publique de session")}</dt>
+                  <dd><code>{decision.public_key}</code></dd>
+                </>}
                 {decision?.user && <><dt>Session</dt><dd>{decision.user}</dd></>}
                 <dt>{label("Target file", "Fichier cible")}</dt><dd>{proposal.file}</dd>
                 <dt>Test</dt><dd>{proposal.test}</dd>

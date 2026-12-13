@@ -78,14 +78,14 @@ test("discards a diff returned for a different proposal", async () => {
 
 const ready = { status: "awaiting_approval", ticket: "review", project: "C:/pilot/project", user: "test" };
 
-async function openReview(overrides = {}, content = diff, expiry = "2099-01-01T00:00:00Z") {
+async function openReview(overrides = {}, content = diff, expiry = "2099-01-01T00:00:00Z", fields = {}) {
   vi.mocked(isTauri).mockReturnValue(true);
   vi.mocked(invoke).mockResolvedValueOnce({ ...ready, ...overrides });
   const request = vi.fn().mockResolvedValue({ ok: true, text: JSON.stringify({
     result: { structuredContent: {
       proposal_id: proposalId, status: "awaiting_approval", validation: { status: "passed" },
       file: "value.py", test: "check.py", diff_sha256: hash, verified_diff: content,
-      proposal_path: "C:/pilot/proposals/proposal", approval_expires_at: expiry,
+      proposal_path: "C:/pilot/proposals/proposal", approval_expires_at: expiry, ...fields,
     } },
   }) });
   render(<BrainPilotPanel request={request} locale="en" />);
@@ -149,4 +149,25 @@ test("an expired review cannot be approved even if a stale bridge offers a ticke
   await screen.findByText("Approval expired");
   expect(screen.queryByText("Approve this diff…")).toBeNull();
   expect(invoke).toHaveBeenCalledTimes(1);
+});
+
+
+test.each(["applied", "stale_target", "expired", "application_in_doubt", "unknown"])(
+  "does not reopen a native review for MCP application state %s", async status => {
+    await openReview({}, diff, undefined, { application_status: status, project_path: ready.project });
+    await screen.findByText(ready.project);
+    expect(screen.queryByText("Approve this diff…")).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+test("rejects a project that differs from the native association", async () => {
+  await openReview({}, diff, undefined, { project_path: "C:/other" });
+  await screen.findByText(/Review mismatch/);
+  expect(screen.queryByText("Approve this diff…")).toBeNull();
+});
+
+test("shows the public key for manual pairing without granting approval", async () => {
+  await openReview({ status: "unpaired", public_key: "ephemeral" });
+  await screen.findByText("ephemeral");
+  expect(screen.queryByText("Approve this diff…")).toBeNull();
 });

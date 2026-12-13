@@ -24,6 +24,7 @@ dependencies = [
  "base64 0.22.1",
  "enigo",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "tauri",
@@ -34,6 +35,8 @@ dependencies = [
  "tokio",
  "url",
  "urlencoding",
+ "windows",
+ "windows-future",
 ]
 
 [[package]]
