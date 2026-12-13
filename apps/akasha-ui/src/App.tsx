@@ -91,6 +91,7 @@ const ConsumerHome = deferPanel(() => import("./components/ConsumerHome").then(m
 const ConsumerBackupPanel = deferPanel(() => import("./components/ConsumerBackupPanel").then(m => ({ default: m.ConsumerBackupPanel })));
 const UserRagPanel = deferPanel(() => import("./components/UserRagPanel").then(m => ({ default: m.UserRagPanel })));
 const PluginCatalogPanel = deferPanel(() => import("./components/PluginCatalogPanel").then(m => ({ default: m.PluginCatalogPanel })));
+const CreateImagePanel = deferPanel(() => import("./components/CreateImagePanel").then(m => ({ default: m.CreateImagePanel })));
 const ModulesPanel = deferPanel(() => import("./components/ModulesPanel").then(m => ({ default: m.ModulesPanel })));
 const OpenClawMigrationPanel = deferPanel(() => import("./components/OpenClawMigrationPanel").then(m => ({ default: m.OpenClawMigrationPanel })));
 const CalDavAccountsPanel = deferPanel(() => import("./components/CalDavAccountsPanel").then(m => ({ default: m.CalDavAccountsPanel })));
@@ -7523,6 +7524,12 @@ function App() {
           <section id="panel-notes" role="tabpanel" aria-labelledby="tab-notes" className="panel notes-panel-wrap" hidden={tab !== "notes"}>
             <ConsumerOrganizationPanel fetchEndpoint={fetchSystemEndpoint} locale={locale} />
             <NotesPanel t={t} locale={locale} daemonPort={DAEMON_PORT} onDiscussNote={discussNote} />
+          </section>
+        )}
+
+        {(tab === "createImage" || visitedTabs.has("createImage")) && (
+          <section id="panel-createImage" role="tabpanel" aria-labelledby="tab-createImage" className="panel" hidden={tab !== "createImage"}>
+            <CreateImagePanel active={tab === "createImage"} />
           </section>
         )}
 

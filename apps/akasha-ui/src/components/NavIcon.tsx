@@ -55,6 +55,14 @@ export function NavIcon({ id }: Props) {
           <path d="M14 2v6h6M8 13h6M8 17h4" />
         </svg>
       );
+    case "createImage":
+      return (
+        <svg {...svgProps}>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <circle cx="8" cy="9" r="1.5" />
+          <path d="m3 17 5-4 3 2 4-5 6 7" />
+        </svg>
+      );
     case "modules":
       return (
         <svg {...svgProps}>
