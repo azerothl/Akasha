@@ -26,7 +26,7 @@ test.beforeEach(async ({ page }) => {
         close() { window.removeEventListener("test-token", this.progress); }
       },
       __TAURI_INTERNALS__: {
-        invoke: async (command: string, args: { sessionId: string }) => {
+        invoke: async (command: string, args: { sessionId: string; newSession?: boolean }) => {
           if (command === "check_health") return { ok: true, port: 3876 };
           if (command === "get_memory_short_term") {
             if (args.sessionId === "two" || sessionStorage.getItem("test-hold-history") === args.sessionId) {
@@ -34,6 +34,12 @@ test.beforeEach(async ({ page }) => {
                 window.addEventListener("release-" + args.sessionId, resolve, { once: true }));
             }
             if (sessionStorage.getItem("test-fail-history") === args.sessionId) throw new Error("offline");
+            if (sessionStorage.getItem("test-old-choice")) {
+              return { session_id: args.sessionId, turns: [
+                { role: "assistant", content: 'TOOL: ask_user\n{"question":"Continuer ?","choices":["Oui","Non"]}' },
+                { role: "user", content: "**one-39**" },
+              ] };
+            }
             return {
               session_id: args.sessionId,
               turns: Array.from({ length: 40 }, (_, i) => ({
@@ -43,7 +49,7 @@ test.beforeEach(async ({ page }) => {
           }
           if (command === "send_message_ack") {
             const sent = JSON.parse(sessionStorage.getItem("test-sent") ?? "[]");
-            sessionStorage.setItem("test-sent", JSON.stringify([...sent, args.sessionId]));
+            sessionStorage.setItem("test-sent", JSON.stringify([...sent, args.newSession ? "new" : args.sessionId]));
             if (sessionStorage.getItem("test-hold-ack")) await new Promise(resolve =>
               window.addEventListener("release-ack", resolve, { once: true }));
             const message = sessionStorage.getItem("test-approval")
@@ -142,6 +148,46 @@ test("a late acknowledgement stays in the original conversation", async ({ page 
   await expect(picker).toHaveValue("three");
   await expect(page.locator(".message").last()).toContainText("three-39");
   await expect(page.getByText("Accepted")).toHaveCount(0);
+});
+
+test("a late slash command result stays out of the selected conversation", async ({ page }) => {
+  await page.evaluate(() => sessionStorage.setItem("test-hold-ack", "1"));
+  const input = page.locator("#chat-input");
+  await input.fill('/task create "Verifier le brouillon"');
+  await page.getByRole("button", { name: "Envoyer le message" }).click();
+  await expect(input).toBeDisabled();
+  await page.locator(".chat-thread-picker").selectOption("three");
+  await expect(page.locator(".message strong").last()).toHaveText("three-39");
+  await page.evaluate(() => window.dispatchEvent(new Event("release-ack")));
+  await expect(input).toBeEnabled();
+  await expect(page.locator(".message")).toHaveCount(40);
+  await expect(page.getByText(/Accepted/)).toHaveCount(0);
+});
+
+test("selecting a conversation supersedes a pending /newsession", async ({ page }) => {
+  const input = page.locator("#chat-input");
+  await input.fill("/newsession");
+  await input.press("Enter");
+  await expect(page.locator(".message").last()).toContainText("Nouvelle session");
+  await page.locator(".chat-thread-picker").selectOption("three");
+  await expect(page.locator(".message strong").last()).toHaveText("three-39");
+  await input.fill("Rester dans ce fil");
+  await input.press("Enter");
+  await expect(page.locator(".message").last()).toContainText("Accepted");
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("test-sent")!))).toEqual(["three"]);
+});
+
+test("an old question in the same session cannot answer a new task", async ({ page }) => {
+  await page.evaluate(() => {
+    localStorage.setItem("akasha_task_sessions_v1", JSON.stringify({ example: "one" }));
+    sessionStorage.setItem("test-old-choice", "1");
+    sessionStorage.setItem("test-approval", "1");
+  });
+  await page.reload();
+  await expect(page.locator(".global-human-input-banner")).toBeVisible();
+  const card = page.locator(".message-ask-user-card");
+  await expect(card).toBeVisible();
+  await expect(card.getByRole("button")).toHaveCount(0);
 });
 
 test("a chat choice binds to the displayed task, never to the first pending item", async ({ page }) => {

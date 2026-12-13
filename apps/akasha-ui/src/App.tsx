@@ -5920,8 +5920,10 @@ function App() {
       setLoading(true);
       try {
         const result = await runSlashCommand(userMessage);
+        if (versionAtSend !== historyVersion.current) return;
         setMessages((prev) => [...prev, { role: "system", text: result }]);
       } catch (err) {
+        if (versionAtSend !== historyVersion.current) return;
         setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
       } finally {
         setLoading(false);
@@ -5938,8 +5940,9 @@ function App() {
     setAttachments([]);
     setLoading(true);
     try {
-      const useNewSession = pendingNewSessionAfterSlashRef.current;
-      if (useNewSession) pendingNewSessionAfterSlashRef.current = false;
+      // An explicit thread selection after /newsession takes precedence.
+      const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
+      pendingNewSessionAfterSlashRef.current = false;
       const sessionAtSend = sessionId;
       const runningIds = Object.keys(runningTaskChips);
       const deliveryMode = deliveryOverride ?? chatDeliveryMode;
@@ -6840,12 +6843,10 @@ function App() {
                   onOpenTaskDetail={openChatTaskDetail}
                   taskDetailLabel={t("chat.view_task_detail")}
                   renderAskUserChoice={(choice, j, row, ask) => {
-                    // History can include old questions. Never send a choice to the
-                    // first unrelated pending task. Ambiguity leaves the live dialog available.
+                    // Restored history has no task ID. A question can recur in the same
+                    // session, so only the live dialog may answer an unbound question.
                     const matches = Object.entries(pendingHumanInput).filter(([id, pending]) => {
-                      const sameTask = row.taskId
-                        ? id === row.taskId || pending.parent_task_id === row.taskId
-                        : !!sessionId && taskIdToSessionIdRef.current[id] === sessionId;
+                      const sameTask = row.taskId && (id === row.taskId || pending.parent_task_id === row.taskId);
                       return sameTask && pending.question.trim() === ask.question.trim()
                         && (pending.context ?? "").trim() === (ask.context ?? "").trim()
                         && (!pending.choices?.length || pending.choices.includes(choice));
