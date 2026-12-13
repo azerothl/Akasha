@@ -34,6 +34,19 @@ mcp_servers:
     allowed_tools: [project_inspect, project_prepare, project_status]
 ```
 
+Pour le banc jetable, ajoutez ces réglages au niveau racine de la politique isolée. `allowed_tools` au niveau racine ne sélectionne aucun profil. Vérifiez la politique chargée via `GET /api/tools/effective` avant la revue. Les outils de commande et d’écriture doivent être refusés.
+
+```yaml
+default_profile: brain_pilot
+tool_profiles:
+  brain_pilot:
+    - mcp_akasha_brain_project_inspect
+    - mcp_akasha_brain_project_prepare
+    - mcp_akasha_brain_project_status
+allowed_commands: []
+allowed_write_paths: []
+```
+
 Avec le daemon actif, lancez `akasha mcp start --server akasha_brain`. Le serveur MCP stdio existant n’accepte qu’un rattachement à la fois. Pour désactiver le pilote, lancez `akasha mcp stop` et retirez l’entrée du fichier de configuration.
 
 ## Suivre une proposition

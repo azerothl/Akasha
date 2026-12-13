@@ -36,7 +36,9 @@ def replay(args):
         "--project", str(project), "--runs", str(root / "runs"), "--python-runtime", str(args.runtime),
     ]}
     (data / "mcp.json").write_text(json.dumps({"mcpServers": {SERVER: config}}), encoding="utf-8")
-    policy = {"allowed_tools": [], "allowed_commands": [], "allowed_write_paths": [],
+    policy = {"default_profile": "brain_pilot",
+              "tool_profiles": {"brain_pilot": [f"mcp_{SERVER}_{tool}" for tool in TOOLS]},
+              "allowed_commands": [], "allowed_write_paths": [],
               "mcp_servers": {SERVER: {"enabled": True, "allowed_tools": TOOLS}}}
     (data / "tools_policy.yaml").write_text(json.dumps(policy), encoding="utf-8")
     port = choose_port()
@@ -81,10 +83,18 @@ def replay(args):
                 time.sleep(.25)
             else:
                 raise RuntimeError("Daemon unavailable")
+            effective = http_json(base, "GET", "/api/tools/effective", timeout=10)
+            require(effective.get("default_profile") == "brain_pilot", "Pilot policy not loaded")
+            tools = {row["name"]: row["allowed"] for row in effective["tools"]}
+            for name in ("write_file", "write_code", "run_command"):
+                require(tools.get(name) is False, f"Pilot must deny {name}")
+            require("brain_review" not in tools, "Native approval is exposed to the agent")
+            evidence["denied_tools"] = sorted(name for name, allowed in tools.items() if not allowed)
             attach()
             require("VALUE = 1" in str(call("project_inspect", file="value.py")["structuredContent"]), "Inspection failed")
             require(call("project_inspect", file="../outside.py").get("isError"), "Outside path accepted")
-            denied(lambda: call("project_apply"), 500)
+            for forbidden in ("project_apply", "brain_review"):
+                denied(lambda: call(forbidden), 500)
             evidence["restricted"] = True
             for value in (2, 3):
                 result = call("project_prepare", target="value.py", replacement=f"VALUE = {value}\n",
