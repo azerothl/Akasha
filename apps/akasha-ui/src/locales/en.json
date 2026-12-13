@@ -187,6 +187,7 @@
   "pending_actions.action_required": "Action required",
   "chat.thread_default": "Conversation",
   "chat.thread_new": "New conversation",
+  "chat.history_loading": "Loading the conversation… You can start typing.",
   "chat.jump_latest": "Latest message",
   "chat.threads_title": "Conversations",
   "chat.new_thread": "New conversation",

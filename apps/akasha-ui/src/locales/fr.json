@@ -187,6 +187,7 @@
   "pending_actions.action_required": "Action requise",
   "chat.thread_default": "Discussion",
   "chat.thread_new": "Nouvelle discussion",
+  "chat.history_loading": "Chargement de la discussion… Vous pouvez déjà écrire.",
   "chat.jump_latest": "Dernier message",
   "chat.threads_title": "Discussions",
   "chat.new_thread": "Nouvelle discussion",

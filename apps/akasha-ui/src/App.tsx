@@ -2579,6 +2579,9 @@ function App() {
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; typ: "image" | "document"; content_base64: string; mime_type: string }>>([]);
   // IPC reads cannot be aborted; only the latest requested history may populate the chat.
   const historyVersion = useRef(0);
+  // History turns have no stable IDs. Keep the draft editable, but do not
+  // race a send against a read or try to deduplicate equal message texts.
+  const [historyLoading, setHistoryLoading] = useState(true);
   const subagentsDetailRef = useRef<HTMLDivElement>(null);
   const chatInlineReplyRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLTextAreaElement>(null);
@@ -2917,6 +2920,8 @@ function App() {
           { sessionId: initialSessionId.current ?? undefined, port: DAEMON_PORT }
         );
         if (stale()) return;
+        // Only wait for the history itself, not optional onboarding/greetings.
+        setHistoryLoading(false);
         if (data?.session_id) {
           setSessionId(data.session_id);
           try {
@@ -2972,7 +2977,7 @@ function App() {
           }
         }
       } catch {
-        /* ignore */
+        if (!stale()) setHistoryLoading(false);
       }
     })();
     return () => {
@@ -3004,6 +3009,7 @@ function App() {
 
   const hydrateChatMessagesForSession = useCallback(async (sid: string) => {
     const version = ++historyVersion.current;
+    setHistoryLoading(true);
     setMessages([]);
     try {
       const data = await invoke<ChatHistory>("get_memory_short_term", { sessionId: sid, port: DAEMON_PORT });
@@ -3011,6 +3017,8 @@ function App() {
       setMessages(historyRows(sid, data?.turns));
     } catch {
       // Keep the new history empty, never clear a newer conversation.
+    } finally {
+      if (version === historyVersion.current) setHistoryLoading(false);
     }
   }, []);
 
@@ -3120,6 +3128,7 @@ function App() {
         ...prev,
       ]);
       historyVersion.current++;
+      setHistoryLoading(false);
       setSessionId(newId);
       sessionIdRef.current = newId;
       try {
@@ -3157,6 +3166,7 @@ function App() {
   const createChatThread = useCallback(() => {
     const id = crypto.randomUUID();
     historyVersion.current++;
+    setHistoryLoading(false);
     const now = new Date().toISOString();
     setChatThreads((prev) => [{ id, title: "", createdAt: now, updatedAt: now, pendingTitle: true }, ...prev]);
     setSessionId(id);
@@ -3215,6 +3225,7 @@ function App() {
         const now = new Date().toISOString();
         setChatThreads([{ id: nid, title: "", createdAt: now, updatedAt: now, pendingTitle: true }]);
         historyVersion.current++;
+        setHistoryLoading(false);
         setSessionId(nid);
         sessionIdRef.current = nid;
         try {
@@ -5863,7 +5874,7 @@ function App() {
   const handleSend = async (overrideMessage?: string, fromVoice?: boolean, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
     const content = overrideMessage ?? message;
     const hasContent = content.trim() || attachments.length > 0;
-    if (!hasContent || loading) return;
+    if (!hasContent || loading || historyLoading) return;
 
     const versionAtSend = ++historyVersion.current;
     if (fromVoice) replyWithTtsRef.current = true;
@@ -6801,7 +6812,9 @@ function App() {
               </div>
             )}
             <ChatViewport key={sessionId} jumpLabel={t("chat.jump_latest")}>
-              {messages.length === 0 ? (
+              {historyLoading && messages.length === 0 ? (
+                <p className="chat-placeholder" role="status">{t("chat.history_loading")}</p>
+              ) : messages.length === 0 ? (
                 <div className="chat-placeholder">
                   <h3>{t("chat.start_title")}</h3>
                   <p>{t("chat.start_hint")}</p>
@@ -7386,7 +7399,7 @@ function App() {
                       type="button"
                       className={`input-group-btn btn-secondary chat-voice-btn ${voiceRecording ? "recording" : ""}`}
                       onClick={handleVoiceMessageToggle}
-                      disabled={loading}
+                      disabled={loading || (historyLoading && !voiceRecording)}
                       aria-label={
                         voiceRecording
                           ? locale === "en"
@@ -7419,6 +7432,7 @@ function App() {
                   onKeyDown={(e) => {
                     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
                     e.preventDefault();
+                    if (historyLoading) return;
                     const mode = e.altKey ? "follow_up"
                       : Object.keys(runningTaskChips).length > 0 ? "steering" : "immediate";
                     setChatDeliveryMode(mode);
@@ -7433,7 +7447,7 @@ function App() {
                     type="button"
                     className="input-group-btn btn-primary"
                     onClick={() => handleSend()}
-                    disabled={loading || (!message.trim() && attachments.length === 0)}
+                    disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
                     aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
                   >
                     {locale === "en" ? "Send" : "Envoyer"}

@@ -2,6 +2,10 @@ import { expect, test } from "@playwright/test";
 
 // No daemon or provider: the production React tree gets an isolated IPC and SSE fixture.
 test.beforeEach(async ({ page }) => {
+  await page.route("**/*", route => {
+    const { hostname } = new URL(route.request().url());
+    return hostname === "127.0.0.1" || hostname === "localhost" ? route.continue() : route.abort();
+  });
   await page.addInitScript(() => {
     localStorage.setItem("akasha_setup_wizard_done", "1");
     localStorage.setItem("akasha_onboarding_dismissed", "1");
@@ -25,8 +29,11 @@ test.beforeEach(async ({ page }) => {
         invoke: async (command: string, args: { sessionId: string }) => {
           if (command === "check_health") return { ok: true, port: 3876 };
           if (command === "get_memory_short_term") {
-            if (args.sessionId === "two") await new Promise(resolve =>
-              window.addEventListener("release-two", resolve, { once: true }));
+            if (args.sessionId === "two" || sessionStorage.getItem("test-hold-history") === args.sessionId) {
+              await new Promise(resolve =>
+                window.addEventListener("release-" + args.sessionId, resolve, { once: true }));
+            }
+            if (sessionStorage.getItem("test-fail-history") === args.sessionId) throw new Error("offline");
             return {
               session_id: args.sessionId,
               turns: Array.from({ length: 40 }, (_, i) => ({
@@ -35,6 +42,8 @@ test.beforeEach(async ({ page }) => {
             };
           }
           if (command === "send_message_ack") {
+            const sent = JSON.parse(sessionStorage.getItem("test-sent") ?? "[]");
+            sessionStorage.setItem("test-sent", JSON.stringify([...sent, args.sessionId]));
             if (sessionStorage.getItem("test-hold-ack")) await new Promise(resolve =>
               window.addEventListener("release-ack", resolve, { once: true }));
             const message = sessionStorage.getItem("test-approval")
@@ -148,4 +157,66 @@ test("a chat choice binds to the displayed task, never to the first pending item
     taskId: "example", requestId: "first", response: "Non",
   });
   await expect(page.locator(".global-human-input-banner")).toBeVisible();
+});
+
+for (const session of ["one", "two"]) {
+  test("draft survives a delayed " + (session === "one" ? "initial" : "selected") + " history", async ({ page }) => {
+    if (session === "one") {
+      await page.evaluate(() => sessionStorage.setItem("test-hold-history", "one"));
+      await page.reload();
+    } else {
+      await page.locator(".chat-thread-picker").selectOption(session);
+    }
+    const input = page.locator("#chat-input");
+    const send = page.getByRole("button", { name: "Envoyer le message" });
+    const draft = "Un nouveau message";
+    await input.fill(draft);
+    await expect(send).toBeDisabled();
+    await input.press("Enter");
+    await input.press("Alt+Enter");
+    await expect(input).toHaveValue(draft);
+    expect(await page.evaluate(() => sessionStorage.getItem("test-sent"))).toBeNull();
+
+    await page.evaluate(id => window.dispatchEvent(new Event("release-" + id)), session);
+    const turns = Array.from({ length: 40 }, (_, i) => session + "-" + i);
+    await expect(page.locator(".message strong")).toHaveText(turns);
+    await expect(input).toHaveValue(draft);
+    await expect(send).toBeEnabled();
+    await send.click();
+    const rows = page.locator(".message");
+    await expect(rows).toHaveCount(42);
+    await expect(page.locator(".message strong")).toHaveText(turns);
+    await expect(rows.nth(40)).toContainText(draft);
+    await expect(rows.nth(41)).toContainText("Accepted");
+    expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("test-sent")!))).toEqual([session]);
+  });
+}
+
+test("a stale read cannot enable send while another history is pending; errors release it", async ({ page }) => {
+  await page.evaluate(() => {
+    sessionStorage.setItem("test-hold-history", "three");
+    sessionStorage.setItem("test-fail-history", "three");
+  });
+  const picker = page.locator(".chat-thread-picker");
+  await picker.selectOption("two");
+  await picker.selectOption("three");
+  const input = page.locator("#chat-input");
+  await input.fill("Brouillon");
+  await page.evaluate(async () => {
+    window.dispatchEvent(new Event("release-two"));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const send = page.getByRole("button", { name: "Envoyer le message" });
+  await expect(send).toBeDisabled();
+  await page.evaluate(() => window.dispatchEvent(new Event("release-three")));
+  await expect(input).toHaveValue("Brouillon");
+  await expect(send).toBeEnabled();
+  await expect(page.locator(".message")).toHaveCount(0);
+});
+
+test("creating a conversation does not wait for a previous history", async ({ page }) => {
+  await page.locator(".chat-thread-picker").selectOption("two");
+  await page.locator(".chat-thread-new").click();
+  await page.locator("#chat-input").fill("Nouveau fil");
+  await expect(page.getByRole("button", { name: "Envoyer le message" })).toBeEnabled();
 });
