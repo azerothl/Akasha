@@ -28,6 +28,9 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const [syncFailed, setSyncFailed] = useState(false);
+  const [awaitingStatus, setAwaitingStatus] = useState(false);
   const [presetName, setPresetName] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ id: string; png: string } | null>(null);
@@ -52,22 +55,30 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   const busy = snapshot?.job.phase === "running" || snapshot?.job.phase === "cancelling";
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || pending) return;
     let stopped = false;
+    let failures = 0;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
         const data = await api<Snapshot>({ action: "snapshot" });
         if (stopped) return;
+        failures = 0;
+        setSyncFailed(false);
+        setAwaitingStatus(false);
         applySnapshot(data);
         if (data.job.phase === "running" || data.job.phase === "cancelling") timer = setTimeout(poll, 750);
       } catch {
-        if (!stopped) setError("generic");
+        if (stopped) return;
+        setSyncFailed(true);
+        setAwaitingStatus(false);
+        // Only the read-only status call is safe to retry.
+        if (++failures <= 2) timer = setTimeout(poll, 750 * failures);
       }
     }
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [active, api, applySnapshot, busy]);
+  }, [active, api, applySnapshot, pending, refresh]);
 
   useEffect(() => {
     if (!active || !selected) return;
@@ -79,24 +90,28 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   }, [active, api, selected]);
 
   async function act(request: Request) {
-    if (pending) return;
+    if (pending || awaitingStatus) return;
     setError("");
     setPending(true);
     try {
       await api(request);
-      applySnapshot(await api<Snapshot>({ action: "snapshot" }));
     } catch (reason) {
-      setError(typeof reason === "string" ? reason : "generic");
-    } finally { setPending(false); }
+      setError(typeof reason === "string" ? reason : "unconfirmed");
+    } finally {
+      // A transport error does not prove that the engine rejected the action.
+      setAwaitingStatus(true);
+      setPending(false);
+      setRefresh(value => value + 1);
+    }
   }
+  const disabled = !snapshot?.available || busy || pending || awaitingStatus || syncFailed || !params.prompt.trim();
   function generate(event: FormEvent) {
     event.preventDefault();
-    if (snapshot?.available && !busy) void act({ action: "generate", params });
+    if (!disabled) void act({ action: "generate", params });
   }
   const image = snapshot?.history.find(record => record.id === selected);
   const state = snapshot?.job.phase;
   const jobError = snapshot?.job.phase === "failed" ? snapshot.job.code : "";
-  const disabled = !snapshot?.available || busy || pending || !params.prompt.trim();
   return <div className="create-image">
     <h2 className="panel-title">{t("tabs.createImage")}</h2>
     <p className="panel-description">{t("createImage.description")}</p>
@@ -114,12 +129,18 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
         </div>
         <div className="create-image-actions">
           <button type="submit" disabled={disabled}>{t("createImage.generate")}</button>
-          {busy && <button type="button" disabled={pending || state === "cancelling"} onClick={() => void act({ action: "cancel" })}>{t("createImage.cancel")}</button>}
+          {busy && <button type="button" disabled={pending || awaitingStatus || state === "cancelling"} onClick={() => void act({ action: "cancel" })}>{t("createImage.cancel")}</button>}
         </div>
         <div role="status" aria-live="polite">
           {busy && <progress aria-label={t("createImage.running")} />}
           {state && state !== "idle" && state !== "failed" && t("createImage." + state)}
         </div>
+        {syncFailed && <p role="alert">
+          {t("createImage.statusUnavailable")}{" "}
+          <button type="button" disabled={pending} onClick={() => setRefresh(value => value + 1)}>
+            {t("createImage.refresh")}
+          </button>
+        </p>}
         {(error || jobError) && <p role="alert">{errorLabel(error || jobError)}</p>}
         <details>
           <summary>{t("createImage.presets")}</summary>
@@ -131,7 +152,7 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
             {snapshot?.presets.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}
           </select></label>
           <label>{t("createImage.presetName")}<input maxLength={32} value={presetName} onChange={event => setPresetName(event.target.value)} /></label>
-          <button type="button" disabled={!presetName.trim() || pending} onClick={() => void act({ action: "save_preset", name: presetName, params })}>{t("createImage.save")}</button>
+          <button type="button" disabled={!presetName.trim() || pending || awaitingStatus || syncFailed} onClick={() => void act({ action: "save_preset", name: presetName, params })}>{t("createImage.save")}</button>
         </details>
       </form>
       <section className="create-image-card" aria-label={t("createImage.history")}>

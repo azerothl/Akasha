@@ -1,23 +1,29 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateImagePanel, type ImageParams } from "./CreateImagePanel";
 import { I18nProvider } from "../useI18n";
 
 const params: ImageParams = { prompt: "Une tasse", negativePrompt: "", width: 512, height: 512, steps: 20, seed: null };
 beforeEach(() => localStorage.setItem("akasha_locale", "fr"));
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
-function setup(available = true) {
+function setup(available = true, failSnapshots: number[] = [], loseReply = false) {
+  let snapshots = 0;
   let phase = "idle";
   let history: unknown[] = [];
   let presets: unknown[] = [];
   const calls = vi.fn(async (request: { action: string; params?: ImageParams; name?: string }) => {
     switch (request.action) {
       case "snapshot":
+        if (failSnapshots.includes(++snapshots)) throw new Error("temporary status failure");
         return { available, job: { phase, id: "image-1" }, history, presets };
       case "generate":
         phase = "running";
+        if (loseReply) throw new Error("reply lost");
         return null;
       case "cancel":
         phase = "cancelled";
@@ -59,6 +65,52 @@ describe("Create Image", () => {
     expect(screen.queryByRole("img")).toBeNull();
   });
 
+  it("recovers a failed status read without issuing a second generation", async () => {
+    const { calls, finish } = setup(true, [2]);
+    fireEvent.change(screen.getByLabelText("Décrivez l’image"), { target: { value: params.prompt } });
+    const generate = screen.getByRole("button", { name: "Générer" }) as HTMLButtonElement;
+    await waitFor(() => expect(generate.disabled).toBe(false));
+    fireEvent.click(generate);
+    await screen.findByRole("alert");
+    expect(generate.disabled).toBe(true);
+    expect(screen.getByText(/État de la génération indisponible/)).toBeTruthy();
+    finish();
+    await screen.findByRole("img", { name: params.prompt }, { timeout: 2500 });
+    expect(screen.queryByText(/État de la génération indisponible/)).toBeNull();
+    expect(calls.mock.calls.filter(([request]) => request.action === "generate")).toHaveLength(1);
+  });
+
+  it("allows a manual refresh after an initial failed read", async () => {
+    const { calls } = setup(true, [1]);
+    const retry = await screen.findByRole("button", { name: "Actualiser" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(calls.mock.calls.map(([request]) => request.action)).toEqual(["snapshot", "snapshot"]);
+  });
+
+  it("stops automatic status retries after two attempts and allows a later read", async () => {
+    vi.useFakeTimers();
+    const { calls } = setup(true, [1, 2, 3]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(calls.mock.calls.map(([request]) => request.action)).toEqual(["snapshot", "snapshot", "snapshot"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Actualiser" })); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(calls).toHaveBeenCalledTimes(4);
+  });
+
+  it("checks the engine after a lost generation reply instead of submitting again", async () => {
+    const { calls } = setup(true, [], true);
+    fireEvent.change(screen.getByLabelText("Décrivez l’image"), { target: { value: params.prompt } });
+    const generate = screen.getByRole("button", { name: "Générer" }) as HTMLButtonElement;
+    await waitFor(() => expect(generate.disabled).toBe(false));
+    fireEvent.click(generate);
+    await screen.findByText(/Confirmation non reçue/);
+    expect(generate.disabled).toBe(true);
+    await screen.findByRole("progressbar");
+    fireEvent.click(generate);
+    expect(calls.mock.calls.filter(([request]) => request.action === "generate")).toHaveLength(1);
+  });
+
   it("previews a finished image and saves a reusable preset", async () => {
     const { finish } = setup();
     fireEvent.change(screen.getByLabelText("Décrivez l’image"), { target: { value: params.prompt } });
@@ -67,7 +119,7 @@ describe("Create Image", () => {
     fireEvent.click(generate);
     await screen.findByRole("progressbar");
     finish();
-    const image = await screen.findByRole("img", { name: params.prompt });
+    const image = await screen.findByRole("img", { name: params.prompt }, { timeout: 2500 });
     expect(image.getAttribute("src")).toBe("data:image/png;base64,fakePreview");
     fireEvent.click(screen.getByText("Préréglages"));
     fireEvent.change(screen.getByLabelText("Nom du préréglage"), { target: { value: "Carré" } });
