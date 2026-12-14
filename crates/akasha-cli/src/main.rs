@@ -1,5 +1,6 @@
 //! Akasha CLI - start, stop, doctor
 
+mod coding;
 mod embedded_spec;
 mod daemon_processes;
 
@@ -62,6 +63,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Share a single brief with Codex, ZCode or Claude Code over local MCP stdio.
+    #[command(after_help = coding::HELP, disable_help_flag = true)]
+    Coding {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Show the configured daemon's state without starting it (alias: info)
     #[command(alias = "info")]
     Status {
@@ -815,6 +822,10 @@ fn daemon_doctor_check_status_label(check: &serde_json::Value) -> &'static str {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // Never bootstrap a profile or load its environment in the coding server.
+    if let Commands::Coding { args } = &cli.command {
+        return Ok(coding::run(args)?);
+    }
     // Pin one absolute root before any child or embedded backend can read environment files.
     let previous=akasha_data_dir();
     let bootstrap=std::env::var_os("AKASHA_PROFILE_BOOTSTRAP_DIR").map(PathBuf::from).unwrap_or_else(||previous.clone());
@@ -829,6 +840,7 @@ fn main() -> anyhow::Result<()> {
     std::env::set_var("AKASHA_DATA_DIR",&selected);
 
     match cli.command {
+        Commands::Coding { .. } => unreachable!("handled before profile loading"),
         Commands::Status { json, port } => daemon_processes::status(port, json),
         Commands::Daemon { sub } => match sub {
             DaemonSub::List { json } => daemon_processes::list(json),

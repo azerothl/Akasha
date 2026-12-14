@@ -10,6 +10,7 @@ Ce dossier contient uniquement la documentation destinee aux utilisateurs finaux
 | [user_guide.md](user_guide.md) | Copie diffusee dans les releases et utilisee par l'onglet **Doc** des interfaces. |
 | [screenshots/README.md](screenshots/README.md) | Informations sur les captures d'ecran utilisateur. |
 | [constitution.yaml.example](constitution.yaml.example) | Gabarit gouvernance mémoire (E1) — copier vers `~/akasha/constitution.yaml` pour activer le filtre recall. |
+| [user/coding-mcp.md](user/coding-mcp.md) | Codex, ZCode ou Claude Code : partager une consigne et relire une proposition via MCP, sans accès au projet. |
 | [user/companion-lan.md](user/companion-lan.md) | Companion LAN : bind réseau, découverte UDP :3877, appairage, routes `/api/companion/*`. |
 | [COMPANION_SPEC.md](COMPANION_SPEC.md) | Spécification technique du protocole Companion LAN (daemon), schémas JSON et auth. |
 
