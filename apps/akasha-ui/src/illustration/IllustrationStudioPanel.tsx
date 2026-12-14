@@ -11,8 +11,11 @@ function download(blob: Blob, name: string) {
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  try {
+    link.click();
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
 }
 function stem(name: string) {
   return name.replace(/(?:\.scene)?\.ya?ml$|\.json$/i, "").slice(0, 100) || "scene";
@@ -24,6 +27,7 @@ export function IllustrationStudioPanel() {
   const [name, setName] = useState("illustration.scene.yaml");
   const [chosen, setChosen] = useState<string | null>(() => document.initialSelection);
   const [dirty, setDirty] = useState(false);
+  const [sceneRevision, setSceneRevision] = useState(0);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -52,6 +56,7 @@ export function IllustrationStudioPanel() {
       if (file.size > MAX_PROJECT_BYTES) throw new Error("size");
       const next = parseSceneProject(await file.text());
       setDocument(next); setName(file.name); setDirty(false);
+      setSceneRevision(revision => revision + 1);
       setChosen(next.initialSelection ?? next.roots[0] ?? null);
       setMessage("loaded");
     } catch (reason) { setError(reason instanceof Error ? reason.message : "invalid"); }
@@ -59,7 +64,7 @@ export function IllustrationStudioPanel() {
   }
   function apply(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!selected || !editable) return;
+    if (loading || !selected || !editable) return;
     const values = new FormData(event.currentTarget);
     const read = (axis: string) => {
       const field = values.get(axis);
@@ -73,7 +78,9 @@ export function IllustrationStudioPanel() {
   function save() {
     try {
       download(new Blob([exportScene(document)],{type:"application/yaml;charset=utf-8"}),stem(name)+".scene.yaml");
-      setDirty(false); setAcceptReplacement(false); setError(""); setMessage("exported");
+      // A download request does not confirm that a file was written. Keep
+      // replacement explicit even if the user cancels the system dialog.
+      setAcceptReplacement(false); setError(""); setMessage("exported");
     } catch { setError("export"); }
   }
   function exportPreview() {
@@ -91,11 +98,11 @@ export function IllustrationStudioPanel() {
     <div className="illustration-actions">
       <input ref={inputRef} type="file" accept=".yaml,.yml,.json" onChange={event => void importProject(event)} hidden />
       <button type="button" disabled={loading || (dirty && !acceptReplacement)} onClick={() => inputRef.current?.click()}>{t("illustration.open")}</button>
-      <button type="button" onClick={save}>{t("illustration.save")}</button>
-      <button type="button" disabled={!view.faces.length && !view.markers.length} onClick={exportPreview}>{t("illustration.svg")}</button>
+      <button type="button" disabled={loading} onClick={save}>{t("illustration.save")}</button>
+      <button type="button" disabled={loading || (!view.faces.length && !view.markers.length)} onClick={exportPreview}>{t("illustration.svg")}</button>
     </div>
     <p className="illustration-file"><strong>{name}</strong>{dirty && <> · {t("illustration.unsaved")}</>}</p>
-    {dirty && <label className="illustration-confirm"><input type="checkbox" checked={acceptReplacement} onChange={event => setAcceptReplacement(event.target.checked)} />{t("illustration.replace")}</label>}
+    {dirty && <label className="illustration-confirm"><input type="checkbox" disabled={loading} checked={acceptReplacement} onChange={event => setAcceptReplacement(event.target.checked)} />{t("illustration.replace")}</label>}
     {document.readOnly && <p role="status">{t("illustration.readOnly")}</p>}
     {message && <p role="status">{t("illustration." + message)}</p>}
     {error && <p role="alert">{t(errorKey) === errorKey ? t("illustration.error.invalid") : t(errorKey)}</p>}
@@ -129,8 +136,8 @@ export function IllustrationStudioPanel() {
             </li>;
           })}
         </ul>
-        {selected && <form key={selected.id + JSON.stringify(selected.transform.translation)} onSubmit={apply}>
-          <fieldset disabled={!editable}>
+        {selected && <form key={JSON.stringify([sceneRevision, selected.id, selected.transform.translation])} onSubmit={apply}>
+          <fieldset disabled={loading || !editable}>
             <legend>{t("illustration.position")}</legend>
             <div className="illustration-coordinates">
               {AXES.map(axis => <label key={axis}>{axis.toUpperCase()}
