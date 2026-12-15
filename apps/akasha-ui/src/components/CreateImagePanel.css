@@ -1,0 +1,15 @@
+.create-image { max-width: 76rem; margin-inline: auto; }
+.create-image-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: 1rem; align-items: start; }
+.create-image-card { min-width: 0; display: grid; gap: .75rem; border: 1px solid var(--border, #7776); border-radius: .75rem; padding: 1rem; }
+.create-image-card h3, .create-image-card figure, .create-image-card p { margin: 0; }
+.create-image-card label { display: grid; gap: .25rem; margin-block: .25rem; }
+.create-image-fields, .create-image-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.create-image-fields label { flex: 1 1 7rem; }
+.create-image-card input, .create-image-card textarea, .create-image-card select { min-width: 0; width: 100%; }
+.create-image-card textarea { resize: vertical; }
+.create-image-card img { display: block; max-width: 100%; max-height: 28rem; object-fit: contain; }
+.create-image-card ul { list-style: none; padding: 0; margin: 0; display: grid; gap: .35rem; max-height: 15rem; overflow: auto; }
+.create-image-card li button { text-align: left; width: 100%; overflow-wrap: anywhere; }
+.create-image-card button[aria-pressed=true] { border-color: var(--accent, currentColor); font-weight: 600; }
+.create-image-card small { display: block; font-weight: 400; }
+.create-image-card progress { width: min(100%, 12rem); margin-inline-end: .5rem; }

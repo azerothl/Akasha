@@ -6,6 +6,7 @@ export type Tab =
   | "notes"
   | "illustrationStudio"
   | "modules"
+  | "createImage"
   | "scheduled"
   | "router"
   | "mission"
@@ -31,6 +32,7 @@ export const NAV_ITEMS: NavItem[] = [
   { id: "cookbook", labelKey: "tabs.cookbook", group: "workspace" },
   { id: "illustrationStudio", labelKey: "tabs.illustrationStudio", group: "workspace" },
   { id: "notes", labelKey: "tabs.notes", group: "workspace" },
+  { id: "createImage", labelKey: "tabs.createImage", group: "workspace" },
   { id: "modules", labelKey: "tabs.modules", group: "workspace" },
   { id: "tasks", labelKey: "tabs.tasks", group: "operations", shortcut: "4" },
   { id: "scheduled", labelKey: "tabs.scheduled", group: "operations" },

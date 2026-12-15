@@ -3,6 +3,8 @@
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 mod startup_probe;
 mod brain_review;
+mod create_image;
+mod create_image_core;
 
 const DAEMON_PORT: u16 = 3876;
 const TASK_POLL_INTERVAL_MS: u64 = 1500;
@@ -2878,6 +2880,7 @@ pub fn run() {
         })
     } else { None };
     tauri::Builder::default()
+        .manage(std::sync::Arc::new(create_image::CreateImage::default()))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -2897,6 +2900,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             startup_probe::record_startup_probe,
             brain_review::brain_review,
+            create_image::create_image,
             check_health,
             get_daemon_launch_config,
             get_router_metrics,

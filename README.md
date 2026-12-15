@@ -38,6 +38,8 @@ L’édition de développement conserve orchestration d’agents spécialisés, 
 
 ---
 
+Voir le [guide de generation locale d'images](docs/create-image.md).
+
 ## Structure du projet
 
 ```
