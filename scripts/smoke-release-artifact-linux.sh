@@ -33,7 +33,7 @@ PORT="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); p
 cleanup() {
   if [[ -n "${SMOKE_EVIDENCE_DIR:-}" ]]; then
     mkdir -p "$SMOKE_EVIDENCE_DIR"
-    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-status.json" "$WORK/embedded-status-after.json" "$WORK/ui.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
+    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-status.json" "$WORK/embedded-status-after.json" "$WORK/ui.log" "$WORK/ui.log.wm" "$WORK/xvfb.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
       [[ ! -f "$evidence" ]] || cp -- "$evidence" "$SMOKE_EVIDENCE_DIR/"
     done
   fi
@@ -195,7 +195,7 @@ smoke_desktop_ui() {
       command -v openbox >/dev/null || { log "::error::openbox is required for the Linux desktop UI smoke"; return 1; }
       command -v scrot >/dev/null || { log "::error::scrot is required for the Linux desktop UI smoke"; return 1; }
       command -v tesseract >/dev/null || { log "::error::tesseract is required for the Linux desktop UI smoke"; return 1; }
-      if ! xvfb-run -a bash -c '
+      if ! xvfb-run -a -e "$WORK/xvfb.log" bash -c '
         set -euo pipefail
         app="$1"
         log_file="$2"
@@ -253,6 +253,7 @@ smoke_desktop_ui() {
           ps -eo pid,ppid,stat,cmd | grep -E "[a]kasha-ui|[A]ppRun" || true
         }
         cd "$(dirname "$app")"
+        xdpyinfo >/dev/null || { echo "Xvfb did not accept an X11 connection" >&2; exit 1; }
         openbox --sm-disable >"$log_file.wm" 2>&1 &
         wm_pid=$!
         wm_ready=0

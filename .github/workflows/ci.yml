@@ -403,10 +403,20 @@ jobs:
             ${{ runner.temp }}/consumer-50/
             ${{ runner.temp }}/ocr-runtime/runtime-lock.json
 
+  tauri-check-macos:
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check native Tauri library
+        run: cargo check --locked --manifest-path apps/akasha-ui/src-tauri/Cargo.toml --lib
+
   # Preserve the existing required "test" check, including docs-only changes.
   test:
     if: always()
-    needs: [changes, rust-tests, ui-e2e, windows-updater, consumer-beta-protection-windows]
+    needs: [changes, rust-tests, ui-e2e, windows-updater, consumer-beta-protection-windows, tauri-check-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Check all required outcomes
@@ -415,6 +425,7 @@ jobs:
           PROTECTION_RESULT: ${{ needs.consumer-beta-protection-windows.result }}
           RUST_RESULT: ${{ needs.rust-tests.result }}
           UI_RESULT: ${{ needs.ui-e2e.result }}
+          TAURI_RESULT: ${{ needs.tauri-check-macos.result }}
           UPDATE_RESULT: ${{ needs.windows-updater.result }}
           RUST_REQUIRED: ${{ needs.changes.outputs.rust }}
           UI_REQUIRED: ${{ needs.changes.outputs.ui }}
@@ -423,4 +434,8 @@ jobs:
           [[ "$UPDATE_RESULT" == success ]]
           if [[ "$RUST_REQUIRED" == true ]]; then [[ "$PROTECTION_RESULT" == success ]]; else [[ "$PROTECTION_RESULT" == skipped ]]; fi
           if [[ "$RUST_REQUIRED" == true ]]; then [[ "$RUST_RESULT" == success ]]; else [[ "$RUST_RESULT" == skipped ]]; fi
-          if [[ "$UI_REQUIRED" == true ]]; then [[ "$UI_RESULT" == success ]]; else [[ "$UI_RESULT" == skipped ]]; fi
+          if [[ "$UI_REQUIRED" == true ]]; then
+            [[ "$UI_RESULT" == success && "$TAURI_RESULT" == success ]]
+          else
+            [[ "$UI_RESULT" == skipped && "$TAURI_RESULT" == skipped ]]
+          fi
