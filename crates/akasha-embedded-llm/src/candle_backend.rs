@@ -68,10 +68,14 @@ pub fn complete(
     prompt: &str,
     max_tokens: Option<usize>,
     temperature: Option<f64>,
+    thinking_enabled: bool,
     metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String> {
     let _ = max_tokens;
     let pipeline = get_or_load_pipeline(SamplingMode::for_request(temperature))?;
+    // Generation is serialized by EmbeddedLlm. Set it for every turn, including
+    // calls reusing a pipeline with a different previous reasoning setting.
+    pipeline.inner.enable_reasoning(thinking_enabled);
     let output = pipeline
         .inner
         .run(prompt)
@@ -87,12 +91,13 @@ pub fn complete_stream<F>(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     mut on_chunk: F,
+    thinking_enabled: bool,
     metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String>
 where
     F: FnMut(&str),
 {
-    let out = complete(prompt, max_tokens, temperature, metrics)?;
+    let out = complete(prompt, max_tokens, temperature, thinking_enabled, metrics)?;
     if !out.is_empty() {
         on_chunk(&out);
     }

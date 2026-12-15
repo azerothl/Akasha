@@ -181,7 +181,14 @@ impl EmbeddedLlm {
         }
         let backend = resolve_backend()?;
         let mut metrics = EmbeddedInferenceMetrics::default();
-        let text = dispatch_complete(&backend, prompt, max_tokens, temperature, &mut metrics)?;
+        let text = dispatch_complete(
+            &backend,
+            prompt,
+            max_tokens,
+            temperature,
+            thinking_enabled,
+            &mut metrics,
+        )?;
         metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
         Ok(EmbeddedCompletion { text, metrics })
     }
@@ -264,6 +271,7 @@ impl EmbeddedLlm {
             max_tokens,
             temperature,
             on_chunk,
+            thinking_enabled,
             &mut metrics,
         )?;
         metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
@@ -482,6 +490,7 @@ fn dispatch_complete(
     prompt: &str,
     max_tokens: Option<usize>,
     temperature: Option<f64>,
+    _thinking_enabled: bool,
     _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String> {
     match backend {
@@ -491,7 +500,7 @@ fn dispatch_complete(
         }
         #[cfg(feature = "candle")]
         config::ResolvedBackend::Candle => {
-            candle_backend::complete(prompt, max_tokens, temperature, _metrics)
+            candle_backend::complete(prompt, max_tokens, temperature, _thinking_enabled, _metrics)
         }
         #[cfg(feature = "baguettotron")]
         config::ResolvedBackend::Baguettotron => {
@@ -508,6 +517,7 @@ fn dispatch_complete_stream<F>(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     on_chunk: F,
+    _thinking_enabled: bool,
     _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String>
 where
@@ -519,9 +529,14 @@ where
             llama_cpp_backend::complete_stream(path, prompt, max_tokens, temperature, on_chunk)
         }
         #[cfg(feature = "candle")]
-        config::ResolvedBackend::Candle => {
-            candle_backend::complete_stream(prompt, max_tokens, temperature, on_chunk, _metrics)
-        }
+        config::ResolvedBackend::Candle => candle_backend::complete_stream(
+            prompt,
+            max_tokens,
+            temperature,
+            on_chunk,
+            _thinking_enabled,
+            _metrics,
+        ),
         #[cfg(feature = "baguettotron")]
         config::ResolvedBackend::Baguettotron => {
             baguettotron::complete_stream(prompt, max_tokens, temperature, on_chunk)
