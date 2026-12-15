@@ -12,6 +12,10 @@ type Job =
   | { phase: "idle" | "running" | "cancelling" | "cancelled" }
   | { phase: "finished"; id: string }
   | { phase: "failed"; code: string };
+function jobStamp(job: Job): string {
+  return job.phase === "finished" ? `finished:${job.id}`
+    : job.phase === "failed" ? `failed:${job.code}` : job.phase;
+}
 type Snapshot = { available: boolean; job: Job; history: Record[]; presets: Preset[] };
 type Request =
   | { action: "snapshot" | "cancel" }
@@ -35,7 +39,7 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   const [selected, setSelected] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ id: string; png: string } | null>(null);
   const observed = useRef("");
-  const uncertainAction = useRef<Request["action"] | null>(null);
+  const uncertainAction = useRef<{ action: Request["action"]; previousJob: string | null } | null>(null);
   const [previewAttempt, setPreviewAttempt] = useState(0);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const setParam = <K extends keyof ImageParams,>(key: K, value: ImageParams[K]) => {
@@ -69,10 +73,12 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
         failures = 0;
         setSyncFailed(false);
         setAwaitingStatus(false);
+        const uncertain = uncertainAction.current;
         if (
-          (uncertainAction.current === "generate" && data.job.phase !== "idle") ||
-          (uncertainAction.current === "cancel" &&
-            ["cancelling", "cancelled", "finished", "failed"].includes(data.job.phase))
+          uncertain && uncertain.previousJob !== null && uncertain.previousJob !== jobStamp(data.job) &&
+          ((uncertain.action === "generate" && data.job.phase !== "idle") ||
+            (uncertain.action === "cancel" &&
+              ["cancelling", "cancelled", "finished", "failed"].includes(data.job.phase)))
         ) {
           uncertainAction.current = null;
           setError(previous => previous === "unconfirmed" ? "" : previous);
@@ -109,7 +115,9 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
     try {
       await api(request);
     } catch (reason) {
-      if (typeof reason !== "string") uncertainAction.current = request.action;
+      if (typeof reason !== "string") {
+        uncertainAction.current = { action: request.action, previousJob: snapshot ? jobStamp(snapshot.job) : null };
+      }
       setError(typeof reason === "string" ? reason : "unconfirmed");
     } finally {
       // A transport error does not prove that the engine rejected the action.

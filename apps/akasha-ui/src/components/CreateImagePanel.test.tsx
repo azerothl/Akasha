@@ -11,7 +11,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup(available = true, failSnapshots: number[] = [], loseReply = false, failFirstPreview = false, initiallyFinished = false) {
+function setup(available = true, failSnapshots: number[] = [], loseReply = false, failFirstPreview = false, initiallyFinished = false, rejectBeforeStart = false) {
   let previews = 0;
   let snapshots = 0;
   let phase = initiallyFinished ? "finished" : "idle";
@@ -23,6 +23,7 @@ function setup(available = true, failSnapshots: number[] = [], loseReply = false
         if (failSnapshots.includes(++snapshots)) throw new Error("temporary status failure");
         return { available, job: { phase, id: "image-1" }, history, presets };
       case "generate":
+        if (rejectBeforeStart) throw new Error("transport failed before dispatch");
         phase = "running";
         if (loseReply) throw new Error("reply lost");
         return null;
@@ -110,6 +111,20 @@ describe("Create Image", () => {
     expect(generate.disabled).toBe(true);
     expect(screen.queryByText(/Confirmation non reçue/)).toBeNull();
     fireEvent.click(generate);
+    expect(calls.mock.calls.filter(([request]) => request.action === "generate")).toHaveLength(1);
+  });
+
+  it("keeps a lost-reply warning when only the previous completed job is observed", async () => {
+    const { calls } = setup(true, [], false, false, true, true);
+    await screen.findByRole("img", { name: params.prompt });
+    fireEvent.change(screen.getByLabelText("Décrivez l’image"), { target: { value: "Un autre prompt" } });
+    const generate = screen.getByRole("button", { name: "Générer" }) as HTMLButtonElement;
+    fireEvent.click(generate);
+    await waitFor(() => {
+      expect(calls.mock.calls.filter(([request]) => request.action === "snapshot")).toHaveLength(2);
+      expect(generate.disabled).toBe(false);
+    });
+    expect(screen.getByText(/Confirmation non reçue/)).toBeTruthy();
     expect(calls.mock.calls.filter(([request]) => request.action === "generate")).toHaveLength(1);
   });
 

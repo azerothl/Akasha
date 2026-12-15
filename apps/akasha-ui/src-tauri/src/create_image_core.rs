@@ -299,9 +299,13 @@ pub fn save_preset(root: &Path, name: String, params: ImageParams) -> Result<(),
     }
     list.push(ImagePreset { name, params });
     list.sort_by(|a, b| a.name.cmp(&b.name));
+    let bytes = serde_json::to_vec(&list).map_err(|_| "storage_failed")?;
+    if bytes.len() as u64 > MAX_PRESET_BYTES {
+        return Err("storage_failed".into());
+    }
     std::fs::create_dir_all(root).map_err(|_| "storage_failed")?;
     let mut temp = tempfile::NamedTempFile::new_in(root).map_err(|_| "storage_failed")?;
-    serde_json::to_writer(&mut temp, &list).map_err(|_| "storage_failed")?;
+    std::io::Write::write_all(&mut temp, &bytes).map_err(|_| "storage_failed")?;
     temp.as_file().sync_all().map_err(|_| "storage_failed")?;
     temp.persist(root.join("presets.json"))
         .map_err(|_| "storage_failed")?;
@@ -359,6 +363,28 @@ mod tests {
             );
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn save_preserves_readable_file_when_new_library_would_exceed_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("presets.json");
+        let mut existing = params();
+        existing.prompt = "a".repeat(MAX_PRESET_BYTES as usize - 1024);
+        let original = serde_json::to_vec(&[ImagePreset {
+            name: "Existing".into(),
+            params: existing,
+        }])
+        .unwrap();
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(presets(root.path()).len(), 1);
+        let mut new = params();
+        new.prompt = "b".repeat(4096);
+        assert_eq!(
+            save_preset(root.path(), "New".into(), new).unwrap_err(),
+            "storage_failed"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[cfg(unix)]
