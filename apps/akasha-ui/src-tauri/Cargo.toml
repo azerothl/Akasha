@@ -25,11 +25,11 @@ base64 = "0.22"
 tauri-plugin-dialog = "2"
 tempfile = "3"
 png = "0.18"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61.3", features = ["Win32_System_WinRT", "Security_Credentials_UI", "Win32_Foundation"] }
 windows-future = "0.2.1"
 ring = "0.17.14"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
-uuid = { version = "1", features = ["v4"] }
 regex = "1"

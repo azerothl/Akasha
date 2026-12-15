@@ -69,7 +69,7 @@ jobs:
           cargo build --locked --timings --release --target ${{ inputs.target }} -p akasha-cli -p akasha-tui
 
       - name: Build daemon (Linux)
-        if: inputs.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           cargo build --locked --timings --release --target ${{ inputs.target }} -p akasha-daemon --no-default-features --features embedded,embeddings-tract,embedded-baguettotron
 

@@ -17,7 +17,7 @@ RUN = dict(id=14, repository=dict(full_name=guard.REPO), head_repository=dict(fu
            path=".github/workflows/release.yml", conclusion="success")
 JOBS = [dict(name=name, conclusion="success") for name in (
     "verify-release-version", "package", "validate-release-archives (windows-latest, akasha-full-windows-x86_64.zip)",
-    "validate-release-archives (ubuntu-latest, akasha-full-linux-x86_64.zip)",
+    "validate-release-archives (ubuntu-24.04, akasha-full-linux-x86_64.zip)",
     "validate-release-archives (macos-15-intel, akasha-full-macos-x86_64.zip)",
     "validate-release-archives (macos-latest, akasha-full-macos-aarch64.zip)")]
 ART = dict(id=99, workflow_run=dict(id=14, head_sha=SHA), digest="sha256:" + HASH,
