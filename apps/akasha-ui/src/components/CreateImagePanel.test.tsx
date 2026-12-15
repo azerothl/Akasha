@@ -11,10 +11,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup(available = true, failSnapshots: number[] = [], loseReply = false) {
+function setup(available = true, failSnapshots: number[] = [], loseReply = false, failFirstPreview = false, initiallyFinished = false) {
+  let previews = 0;
   let snapshots = 0;
-  let phase = "idle";
-  let history: unknown[] = [];
+  let phase = initiallyFinished ? "finished" : "idle";
+  let history: unknown[] = initiallyFinished ? [{ id: "image-1", createdAt: 1, params }] : [];
   let presets: unknown[] = [];
   const calls = vi.fn(async (request: { action: string; params?: ImageParams; name?: string }) => {
     switch (request.action) {
@@ -32,6 +33,7 @@ function setup(available = true, failSnapshots: number[] = [], loseReply = false
         presets = [{ name: request.name, params: request.params }];
         return null;
       case "preview":
+        if (++previews === 1 && failFirstPreview) throw new Error("preview unavailable");
         return "fakePreview";
       default: throw new Error("unexpected request");
     }
@@ -104,11 +106,21 @@ describe("Create Image", () => {
     const generate = screen.getByRole("button", { name: "Générer" }) as HTMLButtonElement;
     await waitFor(() => expect(generate.disabled).toBe(false));
     fireEvent.click(generate);
-    await screen.findByText(/Confirmation non reçue/);
-    expect(generate.disabled).toBe(true);
     await screen.findByRole("progressbar");
+    expect(generate.disabled).toBe(true);
+    expect(screen.queryByText(/Confirmation non reçue/)).toBeNull();
     fireEvent.click(generate);
     expect(calls.mock.calls.filter(([request]) => request.action === "generate")).toHaveLength(1);
+  });
+
+  it("retries a failed preview on reselection and removes its warning", async () => {
+    const { calls } = setup(true, [], false, true, true);
+    await screen.findByRole("alert");
+    expect(screen.queryByRole("img", { name: params.prompt })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Une tasse/ }));
+    await screen.findByRole("img", { name: params.prompt });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(calls.mock.calls.filter(([request]) => request.action === "preview")).toHaveLength(2);
   });
 
   it("previews a finished image and saves a reusable preset", async () => {

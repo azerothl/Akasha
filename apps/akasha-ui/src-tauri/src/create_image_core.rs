@@ -270,11 +270,20 @@ pub fn history(root: &Path) -> Vec<ImageRecord> {
     records
 }
 
+const MAX_PRESET_BYTES: u64 = 256 * 1024;
+
+fn load_presets(root: &Path) -> Result<Vec<ImagePreset>, String> {
+    let path = root.join("presets.json");
+    match std::fs::symlink_metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err("storage_failed".into()),
+        Ok(_) => serde_json::from_slice(&read_owned_file(&path, MAX_PRESET_BYTES)?)
+            .map_err(|_| "storage_failed".into()),
+    }
+}
+
 pub fn presets(root: &Path) -> Vec<ImagePreset> {
-    read_owned_file(&root.join("presets.json"), 256 * 1024)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    load_presets(root).unwrap_or_default()
 }
 
 pub fn save_preset(root: &Path, name: String, params: ImageParams) -> Result<(), String> {
@@ -283,7 +292,7 @@ pub fn save_preset(root: &Path, name: String, params: ImageParams) -> Result<(),
         return Err("invalid_preset".into());
     }
     let params = params.validated(true)?;
-    let mut list = presets(root);
+    let mut list = load_presets(root)?;
     list.retain(|p| p.name != name);
     if list.len() >= 20 {
         return Err("too_many_presets".into());
@@ -332,6 +341,39 @@ mod tests {
         let reopened = presets(root.path());
         assert_eq!(reopened.len(), 1);
         assert_eq!(reopened[0].params.steps, 7);
+    }
+
+    #[test]
+    fn save_preserves_malformed_or_oversized_preset_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("presets.json");
+        for original in [
+            b"[{".to_vec(),
+            b"{}".to_vec(),
+            vec![b' '; MAX_PRESET_BYTES as usize + 1],
+        ] {
+            std::fs::write(&path, &original).unwrap();
+            assert_eq!(
+                save_preset(root.path(), "New".into(), params()).unwrap_err(),
+                "storage_failed"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_replace_a_dangling_preset_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("presets.json");
+        let target = root.path().join("missing.json");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(
+            save_preset(root.path(), "New".into(), params()).unwrap_err(),
+            "storage_failed"
+        );
+        assert_eq!(std::fs::read_link(path).unwrap(), target);
+        assert!(!target.exists());
     }
 
     #[cfg(unix)]

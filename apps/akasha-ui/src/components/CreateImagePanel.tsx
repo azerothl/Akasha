@@ -35,6 +35,9 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   const [selected, setSelected] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ id: string; png: string } | null>(null);
   const observed = useRef("");
+  const uncertainAction = useRef<Request["action"] | null>(null);
+  const [previewAttempt, setPreviewAttempt] = useState(0);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const setParam = <K extends keyof ImageParams,>(key: K, value: ImageParams[K]) => {
     setParams(previous => ({ ...previous, [key]: value }));
   };
@@ -66,6 +69,14 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
         failures = 0;
         setSyncFailed(false);
         setAwaitingStatus(false);
+        if (
+          (uncertainAction.current === "generate" && data.job.phase !== "idle") ||
+          (uncertainAction.current === "cancel" &&
+            ["cancelling", "cancelled", "finished", "failed"].includes(data.job.phase))
+        ) {
+          uncertainAction.current = null;
+          setError(previous => previous === "unconfirmed" ? "" : previous);
+        }
         applySnapshot(data);
         if (data.job.phase === "running" || data.job.phase === "cancelling") timer = setTimeout(poll, 750);
       } catch {
@@ -83,19 +94,22 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
   useEffect(() => {
     if (!active || !selected) return;
     let stale = false;
+    setPreviewError(null);
     void api<string>({ action: "preview", id: selected }).then(png => {
       if (!stale) setPreview({ id: selected, png });
-    }).catch(() => { if (!stale) setError("invalid_image"); });
+    }).catch(() => { if (!stale) setPreviewError(selected); });
     return () => { stale = true; };
-  }, [active, api, selected]);
+  }, [active, api, previewAttempt, selected]);
 
   async function act(request: Request) {
     if (pending || awaitingStatus) return;
+    uncertainAction.current = null;
     setError("");
     setPending(true);
     try {
       await api(request);
     } catch (reason) {
+      if (typeof reason !== "string") uncertainAction.current = request.action;
       setError(typeof reason === "string" ? reason : "unconfirmed");
     } finally {
       // A transport error does not prove that the engine rejected the action.
@@ -157,11 +171,12 @@ export function CreateImagePanel({ active, api = nativeApi }: { active: boolean;
       </form>
       <section className="create-image-card" aria-label={t("createImage.history")}>
         <h3>{t("createImage.history")}</h3>
+        {selected && previewError === selected && <p role="alert">{errorLabel("invalid_image")}</p>}
         {preview && image && preview.id === image.id &&
           <figure><img src={"data:image/png;base64," + preview.png} alt={image.params.prompt} /><figcaption>{image.params.width} × {image.params.height}</figcaption></figure>}
         {snapshot?.history.length ? <ul>
           {snapshot.history.map(item => <li key={item.id}>
-            <button type="button" aria-pressed={selected === item.id} onClick={() => { setError(""); setSelected(item.id); }}>
+            <button type="button" aria-pressed={selected === item.id} onClick={() => { setSelected(item.id); if (previewError === item.id) setPreviewAttempt(value => value + 1); }}>
               {item.params.prompt}<small>{new Date(item.createdAt * 1000).toLocaleString(locale)}</small>
             </button>
           </li>)}
