@@ -1,0 +1,70 @@
+# Promotion only. First run Release on main with version=v0.13.0 and publish=false.
+# Download the Actions artifact ZIP (not a re-zipped directory), test its contents,
+# then supply the original ZIP's SHA-256. No rebuilt or locally uploaded packages.
+name: Promote Akasha v0.13.0
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run_id:
+        description: Successful Release run on this main commit
+        type: string
+        required: true
+      archive_sha256:
+        description: SHA-256 of the independently tested release-archives ZIP (64 hex digits)
+        type: string
+        required: true
+
+concurrency:
+  group: akasha-promote-v0.13.0
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+  ARCHIVE_SHA256: ${{ inputs.archive_sha256 }}
+
+jobs:
+  verify:
+    if: github.repository == 'azerothl/Akasha' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s scripts/ci/tests -p test_promote_0130.py -v
+      - name: Verify the source run, ZIP digest, archive set and updater manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/promote_0130.py verify
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check publication configuration before tagging
+        env:
+          HAS_DISPATCH: ${{ secrets.AKASHA_APP_DISPATCH_TOKEN != '' }}
+        run: test "$HAS_DISPATCH" = true
+      # GITHUB_TOKEN (never a PAT) prevents recursive push/tag-triggered builds.
+      - name: Re-verify the same bytes, tag main, verify draft assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci/promote_0130.py publish
+      - name: Publish runtime components, then advance the stable manifests
+        env:
+          GH_TOKEN: ${{ secrets.AKASHA_UPDATE_PUBLISH_TOKEN || secrets.AKASHA_APP_DISPATCH_TOKEN }}
+        run: python3 scripts/ci/promote_0130.py feed
+      - name: Dispatch new_release to Akasha_app
+        env:
+          GH_TOKEN: ${{ secrets.AKASHA_APP_DISPATCH_TOKEN }}
+        run: python3 scripts/ci/promote_0130.py notify

@@ -180,14 +180,10 @@ impl EmbeddedLlm {
             }
         }
         let backend = resolve_backend()?;
-        let text = dispatch_complete(&backend, prompt, max_tokens, temperature)?;
-        Ok(EmbeddedCompletion {
-            text,
-            metrics: EmbeddedInferenceMetrics {
-                total_duration_ns: Some(started.elapsed().as_nanos() as u64),
-                ..EmbeddedInferenceMetrics::default()
-            },
-        })
+        let mut metrics = EmbeddedInferenceMetrics::default();
+        let text = dispatch_complete(&backend, prompt, max_tokens, temperature, &mut metrics)?;
+        metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
+        Ok(EmbeddedCompletion { text, metrics })
     }
 
     pub fn complete_stream<F>(
@@ -261,14 +257,17 @@ impl EmbeddedLlm {
             }
         }
         let backend = resolve_backend()?;
-        let text = dispatch_complete_stream(&backend, prompt, max_tokens, temperature, on_chunk)?;
-        Ok(EmbeddedCompletion {
-            text,
-            metrics: EmbeddedInferenceMetrics {
-                total_duration_ns: Some(started.elapsed().as_nanos() as u64),
-                ..EmbeddedInferenceMetrics::default()
-            },
-        })
+        let mut metrics = EmbeddedInferenceMetrics::default();
+        let text = dispatch_complete_stream(
+            &backend,
+            prompt,
+            max_tokens,
+            temperature,
+            on_chunk,
+            &mut metrics,
+        )?;
+        metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
+        Ok(EmbeddedCompletion { text, metrics })
     }
 
     pub fn is_available() -> bool {
@@ -463,7 +462,19 @@ fn resolve_backend() -> Result<config::ResolvedBackend> {
 }
 
 fn active_resolved_backend() -> Option<config::ResolvedBackend> {
-    RESOLVED_BACKEND.read().ok().and_then(|g| g.clone())
+    // A router-selected GGUF can be loaded without resolving the default backend.
+    // Inspect the resident pipeline without modifying later dispatch decisions.
+    #[cfg(feature = "llama-cpp")]
+    if let Some(path) = llama_cpp_backend::model_path() {
+        return Some(config::ResolvedBackend::LlamaCpp(path));
+    }
+    let cached = RESOLVED_BACKEND.read().ok()?.clone();
+    #[cfg(feature = "llama-cpp")]
+    if matches!(cached, Some(config::ResolvedBackend::LlamaCpp(_))) {
+        // A selected path alone is not proof of a load (e.g. failed preload).
+        return None;
+    }
+    cached
 }
 
 fn dispatch_complete(
@@ -471,6 +482,7 @@ fn dispatch_complete(
     prompt: &str,
     max_tokens: Option<usize>,
     temperature: Option<f64>,
+    _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String> {
     match backend {
         #[cfg(feature = "llama-cpp")]
@@ -479,7 +491,7 @@ fn dispatch_complete(
         }
         #[cfg(feature = "candle")]
         config::ResolvedBackend::Candle => {
-            candle_backend::complete(prompt, max_tokens, temperature)
+            candle_backend::complete(prompt, max_tokens, temperature, _metrics)
         }
         #[cfg(feature = "baguettotron")]
         config::ResolvedBackend::Baguettotron => {
@@ -496,6 +508,7 @@ fn dispatch_complete_stream<F>(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     on_chunk: F,
+    _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String>
 where
     F: FnMut(&str),
@@ -507,7 +520,7 @@ where
         }
         #[cfg(feature = "candle")]
         config::ResolvedBackend::Candle => {
-            candle_backend::complete_stream(prompt, max_tokens, temperature, on_chunk)
+            candle_backend::complete_stream(prompt, max_tokens, temperature, on_chunk, _metrics)
         }
         #[cfg(feature = "baguettotron")]
         config::ResolvedBackend::Baguettotron => {

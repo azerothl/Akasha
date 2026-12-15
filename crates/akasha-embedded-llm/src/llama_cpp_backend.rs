@@ -25,12 +25,12 @@ fn effective_n_batch() -> u32 {
 
 static BACKEND: OnceCell<llama_cpp_4::llama_backend::LlamaBackend> = OnceCell::new();
 static PIPELINE: Lazy<RwLock<Option<LlamaCppPipeline>>> = Lazy::new(|| RwLock::new(None));
-static MODEL_PATH: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
-static LOADED_N_GPU_LAYERS: Lazy<RwLock<Option<u32>>> = Lazy::new(|| RwLock::new(None));
 static LLAMA_MUTEX: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 
 struct LlamaCppPipeline {
     model: llama_cpp_4::model::LlamaModel,
+    path: PathBuf,
+    n_gpu_layers: u32,
 }
 
 pub fn is_available() -> bool {
@@ -42,13 +42,16 @@ pub fn is_loaded() -> bool {
 }
 
 pub fn model_path() -> Option<PathBuf> {
-    MODEL_PATH.read().ok().and_then(|g| g.clone())
+    PIPELINE.read().ok()?.as_ref().map(|p| p.path.clone())
 }
 
 pub fn device_hint() -> &'static str {
     #[cfg(feature = "llama-cpp-cuda")]
     {
-        if llama_cpp_4::supports_gpu_offload() {
+        let offload_requested = PIPELINE
+            .read()
+            .is_ok_and(|g| g.as_ref().is_some_and(|p| p.n_gpu_layers > 0));
+        if offload_requested && llama_cpp_4::supports_gpu_offload() {
             return "cuda";
         }
     }
@@ -58,12 +61,6 @@ pub fn device_hint() -> &'static str {
 pub fn unload() {
     if let Ok(mut g) = PIPELINE.write() {
         *g = None;
-    }
-    if let Ok(mut p) = MODEL_PATH.write() {
-        *p = None;
-    }
-    if let Ok(mut n) = LOADED_N_GPU_LAYERS.write() {
-        *n = None;
     }
 }
 
@@ -226,24 +223,16 @@ fn llama_backend() -> Result<&'static llama_cpp_4::llama_backend::LlamaBackend> 
 fn get_or_load(gguf_path: &Path) -> Result<Option<u64>> {
     let load_started = Instant::now();
     let ngl = n_gpu_layers();
-    {
-        let g = PIPELINE
-            .read()
-            .map_err(|e| EmbeddedLlmError::Load(e.to_string()))?;
-        let loaded_ngl = LOADED_N_GPU_LAYERS.read().ok().and_then(|n| *n);
-        if g.is_some() && loaded_ngl == Some(ngl) {
-            return Ok(None);
-        }
-    }
-    if let Ok(mut g) = PIPELINE.write() {
-        *g = None;
-    }
     let mut g = PIPELINE
         .write()
         .map_err(|e| EmbeddedLlmError::Load(e.to_string()))?;
-    if g.is_some() {
+    if g.as_ref()
+        .is_some_and(|p| p.n_gpu_layers == ngl && p.path == gguf_path)
+    {
         return Ok(None);
     }
+    // A reload failure must not retain stale path or GPU metadata.
+    *g = None;
     let backend = llama_backend()?;
     #[cfg(feature = "llama-cpp-cuda")]
     let model_params =
@@ -254,13 +243,11 @@ fn get_or_load(gguf_path: &Path) -> Result<Option<u64>> {
         .map_err(|e| {
         EmbeddedLlmError::Load(format!("load GGUF {}: {e}", gguf_path.display()))
     })?;
-    *g = Some(LlamaCppPipeline { model });
-    if let Ok(mut p) = MODEL_PATH.write() {
-        *p = Some(gguf_path.to_path_buf());
-    }
-    if let Ok(mut n) = LOADED_N_GPU_LAYERS.write() {
-        *n = Some(ngl);
-    }
+    *g = Some(LlamaCppPipeline {
+        model,
+        path: gguf_path.to_path_buf(),
+        n_gpu_layers: ngl,
+    });
     Ok(Some(load_started.elapsed().as_nanos() as u64))
 }
 

@@ -31,6 +31,7 @@ env:
 jobs:
   build:
     runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ inputs.cuda && 150 || (startsWith(inputs.os, 'windows') && 90 || 75) }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

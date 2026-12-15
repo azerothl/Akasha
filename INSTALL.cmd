@@ -3,7 +3,7 @@ setlocal
 
 echo Installation d'Akasha
 echo.
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\setup.ps1" %*
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\setup.ps1" %*
 set "akashaInstallExitCode=%ERRORLEVEL%"
 
 if not "%akashaInstallExitCode%"=="0" (
@@ -13,5 +13,5 @@ if not "%akashaInstallExitCode%"=="0" (
 )
 
 echo.
-pause
+if "%~1"=="" pause
 exit /b %akashaInstallExitCode%

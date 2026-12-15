@@ -3,10 +3,22 @@ param(
     [string]$ArtifactZip,
     [string]$ExpectedVersion = "",
     [int]$InferenceTimeoutSecs = 360,
-    [string]$EvidenceDir = ""
+    [string]$EvidenceDir = "",
+    # Opt-in hardware qualification, never infer CUDA from an archive name.
+    [string]$CudaGguf = ""
 )
 
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot/release-turn-evidence.ps1"
+$Backend = "candle"
+if ($CudaGguf) {
+    $CudaGguf = (Resolve-Path -LiteralPath $CudaGguf).Path
+    $expectedDigest = '6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e'
+    if ((Get-FileHash -LiteralPath $CudaGguf -Algorithm SHA256).Hash -ne $expectedDigest) {
+        throw 'CUDA qualification requires the exact release Qwen2.5 1.5B Q4_K_M GGUF'
+    }
+    $Backend = "llama_cpp"
+}
 
 if ($InferenceTimeoutSecs -lt 1) {
     throw "InferenceTimeoutSecs must be positive"
@@ -75,7 +87,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "akasha --version failed: $versionText"
     }
-    if ($ExpectedVersion -and $versionText -notmatch [regex]::Escape($ExpectedVersion)) {
+    if ($ExpectedVersion -and $versionText -notmatch ('(?:^|\s)v?' + [regex]::Escape($ExpectedVersion) + '(?:\s|$)')) {
         throw "expected package version $ExpectedVersion; got $versionText"
     }
     Write-SmokeLog "version=$versionText archive=$([IO.Path]::GetFileName($ArtifactPath))"
@@ -84,7 +96,12 @@ try {
     $env:AKASHA_BIND = "127.0.0.1"
     $env:AKASHA_LANG = "en"
     $env:OLLAMA_HOST = "http://127.0.0.1:1"
-    $env:AKASHA_EMBEDDED_BACKEND = "candle"
+    $env:AKASHA_EMBEDDED_BACKEND = $Backend
+    if ($CudaGguf) {
+        $env:AKASHA_EMBEDDED_GGUF_PATH = $CudaGguf
+        $env:AKASHA_EMBEDDED_N_GPU_LAYERS = "99"
+        Write-SmokeLog "cuda_gguf_sha256=$expectedDigest"
+    }
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
     $listener.Start()
     $port = $listener.LocalEndpoint.Port
@@ -120,6 +137,9 @@ web_crawl_enabled: false
 browser_enabled: false
 '@ | Set-Content -LiteralPath (Join-Path $DataDir "tools_policy.yaml") -Encoding utf8NoBOM
         Write-SmokeLog "smoke_tool_policy=restricted"
+        # Explicit greedy sampling in the isolated qualification profile only.
+        '{"temperature":0.0}' | Set-Content -LiteralPath (Join-Path $DataDir "agent_profile.json") -Encoding utf8NoBOM
+        Write-SmokeLog "smoke_profile=temperature_zero_requested"
 
         $Daemon = Start-Process -FilePath $DaemonPath -WorkingDirectory $Root -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput $DaemonOut -RedirectStandardError $DaemonErr
@@ -147,77 +167,63 @@ browser_enabled: false
         $doctorOutput = (& $Cli doctor 2>&1 | Out-String).Trim()
         Set-Content -LiteralPath $DoctorLog -Value $doctorOutput -Encoding utf8
         Add-Content -LiteralPath $Log -Value $doctorOutput -Encoding utf8
-        if ($LASTEXITCODE -ne 0) {
-            throw "akasha doctor failed with exit code $LASTEXITCODE"
-        }
-        if ($doctorOutput -notmatch '(?m)^\s*All checks passed\.\s*$') {
-            throw "akasha doctor exited successfully but did not report all checks passed"
-        }
-        Write-SmokeLog "doctor=passed"
+        $doctorPassed = $LASTEXITCODE -eq 0 -and $doctorOutput -match '(?m)^\s*All checks passed\.\s*$'
+        Write-SmokeLog "doctor_passed=$doctorPassed"
 
-        $embedded = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
-        $embedded | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $EmbeddedLog -Encoding utf8
-        if ($embedded.embedded_available -ne $true) {
-            throw "embedded model is not available: $($embedded | ConvertTo-Json -Compress -Depth 8)"
-        }
+        $turnPassed = $false
+        try {
+            $embedded = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
+            $embedded | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $EmbeddedLog -Encoding utf8
+            if ($embedded.embedded_available -ne $true) {
+                throw "embedded model is not available: $($embedded | ConvertTo-Json -Compress -Depth 8)"
+            }
 
-        $started = [DateTime]::UtcNow
-        $body = @{ message = "Return only the exact text AKASHA_OK. Do not inspect, read, or write files. Do not use or call any tools."; composer_mode = "technical_writer" } | ConvertTo-Json -Compress
-        $created = Invoke-RestMethod -Uri "$base/api/message" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 30
-        $taskId = [string]$created.task_id
-        if ([string]::IsNullOrWhiteSpace($taskId)) {
-            throw "POST /api/message returned no task_id"
-        }
-        Write-SmokeLog "task_id=$taskId"
+            $started = [DateTime]::UtcNow
+            $body = @{ message = "Return only the exact text on the next line, without punctuation or explanation:`nAKASHA_OK"; composer_mode = "technical_writer" } | ConvertTo-Json -Compress
+            $created = Invoke-RestMethod -Uri "$base/api/message" -Method Post -ContentType "application/json" -Body $body -TimeoutSec 30
+            $taskId = [string]$created.task_id
+            if ([string]::IsNullOrWhiteSpace($taskId)) {
+                throw "POST /api/message returned no task_id"
+            }
+            Write-SmokeLog "task_id=$taskId"
 
-        $deadline = $started.AddSeconds($InferenceTimeoutSecs)
-        $task = $null
-        while ([DateTime]::UtcNow -lt $deadline) {
-            Start-Sleep -Seconds 2
-            $task = Invoke-RestMethod -Uri "$base/api/tasks/$taskId" -TimeoutSec 15
-            $taskEvidence = $task | ConvertTo-Json -Depth 24 | ConvertFrom-Json
-            $thinkOptions = [System.Text.RegularExpressions.RegexOptions]::Singleline -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-            foreach ($entry in $taskEvidence.progress) {
-                if ($entry.message -is [string]) {
-                    $entry.message = [regex]::Replace($entry.message, "<think>.*?(?:</think>|$)", "", $thinkOptions).Trim()
+            $deadline = $started.AddSeconds($InferenceTimeoutSecs)
+            $task = $null
+            while ([DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Seconds 2
+                $task = Invoke-RestMethod -Uri "$base/api/tasks/$taskId" -TimeoutSec 15
+                # Retain task identity and measured usage only; never log raw prompts,
+                # model reasoning, progress stream, or untrusted generated text.
+                $task | Select-Object task_id,status,assigned_agent,last_turn_model_used,last_turn_tokens_in,last_turn_tokens_out |
+                    ConvertTo-Json | Set-Content -LiteralPath $TaskLog -Encoding utf8
+                if ($task.status -in @("done", "completed")) {
+                    break
+                }
+                if ($task.status -in @("failed", "error", "cancelled", "interrupted", "waiting_user_input")) {
+                    throw "model task ended without completion: $($task.status)"
                 }
             }
-            if (@($taskEvidence.progress | Where-Object { $_.message -match "<think>" }).Count -gt 0) {
-                throw "refusing to preserve unredacted model reasoning in release diagnostics"
+            if ([DateTime]::UtcNow -gt $deadline -or $null -eq $task -or $task.status -notin @("done", "completed")) {
+                throw "first inference timed out after $InferenceTimeoutSecs seconds"
             }
-            $taskEvidence | ConvertTo-Json -Depth 24 | Set-Content -LiteralPath $TaskLog -Encoding utf8
-            if ($task.status -in @("done", "completed")) {
-                break
+            $embeddedAfter = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
+            $embeddedAfter | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $EmbeddedAfterLog -Encoding utf8
+            $daemonText = if ($CudaGguf) {
+                (Get-Content -LiteralPath $DaemonOut, $DaemonErr -Raw) -join "`n"
+            } else { "" }
+            $facts = Get-ReleaseTurnEvidence $task $taskId $embedded $embeddedAfter $Backend $CudaGguf $daemonText
+            $turnPassed = $facts.passed
+            $elapsed = [Math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 2)
+            Write-SmokeLog "first_turn=$($facts | ConvertTo-Json -Compress) backend=$Backend elapsed_seconds=$elapsed"
+            if ($turnPassed) {
+                Write-SmokeLog "first_inference=passed model=default backend=$Backend tokens_out=$($task.last_turn_tokens_out) elapsed_seconds=$elapsed reply_marker=AKASHA_OK"
             }
-            if ($task.status -in @("failed", "error")) {
-                throw "model task failed: $($taskEvidence | ConvertTo-Json -Compress -Depth 12)"
-            }
+        } catch {
+            Write-SmokeLog "first_inference=failed $($_.Exception.Message)"
         }
-        if ($null -eq $task -or $task.status -notin @("done", "completed")) {
-            throw "first inference timed out after $InferenceTimeoutSecs seconds"
-        }
-        if ($task.assigned_agent -ne "technical_writer") {
-            throw "wrong assigned agent: $($task.assigned_agent)"
-        }
-        if ($task.last_turn_model_used -ne "default") {
-            throw "embedded model was not used: $($task.last_turn_model_used)"
-        }
-        $messages = @($task.progress | Where-Object { $_.message -is [string] } | ForEach-Object {
-            [regex]::Replace($_.message, "<think>.*?</think>", "", [System.Text.RegularExpressions.RegexOptions]::Singleline).Trim()
-        } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-        $reply = if ($messages.Count -gt 0) { $messages[-1] } else { "" }
-        $normalizedReply = ($reply -split "\s+" -join " ").Trim()
-        if ($normalizedReply -notmatch '(?:^|\s)AKASHA_OK[.!]?$') {
-            throw "final model reply must end with the requested code word; got '$($normalizedReply.Substring(0, [Math]::Min(160, $normalizedReply.Length)))'"
-        }
-        $embeddedAfter = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
-        $embeddedAfter | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $EmbeddedAfterLog -Encoding utf8
-        if ($embeddedAfter.embedded_loaded -ne $true -or $embeddedAfter.backend -ne "candle") {
-            throw "first inference did not load the CPU Candle backend: $($embeddedAfter | ConvertTo-Json -Compress -Depth 8)"
-        }
-        $elapsed = [Math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 2)
-        Write-SmokeLog "first_inference=passed model=default backend=candle tokens_out=$($task.last_turn_tokens_out) elapsed_seconds=$elapsed reply_marker=AKASHA_OK"
 
+        # This is MSI administrative extraction and a window check, not an installed
+        # shortcut or UI-to-daemon assertion. Collect it even after a bad first turn.
         $uiMsiDir = Join-Path $Root "ui\msi"
         $uiMsi = Get-ChildItem -LiteralPath $uiMsiDir -Filter "Akasha_*.msi" -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -eq $uiMsi) {
@@ -264,6 +270,9 @@ browser_enabled: false
             Stop-Process -Id $UiProcess.Id -Force -ErrorAction SilentlyContinue
         }
         $UiProcess = $null
+        if (-not $turnPassed -or -not $doctorPassed) {
+            throw "Desktop window opened, but doctor_passed=$doctorPassed first_turn_passed=$turnPassed"
+        }
         Write-SmokeLog "smoke=passed os=$([Environment]::OSVersion.VersionString)"
     }
     finally {

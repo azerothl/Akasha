@@ -1,3 +1,12 @@
+## Nouveautés 0.13.0
+
+- **Tâches longues** : les étapes intermédiaires, fichiers produits et décisions humaines sont mieux pris en compte lors de la reprise d’une tâche.
+- **Chat** : meilleur suivi des demandes courtes, des approbations en attente et des actions réellement vérifiées.
+- **Akasha Brain** : une intégration locale facultative permet de consulter des propositions et de décider de leur application. Akasha Brain reste un projet séparé.
+- **Windows** : deux paquets, CPU et NVIDIA CUDA.
+
+---
+
 ## Nouveautés 0.12.1
 
 - **Modules complémentaires** : le catalogue présente les modules Akasha disponibles, leurs prérequis et leur état d’installation ; Code Studio peut être lancé depuis l’application. Une skill explique aussi aux agents comment concevoir un module intégrable à Akasha.
