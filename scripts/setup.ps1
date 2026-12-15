@@ -2,7 +2,9 @@
 # Run after extracting the "full" zip. Prompts for: install desktop app (Tauri), daemon at logon.
 # The release zip also includes playwright-runner\ next to the binaries (managed browser). Node.js + npm are required only if you use that feature; the daemon can auto-install deps on first use unless AKASHA_PLAYWRIGHT_AUTO_INSTALL=0.
 # Usage: .\setup.ps1 [-InstallDir <path>] [-InstallUi] [-NoInstallUi] [-AutoStart] [-NoAutoStart]
-# Without flags, prompts interactively.
+# Without flags, prompts interactively. -NonInteractive defaults to CLI only,
+# no logon task, no model download and no configuration wizard.
+# -VCRedistPath <file> opts in to a local, Microsoft-signed VC++ x64 installer.
 
 param(
     [string]$InstallDir = "C:\Akasha",
@@ -11,7 +13,9 @@ param(
     [switch]$AutoStart,
     [switch]$NoAutoStart,
     [switch]$DownloadEmbedded,
-    [switch]$SkipEmbeddedDownload
+    [switch]$SkipEmbeddedDownload,
+    [switch]$NonInteractive,
+    [string]$VCRedistPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +42,7 @@ Write-Host ""
 $doInstallUi = $null
 if ($InstallUi) { $doInstallUi = $true }
 elseif ($NoInstallUi) { $doInstallUi = $false }
+elseif ($NonInteractive) { $doInstallUi = $false }
 if ($null -eq $doInstallUi) {
     $uiBundle = $false
     foreach ($base in @($RootDir, (Join-Path $RootDir "ui"))) {
@@ -58,6 +63,7 @@ if ($null -eq $doInstallUi) {
 $doAutoStart = $null
 if ($AutoStart) { $doAutoStart = $true }
 elseif ($NoAutoStart) { $doAutoStart = $false }
+elseif ($NonInteractive) { $doAutoStart = $false }
 if ($null -eq $doAutoStart) {
     $r = Read-Host "Start Akasha daemon at every logon? [Y/n]"
     $doAutoStart = ($r -eq "" -or $r -match "^(y|yes)$")
@@ -69,37 +75,15 @@ if ($null -eq $doAutoStart) {
 $installSplat = @{ InstallDir = $InstallDir }
 if (-not $doAutoStart) { $installSplat.NoAutoStart = $true }
 if ($DownloadEmbedded) { $installSplat.DownloadEmbedded = $true }
-if ($SkipEmbeddedDownload) { $installSplat.SkipEmbeddedDownload = $true }
+if ($SkipEmbeddedDownload -or $NonInteractive) { $installSplat.SkipEmbeddedDownload = $true }
+if ($VCRedistPath) { $installSplat.VCRedistPath = $VCRedistPath }
+if ($doInstallUi) { $installSplat.InstallUi = $true }
+if (-not $NonInteractive) { $installSplat.OfferWizard = $true }
 & $InstallScript @installSplat
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 2) Optional: install Tauri desktop app
-if ($doInstallUi) {
-    $msi = Get-ChildItem -Path $RootDir -Recurse -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-    $nsis = Get-ChildItem -Path $RootDir -Recurse -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($msi) {
-        Write-Host "Installing desktop app (MSI)..."
-        Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$($msi.FullName)`"", "/quiet" -Wait -NoNewWindow
-        Write-Host "Desktop app installed."
-    } elseif ($nsis) {
-        Write-Host "Installing desktop app (setup)..."
-        Start-Process -FilePath $nsis.FullName -ArgumentList "/S" -Wait -NoNewWindow
-        Write-Host "Desktop app installed."
-    } else {
-        Write-Host "Desktop app bundle not found in this package. Install it separately from the akasha-ui release." -ForegroundColor Yellow
-    }
-}
-
-# (Daemon was already started once by install.ps1.)
-
 Write-Host ""
 Write-Host "Setup complete." -ForegroundColor Green
-Write-Host "  CLI: $InstallDir\akasha.exe (add to PATH if needed)"
-Write-Host "  Daemon: already started; will restart at logon if you chose auto-start."
-Write-Host "  Desktop app: use Start menu or run 'Akasha' if installed."
-$r = Read-Host "Lancer l'assistant de configuration maintenant ? [Y/n]"
-if ($r -eq "" -or $r -match "^(y|yes)$") {
-    $akashaExe = Join-Path $InstallDir "akasha.exe"
-    & $akashaExe init
-    Write-Host "You can also run: & '$akashaExe' tui   (terminal UI)"
-}
+Write-Host "  CLI: $InstallDir\akasha.exe (restart the terminal for PATH changes)"
+if ($doInstallUi) { Write-Host "  Desktop app: use the Start menu." }
+exit 0

@@ -1,8 +1,8 @@
 {
   "meta": {
     "product": "Akasha",
-    "version": "0.13.0-beta.3",
-    "description": "Akasha: existing agent runtime and isolated Windows consumer beta, with sourced documents and local OCR, confirmed reminders, recurring watches, scoped remote consent, SQLCipher memory and encrypted profile backups. Expert beta preserves account API workers and receipt-verified single-task operations. SQLCipher availability is shared by Expert and consumer memory protection.",
+    "version": "0.13.0",
+    "description": "Akasha local-first : contrôles de tâches et approbations, validation des résultats intermédiaires, intégration locale optionnelle avec Akasha Brain, documents sourcés, OCR et sauvegardes chiffrées.",
     "defaultPort": 3876,
     "dataDir": "~/akasha (or AKASHA_DATA_DIR)",
     "sources": [
@@ -42,7 +42,10 @@
       "crates/akasha-daemon/src/consumer_organization.rs",
       "crates/akasha-daemon/src/consumer_watch.rs",
       "crates/akasha-daemon/src/profile_backup.rs",
-      "crates/akasha-store/src/memory_protection.rs"
+      "crates/akasha-store/src/memory_protection.rs",
+      "crates/akasha-daemon/src/api_llm_loop/run_message.rs",
+      "scripts/install.ps1",
+      "scripts/setup.ps1"
     ]
   },
   "nodes": [

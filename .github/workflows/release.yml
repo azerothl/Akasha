@@ -12,17 +12,19 @@ on:
       # Windows consumer betas use their isolated candidate packages and are
       # published explicitly as prereleases, without the stable update feed.
       - '!v*-beta.*'
+      # v0.13.0 is promoted from its independently qualified archives.
+      - '!v0.13.0'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g. v0.2.0). Used when running manually; must match an existing tag or the release will be created from the current branch.'
+        description: 'Release version (e.g. v0.2.0). Must match the source version. Publishing also requires a matching existing tag.'
         required: true
         type: string
       publish:
         description: Publish the release and notify the site (false = build/measure only)
         required: true
         type: boolean
-        default: true
+        default: false
 
 jobs:
   verify-release-version:
@@ -30,15 +32,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify embedded version matches git tag
+      - name: Verify embedded version matches the requested version
+        env:
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          REQUESTED_PUBLISH: ${{ inputs.publish }}
         run: |
           set -e
-          REF="${{ github.ref }}"
-          if [[ "$REF" != refs/tags/v* ]]; then
-            echo "Not a tag ref ($REF); skipping version check (e.g. workflow_dispatch)."
-            exit 0
+          if [[ "$VERSION" == v0.13.0 && "$REQUESTED_PUBLISH" == true ]]; then
+            echo "::error::v0.13.0 must be promoted from qualified archives using promote-0130.yml."
+            exit 1
           fi
-          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Manual releases require vX.Y.Z."
+            exit 1
+          fi
+          TAG_VER="${VERSION#v}"
           CARGO_VER=$(python3 -c "
           import re
           from pathlib import Path
@@ -65,6 +73,12 @@ jobs:
             exit 1
           fi
           echo "OK: tag v$TAG_VER matches Cargo workspace, package.json, and tauri.conf.json"
+
+      - name: Validate release guard fixtures
+        run: |
+          python3 -m unittest discover -s scripts/ci/tests -p test_promote_0130.py
+          pwsh -NoLogo -NoProfile -File scripts/test-windows-installer.ps1
+          pwsh -NoLogo -NoProfile -File scripts/test-release-turn-evidence.ps1
 
   # Non-Windows builds remain parallel with Windows clients and daemon jobs.
   build:
@@ -539,10 +553,10 @@ jobs:
           # "would clobber existing tag" when checkout left a lightweight tag
           # and origin has an annotated tag (or the tag moved) for the same name.
           git fetch --tags --force
-          if git rev-parse "$VERSION" >/dev/null 2>&1; then
+          if [[ "$(git rev-parse --verify "refs/tags/$VERSION^{commit}")" == "$GITHUB_SHA" ]]; then
             echo "Tag $VERSION already exists locally/remote."
           else
-            echo "::error::Tag $VERSION does not exist. Create the tag first (e.g. git tag $VERSION && git push origin $VERSION), or use a new version."
+            echo "::error::Tag $VERSION does not exist or is not the tested commit."
             exit 1
           fi
           if gh release view "$VERSION" >/dev/null 2>&1; then

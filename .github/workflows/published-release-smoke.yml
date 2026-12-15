@@ -45,7 +45,31 @@ jobs:
       EXPECTED_ARCH: ${{ matrix.arch }}
       INFERENCE_TIMEOUT_SECS: '360'
     steps:
+      - name: Resolve the selected published release's source
+        id: published-source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .draft == false' >/dev/null
+          object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '.object')
+          for ((depth=0; depth<8; depth++)); do
+            sha=$(jq -er .sha <<< "$object")
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+            case $(jq -er .type <<< "$object") in
+              commit) echo "sha=$sha" >> "$GITHUB_OUTPUT"; exit 0 ;;
+              tag) object=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object') ;;
+              *) echo 'Release tag does not point to a commit' >&2; exit 1 ;;
+            esac
+          done
+          echo 'Too many annotated tags' >&2; exit 1
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.published-source.outputs.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -56,7 +80,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          HARNESS_COMMIT: ${{ steps.published-source.outputs.sha }}
         run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HARNESS_COMMIT"
           python - <<'PY'
           import os, re
           assert re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?', os.environ['RELEASE_TAG']), 'Invalid release tag'
@@ -72,7 +99,8 @@ jobs:
           receipt = dict(release_tag=os.environ['RELEASE_TAG'], artifact=archive.name,
                          sha256=hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest(),
                          size_bytes=archive.stat().st_size, os=platform.platform(), machine=platform.machine(),
-                         runner_arch=os.environ['RUNNER_ARCH'], harness_commit=os.environ['GITHUB_SHA'],
+                         runner_arch=os.environ['RUNNER_ARCH'], harness_commit=os.environ['HARNESS_COMMIT'],
+                         workflow_commit=os.environ['GITHUB_SHA'],
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          source='published-release-download')
           (evidence / 'archive-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')

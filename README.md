@@ -209,7 +209,7 @@ Liste complète des commandes et options : [spec/user_guide.md](spec/user_guide.
 
 Quand le daemon tourne, le guide utilisateur est servi en markdown via **GET /api/docs** (onglet Doc de la TUI et de l’UI web).
 
-**Release courante** : [v0.11.0](https://github.com/azerothl/Akasha/releases/tag/v0.11.0) — clôture documentée dans [spec/dev/releases/roadmap_v0.11.0.md](spec/dev/releases/roadmap_v0.11.0.md).
+**Versions** : [derniere stable publiee](https://github.com/azerothl/Akasha/releases/latest) et [notes de version](docs/user/nouveautes.md).
 
 ---
 

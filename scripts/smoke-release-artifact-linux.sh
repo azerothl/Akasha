@@ -21,6 +21,7 @@ RELEASE_TAG="${RELEASE_TAG:-v0.11.0}"
 ARTIFACT_NAME="${ARTIFACT_NAME:-akasha-linux-x86_64.zip}"
 INFERENCE_TIMEOUT_SECS="${INFERENCE_TIMEOUT_SECS:-240}"
 SKIP_INFERENCE="${SKIP_INFERENCE:-0}"
+EXPECTED_VERSION="${EXPECTED_VERSION:-}"
 EXPECTED_VERSION="${EXPECTED_VERSION#v}"
 
 WORK="$(mktemp -d)"
@@ -32,7 +33,7 @@ PORT="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); p
 cleanup() {
   if [[ -n "${SMOKE_EVIDENCE_DIR:-}" ]]; then
     mkdir -p "$SMOKE_EVIDENCE_DIR"
-    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-status.json" "$WORK/ui.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
+    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-status.json" "$WORK/embedded-status-after.json" "$WORK/ui.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
       [[ ! -f "$evidence" ]] || cp -- "$evidence" "$SMOKE_EVIDENCE_DIR/"
     done
   fi
@@ -127,6 +128,9 @@ web_crawl_enabled: false
 browser_enabled: false
 POLICY
 log "smoke_tool_policy=restricted"
+# Explicit greedy sampling in the isolated qualification profile only.
+printf '%s\n' '{"temperature":0.0}' > "$HOME/akasha/agent_profile.json"
+log "smoke_profile=temperature_zero_requested"
 
 DAEMON_START=$(date +%s)
 env -u GH_TOKEN -u GITHUB_TOKEN ./akasha-daemon >>"$LOG" 2>&1 &
@@ -374,7 +378,7 @@ smoke_desktop_ui() {
 
 # Exercise one explicitly routed specialist request, not the multi-agent orchestrator.
 # provider/max_tokens are not accepted by /api/message in this published release.
-BODY='{"message":"Return only the exact text AKASHA_OK. Do not inspect, read, or write files. Do not use or call any tools.","composer_mode":"technical_writer"}'
+BODY='{"message":"Return only the exact text on the next line, without punctuation or explanation:\nAKASHA_OK","composer_mode":"technical_writer"}'
 INF_START=$(date +%s)
 TASK_JSON=$(curl -sf -X POST -H "Content-Type: application/json" -d "$BODY" "${BASE}/api/message")
 TASK_ID=$(echo "$TASK_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin).get('task_id',''))")
@@ -386,75 +390,62 @@ while [[ $(date +%s) -lt $deadline ]]; do
   sleep 2
   T=$(curl -sf "${BASE}/api/tasks/${TASK_ID}")
   printf '%s\n' "$T" > "$WORK/task.raw.json"
-  python3 - "$WORK/task.raw.json" "$WORK/task.json" <<'PY'
-import json
-import re
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as f:
-    task = json.load(f)
-for entry in task.get("progress", []):
-    if isinstance(entry, dict) and isinstance(entry.get("message"), str):
-        entry["message"] = re.sub(r"<think>.*?</think>", "", entry["message"], flags=re.DOTALL).strip()
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    json.dump(task, f, ensure_ascii=False, indent=2)
-PY
-  ST=$(echo "$T" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))")
+  ST=$(printf '%s\n' "$T" | python3 -c "import json,sys; print(json.load(sys.stdin).get('status',''))")
   if [[ "$ST" == "done" || "$ST" == "completed" ]]; then
-    if ! python3 - "$WORK/task.json" <<'PY'
+    INF_END=$(date +%s)
+    log "first_inference_duration_s=$((INF_END - INF_START))"
+    if ! curl -sf "$BASE/api/router/embedded-status" > "$WORK/embedded-status-after.json"; then
+      log "::error::post-turn embedded status unavailable"
+    fi
+    TURN_OK=0
+    if python3 - "$WORK" "$TASK_ID" <<'PY'
 import json
-import re
+from pathlib import Path
 import sys
 
-with open(sys.argv[1], encoding="utf-8") as f:
-    task = json.load(f)
-
-assert task.get("assigned_agent") == "technical_writer", "wrong assigned agent"
-assert task.get("last_turn_model_used") == "default", (
-    "embedded primary route was not used: " + str(task.get("last_turn_model_used"))
-)
-messages = [
-    entry.get("message", "")
-    for entry in task.get("progress", [])
-    if isinstance(entry, dict) and isinstance(entry.get("message"), str)
-]
-reply = next((message for message in reversed(messages) if message.strip()), "")
-reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
-normalized = " ".join(reply.split())
-if not re.search(r"(?:^|\s)AKASHA_OK[.!]?$", normalized):
-    raise SystemExit(f"final model reply must end with the requested code word; got {normalized[:160]!r}")
+work = Path(sys.argv[1])
+task = json.loads((work / "task.raw.json").read_text(encoding="utf-8"))
+before = json.loads((work / "embedded-status.json").read_text(encoding="utf-8"))
+after = json.loads((work / "embedded-status-after.json").read_text(encoding="utf-8"))
+outcome = task.get("outcome")
+reply = outcome.get("response") if isinstance(outcome, dict) else None
+facts = {
+    "completed": task.get("task_id") == sys.argv[2] and task.get("status") in ("completed", "done"),
+    "route": task.get("assigned_agent") == "technical_writer" and task.get("last_turn_model_used") == "default",
+    "token_counts_positive": all(
+        type(n) is int and n > 0 for n in (task.get("last_turn_tokens_in"), task.get("last_turn_tokens_out"))
+    ),
+    "exact_answer": isinstance(reply, str) and reply.strip() == "AKASHA_OK",
+    "cold": before.get("embedded_available") is True and before.get("embedded_loaded") is False,
+    "backend_loaded": after.get("embedded_available") is True and after.get("embedded_loaded") is True
+                      and after.get("backend") == "candle" and after.get("device") == "cpu",
+}
+# Do not retain prompts, progress, reasoning or untrusted generated text.
+record = {key: task.get(key) for key in ("task_id", "status", "last_turn_tokens_in", "last_turn_tokens_out")}
+record["checks"] = facts
+(work / "task.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+print("first_turn=" + json.dumps(facts))
+if not all(facts.values()):
+    raise SystemExit(1)
 PY
     then
-      log "::error::model produced no valid answer for the deterministic prompt"
-      exit 1
-    fi
-    INF_END=$(date +%s)
-    curl -sf "${BASE}/api/router/embedded-status" > "$WORK/embedded-status-after.json"
-    cp "$WORK/embedded-status-after.json" "$WORK/embedded-status.json"
-    python3 - "$WORK/embedded-status-after.json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as f:
-    status = json.load(f)
-assert status.get("embedded_loaded") is True, "embedded backend did not load during first inference"
-assert status.get("backend") == "candle", f"expected CPU Candle backend, got {status.get('backend')!r}"
-PY
-    BACKEND=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("backend", "unknown"))' "$WORK/embedded-status-after.json")
-    log "first_inference_duration_s=$((INF_END - INF_START))"
-    TOKENS_OUT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("last_turn_tokens_out", 0))' "$WORK/task.json")
-    log "first_inference=passed model=default backend=$BACKEND tokens_out=$TOKENS_OUT reply_marker=AKASHA_OK"
-    python3 -m json.tool "$WORK/task.json" >>"$LOG" 2>/dev/null || cat "$WORK/task.json" >>"$LOG"
-    if [[ "$DOCTOR_OK" != 1 ]]; then
-      log "::error::doctor failed; artifact is not validated"
-      exit 1
+      if [[ "$INF_END" -le "$deadline" ]]; then
+        TURN_OK=1
+        TOKENS_OUT=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["last_turn_tokens_out"])' "$WORK/task.json")
+        log "first_inference=passed model=default backend=candle tokens_out=$TOKENS_OUT reply_marker=AKASHA_OK"
+      fi
     fi
     smoke_desktop_ui
+    if [[ "$TURN_OK" != 1 || "$DOCTOR_OK" != 1 ]]; then
+      log "::error::first_turn_passed=$TURN_OK doctor_passed=$DOCTOR_OK"
+      exit 1
+    fi
     log "smoke OK: $RELEASE_TAG $ARTIFACT_NAME on $(uname -s)/$(uname -m)"
     exit 0
   fi
   if [[ "$ST" == "failed" || "$ST" == "error" ]]; then
-    log "::error::task failed: $T"
+    log "::error::task failed"
+    smoke_desktop_ui
     exit 1
   fi
 done
@@ -464,5 +455,5 @@ if [[ -f "$WORK/task.json" ]]; then
   python3 -m json.tool "$WORK/task.json" | tee -a "$LOG"
 fi
 curl -sf "${BASE}/api/router/embedded-status" | tee "$WORK/embedded-status.json" | tee -a "$LOG" || true
-tail -100 "$LOG" || true
+smoke_desktop_ui
 exit 1
