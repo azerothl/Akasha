@@ -1,5 +1,6 @@
 //! Akasha CLI - start, stop, doctor
 
+mod coding;
 mod embedded_spec;
 mod daemon_processes;
 
@@ -62,6 +63,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Share a single brief with Codex, ZCode or Claude Code over local MCP stdio.
+    #[command(after_help = coding::HELP, disable_help_flag = true)]
+    Coding {
+        #[arg(num_args = 0.., allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Show the configured daemon's state without starting it (alias: info)
     #[command(alias = "info")]
     Status {
@@ -743,20 +750,15 @@ fn doctor_spec_yaml_release_info_desc(locale: &str) -> &'static str {
     }
 }
 
-fn doctor_spec_check(
-    spec_dir_override: Option<&OsStr>,
-    data_dir: &Path,
-    cwd: &Path,
-) -> DoctorCheck {
-    let spec_dir = valid_spec_dir_override(spec_dir_override).or_else(|| {
+fn doctor_spec_dir(spec_dir_override: Option<&OsStr>, data_dir: &Path) -> Option<PathBuf> {
+    valid_spec_dir_override(spec_dir_override).or_else(|| {
         let candidate = akasha_core::resolve_spec_dir(data_dir);
-        if candidate.is_dir() {
-            Some(candidate)
-        } else {
-            None
-        }
-    });
+        candidate.is_dir().then_some(candidate)
+    })
+}
 
+/// Check already-resolved inputs without consulting process-wide CWD or locale.
+fn doctor_spec_check(spec_dir: Option<&Path>, cwd: &Path, locale: &str) -> DoctorCheck {
     let Some(spec_dir) = spec_dir else {
         return DoctorCheck::info(
             "spec_files",
@@ -787,7 +789,7 @@ fn doctor_spec_check(
     }
     DoctorCheck::info(
         "spec_files",
-        doctor_spec_yaml_release_info_desc(doctor_cli_locale_from_env()),
+        doctor_spec_yaml_release_info_desc(locale),
     )
 }
 
@@ -815,6 +817,10 @@ fn daemon_doctor_check_status_label(check: &serde_json::Value) -> &'static str {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // Never bootstrap a profile or load its environment in the coding server.
+    if let Commands::Coding { args } = &cli.command {
+        return Ok(coding::run(args)?);
+    }
     // Pin one absolute root before any child or embedded backend can read environment files.
     let previous=akasha_data_dir();
     let bootstrap=std::env::var_os("AKASHA_PROFILE_BOOTSTRAP_DIR").map(PathBuf::from).unwrap_or_else(||previous.clone());
@@ -829,6 +835,7 @@ fn main() -> anyhow::Result<()> {
     std::env::set_var("AKASHA_DATA_DIR",&selected);
 
     match cli.command {
+        Commands::Coding { .. } => unreachable!("handled before profile loading"),
         Commands::Status { json, port } => daemon_processes::status(port, json),
         Commands::Daemon { sub } => match sub {
             DaemonSub::List { json } => daemon_processes::list(json),
@@ -4857,7 +4864,12 @@ fn cmd_doctor(json: bool, advice: bool, fix: bool, encrypt_memory: bool) -> anyh
     ));
 
     // Check spec directory (09/10 YAML are dev-only; release bundle ships examples only)
-    checks.push(doctor_spec_check(spec_dir_override.as_deref(), &data_dir, &cwd));
+    let spec_dir = doctor_spec_dir(spec_dir_override.as_deref(), &data_dir);
+    checks.push(doctor_spec_check(
+        spec_dir.as_deref(),
+        &cwd,
+        doctor_cli_locale_from_env(),
+    ));
 
     // Check daemon health (if running)
     let daemon_healthy = reqwest::blocking::Client::new()
@@ -5293,83 +5305,58 @@ mod tests {
 
     #[test]
     fn doctor_spec_check_is_optional_for_installed_binaries() {
-        let data_dir = make_temp_dir("doctor-spec-release");
-        let orig_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&data_dir).expect("chdir");
-        std::env::set_var("AKASHA_DATA_DIR", &data_dir);
-        let check = doctor_spec_check(None, &data_dir, &data_dir);
-        std::env::set_current_dir(orig_cwd).expect("chdir back");
-        std::env::remove_var("AKASHA_DATA_DIR");
+        let data_dir = tempfile::tempdir().unwrap();
+        let check = doctor_spec_check(None, data_dir.path(), "en");
 
         assert_eq!(check.level, DoctorCheckLevel::Info);
         assert!(check.description.contains("installed binaries"));
-
-        std::fs::remove_dir_all(&data_dir).unwrap();
+        assert!(doctor_checks_all_ok(&[check]));
     }
 
     #[test]
     fn doctor_spec_check_info_when_release_spec_dir_missing_yaml() {
-        let data_dir = make_temp_dir("doctor-spec-release-partial");
-        let spec_dir = data_dir.join("spec");
-        std::fs::create_dir_all(&spec_dir).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let spec_dir = data_dir.path().join("spec");
+        std::fs::create_dir(&spec_dir).unwrap();
         std::fs::write(spec_dir.join("llm_router.example.yaml"), "providers: {}\n").unwrap();
-        let orig_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&data_dir).expect("chdir");
-        std::env::set_var("AKASHA_DATA_DIR", &data_dir);
-        std::env::set_var("LANG", "en_US.UTF-8");
-        let check = doctor_spec_check(None, &data_dir, &data_dir);
-        std::env::set_current_dir(orig_cwd).expect("chdir back");
-        std::env::remove_var("AKASHA_DATA_DIR");
-        std::env::remove_var("LANG");
+
+        let check = doctor_spec_check(Some(&spec_dir), data_dir.path(), "en");
 
         assert_eq!(check.level, DoctorCheckLevel::Info);
-        assert_eq!(
-            check.description,
-            doctor_spec_yaml_release_info_desc("en")
-        );
+        assert_eq!(check.description, doctor_spec_yaml_release_info_desc("en"));
         assert!(doctor_checks_all_ok(&[check]));
-
-        std::fs::remove_dir_all(&data_dir).unwrap();
     }
 
     #[test]
     fn doctor_spec_check_release_info_french_locale() {
-        let data_dir = make_temp_dir("doctor-spec-release-fr");
-        let spec_dir = data_dir.join("spec");
-        std::fs::create_dir_all(&spec_dir).unwrap();
-        let orig_cwd = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(&data_dir).expect("chdir");
-        std::env::set_var("AKASHA_DATA_DIR", &data_dir);
-        std::env::set_var("AKASHA_LANG", "fr");
-        let check = doctor_spec_check(None, &data_dir, &data_dir);
-        std::env::set_current_dir(orig_cwd).expect("chdir back");
-        std::env::remove_var("AKASHA_DATA_DIR");
-        std::env::remove_var("AKASHA_LANG");
+        let data_dir = tempfile::tempdir().unwrap();
+        let spec_dir = data_dir.path().join("spec");
+        std::fs::create_dir(&spec_dir).unwrap();
 
-        assert_eq!(
-            check.description,
-            doctor_spec_yaml_release_info_desc("fr")
-        );
+        let check = doctor_spec_check(Some(&spec_dir), data_dir.path(), "fr");
 
-        std::fs::remove_dir_all(&data_dir).unwrap();
+        assert_eq!(check.level, DoctorCheckLevel::Info);
+        assert_eq!(check.description, doctor_spec_yaml_release_info_desc("fr"));
+        assert!(doctor_checks_all_ok(&[check]));
     }
 
     #[test]
     fn doctor_spec_check_requires_expected_files_in_source_checkout() {
-        let data_dir = make_temp_dir("doctor-spec-dev");
-        let spec_dir = data_dir.join("spec");
-        std::fs::create_dir_all(&spec_dir).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let spec_dir = data_dir.path().join("spec");
+        std::fs::create_dir(&spec_dir).unwrap();
         std::fs::write(spec_dir.join("09_event_model.yaml"), "events: []\n").unwrap();
-        std::fs::write(data_dir.join("Cargo.toml"), "[package]\nname = \"fake\"\n").unwrap();
-        std::env::set_var("AKASHA_DATA_DIR", &data_dir);
-        let check = doctor_spec_check(None, &data_dir, &data_dir);
-        std::env::remove_var("AKASHA_DATA_DIR");
+        std::fs::write(data_dir.path().join("Cargo.toml"), "[workspace]\n").unwrap();
 
+        let check = doctor_spec_check(Some(&spec_dir), data_dir.path(), "en");
         assert_eq!(check.level, DoctorCheckLevel::PassFail);
         assert!(!check.ok);
         assert!(check.description.contains("10_data_model.yaml"));
 
-        std::fs::remove_dir_all(&data_dir).unwrap();
+        std::fs::write(spec_dir.join("10_data_model.yaml"), "tables: []\n").unwrap();
+        let check = doctor_spec_check(Some(&spec_dir), data_dir.path(), "en");
+        assert_eq!(check.level, DoctorCheckLevel::PassFail);
+        assert!(check.ok);
     }
 
     #[cfg(unix)]
