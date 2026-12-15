@@ -37,7 +37,8 @@
     "rehype-sanitize": "^6.0.0",
     "relation-graph": "^2.2.11",
     "remark-gfm": "^4.0.0",
-    "turndown": "^7.2.4"
+    "turndown": "^7.2.4",
+    "yaml": "2.9.1"
   },
   "devDependencies": {
     "@ctjs/png2icons": "^3.0.3",

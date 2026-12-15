@@ -1,0 +1,16 @@
+.illustration-studio { max-width: 76rem; margin-inline: auto; }
+.illustration-layout { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,20rem),1fr)); gap: 1rem; align-items: start; }
+.illustration-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.illustration-card { min-width: 0; border: 1px solid var(--border,#7776); border-radius: .75rem; padding: 1rem; }
+.illustration-card h3 { margin-top: 0; }
+.illustration-card svg { width: 100%; display: block; border-radius: .5rem; }
+.illustration-card svg polygon, .illustration-card svg g { cursor: pointer; }
+.illustration-card fieldset { margin-top: .75rem; border: 0; padding: 0; min-width: 0; }
+.illustration-file { overflow-wrap: anywhere; }
+.illustration-objects { max-height: 16rem; overflow: auto; list-style: none; padding: 0; display: grid; gap: .3rem; }
+.illustration-objects button { width: 100%; text-align: start; overflow-wrap: anywhere; }
+.illustration-objects button[aria-pressed=true] { border-color: var(--accent,currentColor); font-weight: 600; }
+.illustration-objects small { display: block; font-weight: 400; }
+.illustration-coordinates { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: .4rem; margin: .4rem 0; }
+.illustration-coordinates input { width: 100%; min-width: 0; }
+.illustration-confirm { display: block; margin-bottom: .6rem; }
