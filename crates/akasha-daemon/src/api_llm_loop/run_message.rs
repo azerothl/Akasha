@@ -233,6 +233,30 @@ fn sanitized_tool_transport_error(error: &str, provider_parse_error: bool) -> St
 
 const TOOL_TRANSPORT: &str = "\n[Tool transport] Prefer the advertised native functions. Text fallback is one TOOL: line per call, or TOOL_JSON: followed by a complete object with schema_version:1, tool and arguments. Never put proposed calls in code fences or invent tool_use JSON wrappers. A call is complete only after the runtime returns its result.\n";
 
+fn compact_tool_hint(
+    policy: &akasha_tools::ToolsPolicy,
+    role: &str,
+    calendar_query_permitted: bool,
+) -> Option<String> {
+    let mut allowed = policy.allowed_tool_list();
+    if let Some(names) = allowed.as_mut() {
+        if !calendar_query_permitted {
+            names.retain(|name| name != "calendar_query");
+        }
+        // An empty profile need not disable commands (including "*"). Keep
+        // the existing transport without claiming a default list or a grant.
+        if names.is_empty()
+            && (crate::chat_contract::native_tools(policy, role).is_some()
+                || policy.allowed_commands.iter().any(|cmd| {
+                    policy.can_run_command(cmd) && crate::studio_role_policy::allows_tool(role, cmd)
+                }))
+        {
+            return Some(String::new());
+        }
+    }
+    embedded_tools_instruction_hint(allowed.as_deref())
+}
+
 /// A missing catalogue is an explicit text-only turn. An empty string, by
 /// contrast, may mean the active tools were already described in the system.
 fn chat_turn_prompt(
@@ -251,7 +275,39 @@ fn chat_turn_prompt(
 
 #[cfg(test)]
 mod chat_turn_prompt_tests {
-    use super::{chat_turn_prompt, embedded_tools_instruction_hint, TOOL_TRANSPORT};
+    use super::{chat_turn_prompt, compact_tool_hint, embedded_tools_instruction_hint, TOOL_TRANSPORT};
+
+    #[test]
+    fn empty_profile_checks_commands_and_calendar_before_suppressing_transport() {
+        let role = "technical_writer";
+        let profile = "release_smoke_no_tools";
+        let mut policy = akasha_tools::ToolsPolicy {
+            default_profile: Some(profile.into()),
+            tool_profiles: [(profile.into(), vec![])].into(),
+            ..Default::default()
+        };
+        assert_eq!(compact_tool_hint(&policy, role, false), None);
+        policy.allowed_commands = vec!["*".into()];
+        let native = crate::chat_contract::native_tools(&policy, role).unwrap();
+        assert!(native.iter().any(|t| t["function"]["name"] == "run_command"));
+        let hint = compact_tool_hint(&policy, role, false);
+        assert_eq!(hint.as_deref(), Some(""));
+        assert_eq!(
+            chat_turn_prompt("", "q", hint.as_deref(), false, "paths"),
+            format!("q{TOOL_TRANSPORT}paths")
+        );
+
+        policy.allowed_commands = vec!["git".into()];
+        assert_eq!(compact_tool_hint(&policy, role, false).as_deref(), Some(""));
+        policy.blocked_commands = vec!["git".into()];
+        assert_eq!(compact_tool_hint(&policy, role, false), None);
+        policy.tool_profiles.get_mut(profile).unwrap().push("calendar_query".into());
+        assert_eq!(compact_tool_hint(&policy, role, false), None);
+        policy.calendar_read_enabled = true;
+        assert!(compact_tool_hint(&policy, role, true).unwrap().contains("calendar_query"));
+        policy.default_profile = None;
+        assert!(compact_tool_hint(&policy, role, false).unwrap().contains("read_file"));
+    }
 
     #[test]
     fn text_only_turn_ends_with_the_request_for_both_chat_and_specialist() {
@@ -1114,16 +1170,8 @@ pub(crate) async fn run_message_via_llm(
         crate::web_account_task::tools(&tools_executor_snapshot.as_ref().unwrap().policy)
     } else if let (Some(name),Some(executor))=(direct_tool,tools_executor_snapshot.as_ref()) {
         crate::direct_tool_task::tools(&executor.policy,name)
-    } else if embedded_compact && tools_executor_snapshot.is_some() {
-        let mut allowed_tools = tools_executor_snapshot
-            .as_ref()
-            .and_then(|e| e.policy.allowed_tool_list());
-        if let Some(allowed) = allowed_tools.as_mut() {
-            if !calendar_query_permitted {
-                allowed.retain(|name| name != "calendar_query");
-            }
-        }
-        let hint = embedded_tools_instruction_hint(allowed_tools.as_deref());
+    } else if let Some(executor) = tools_executor_snapshot.as_ref().filter(|_| embedded_compact) {
+        let hint = compact_tool_hint(&executor.policy, &assigned_agent, calendar_query_permitted);
         compact_text_only = hint.is_none();
         hint.unwrap_or_default()
     } else if tools_executor_snapshot.is_some() {
