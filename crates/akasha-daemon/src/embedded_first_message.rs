@@ -28,6 +28,7 @@ enum Failure {
     Timeout,
     Unavailable,
     NoEvidence,
+    UnmeasuredBackend,
     Worker,
 }
 
@@ -78,8 +79,13 @@ fn evidence(
     backend: Option<&str>,
     loaded: bool,
 ) -> Result<Value, Failure> {
+    // Baguettotron does not yet report its actual prompt/completion tokens.
+    // The local model remains usable elsewhere; this probe cannot verify it.
+    if backend == Some("baguettotron") {
+        return Err(Failure::UnmeasuredBackend);
+    }
     let backend = backend
-        .filter(|backend| matches!(*backend, "candle" | "llama_cpp" | "baguettotron"))
+        .filter(|backend| matches!(*backend, "candle" | "llama_cpp"))
         .filter(|_| loaded)
         .ok_or(Failure::NoEvidence)?;
     let tokens = response
@@ -134,6 +140,7 @@ pub(crate) async fn handle(router: &Arc<LLMRouter>) -> String {
         Err(Failure::Busy) => ("409 Conflict", "embedded_busy"),
         Err(Failure::Timeout) => ("504 Gateway Timeout", "embedded_timeout"),
         Err(Failure::Unavailable) => ("503 Service Unavailable", "embedded_unavailable"),
+        Err(Failure::UnmeasuredBackend) => ("422 Unprocessable Content", "embedded_backend_unmeasured"),
         Err(Failure::NoEvidence) => ("502 Bad Gateway", "embedded_unverified"),
         Err(Failure::Worker) => ("500 Internal Server Error", "embedded_unverified"),
     };
@@ -161,6 +168,10 @@ mod tests {
         assert_eq!(output["reply"], "Bonjour !");
         assert_eq!(output["fallback"], false);
         assert!(output.get("device").is_none());
+        assert_eq!(
+            evidence(model_response(), Some("baguettotron"), true),
+            Err(Failure::UnmeasuredBackend)
+        );
         for backend in [None, Some("cuda"), Some("remote")] {
             assert_eq!(
                 evidence(model_response(), backend, true),

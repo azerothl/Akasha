@@ -6,6 +6,7 @@ pub(crate) fn verified_reply(ok: bool, result: &Value) -> Result<&str, &'static 
             Some("embedded_busy") => "embedded_busy",
             Some("embedded_timeout") => "embedded_timeout",
             Some("embedded_unavailable") => "embedded_unavailable",
+            Some("embedded_backend_unmeasured") => "embedded_backend_unmeasured",
             _ => "embedded_unverified",
         });
     }
@@ -15,7 +16,7 @@ pub(crate) fn verified_reply(ok: bool, result: &Value) -> Result<&str, &'static 
         || result["fallback"].as_bool() != Some(false)
         || !matches!(
             result["backend"].as_str(),
-            Some("candle" | "llama_cpp" | "baguettotron")
+            Some("candle" | "llama_cpp")
         )
         || !result["prompt_tokens"]
             .as_u64()
@@ -64,6 +65,7 @@ mod tests {
             ("model", json!("other")),
             ("provider", json!("ollama")),
             ("backend", json!("cuda")),
+            ("backend", json!("baguettotron")),
             ("fallback", json!(true)),
             ("fallback", Value::Null),
             ("prompt_tokens", json!(0)),
@@ -79,7 +81,7 @@ mod tests {
 
     #[test]
     fn cold_model_timeout_and_busy_are_not_successes() {
-        let codes = ["embedded_busy", "embedded_timeout", "embedded_unavailable"];
+        let codes = ["embedded_busy", "embedded_timeout", "embedded_unavailable", "embedded_backend_unmeasured"];
         for code in codes {
             assert_eq!(verified_reply(false, &json!({"error":code})), Err(code));
         }

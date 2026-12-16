@@ -1526,6 +1526,20 @@ impl Daemon {
                                     let mut buf = vec![0u8; INITIAL_READ];
                                     let n = stream.read(&mut buf).await.unwrap_or(0);
                                     buf.truncate(n);
+                                    let probe_framing_approved = crate::api_security::is_embedded_probe_request(&buf);
+                                    if probe_framing_approved {
+                                        let rejection = if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
+                                            Some(crate::api_http::json_response(
+                                                "403 Forbidden", r#"{"error":"loopback_required"}"#,
+                                            ))
+                                        } else {
+                                            crate::api_security::embedded_probe_reject_framing(&buf)
+                                        };
+                                        if let Some(response) = rejection {
+                                            let _ = stream.write_all(response.as_bytes()).await;
+                                            return;
+                                        }
+                                    }
                                     let full_buf: Vec<u8> = match parse_content_length(&buf) {
                                         Some((header_end, content_length)) if content_length <= MAX_BODY => {
                                             let total_needed = header_end.saturating_add(4).saturating_add(content_length);
@@ -1548,14 +1562,24 @@ impl Daemon {
                                     };
                                     let (method, path, body, headers) = parse_request(&full_buf);
                                     let (path_only, _) = crate::api_security::split_path_query(&path);
-                                    if path_only == crate::embedded_first_message::PATH
-                                        && !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
-                                    {
-                                        let response = crate::api_http::json_response(
-                                            "403 Forbidden", r#"{"error":"loopback_required"}"#,
-                                        );
-                                        let _ = stream.write_all(response.as_bytes()).await;
-                                        return;
+                                    // The parsed target must not reach dispatch if the raw
+                                    // permit was not issued, even if request parsing evolves.
+                                    if path_only == crate::embedded_first_message::PATH {
+                                        let rejection = if !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback()) {
+                                            Some(crate::api_http::json_response(
+                                                "403 Forbidden", r#"{"error":"loopback_required"}"#,
+                                            ))
+                                        } else if !probe_framing_approved {
+                                            Some(crate::api_http::json_response(
+                                                "400 Bad Request", r#"{"error":"embedded_probe_invalid_framing"}"#,
+                                            ))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(response) = rejection {
+                                            let _ = stream.write_all(response.as_bytes()).await;
+                                            return;
+                                        }
                                     }
                                     if method == "GET" && path_only == "/api/events" {
                                         if let Some(response)=crate::api_security::csrf_reject_response(&method,&path,&headers) {let _=stream.write_all(response.as_bytes()).await;return;}

@@ -1016,6 +1016,7 @@
   "onboarding.firstMessage.desktopOnly": "Ce test du modèle local est disponible uniquement dans l’application Akasha.",
   "onboarding.firstMessage.busy": "Un test du modèle local est déjà en cours. Attendez la fin avant de réessayer.",
   "onboarding.firstMessage.unavailable": "Le modèle local n’a pas répondu. Vérifiez que le modèle sélectionné est disponible. Pour un premier essai CPU sans cache, connectez-vous à Internet pour télécharger Qwen3.",
+  "onboarding.firstMessage.backendUnmeasured": "Ce test ne sait pas encore vérifier une réponse de Baguettotron. Vous pouvez l’utiliser dans le chat.",
   "onboarding.firstMessage.unverified": "Le test n’a pas pu vérifier de réponse du modèle local. Vérifiez le service Akasha et réessayez.",
   "onboarding.firstMessage.timeout": "Délai dépassé — le modèle charge peut-être encore. Réessayez ou consultez /embedded.",
   "onboarding.channels.hint": "Canaux optionnels : Telegram, Slack, Discord, Teams et Matrix.",

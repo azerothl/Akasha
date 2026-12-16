@@ -259,6 +259,7 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
         code === "embedded_timeout" ? "onboarding.firstMessage.timeout"
           : code === "embedded_busy" ? "onboarding.firstMessage.busy"
           : code === "embedded_unavailable" ? "onboarding.firstMessage.unavailable"
+          : code === "embedded_backend_unmeasured" ? "onboarding.firstMessage.backendUnmeasured"
           : "onboarding.firstMessage.unverified";
       setFirstMessageError(t(messageKey));
     } finally {
