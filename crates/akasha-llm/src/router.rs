@@ -108,6 +108,45 @@ fn resolve_preferred_task_type(preferred: &str, config: &RoutingConfig) -> Strin
     resolve_task_type_with_fallback_chain(preferred, fallbacks, config)
 }
 
+// The route is the one already resolved, cost-guarded and filtered for this
+// request. This check is not a second lookup of mutable route configuration.
+#[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
+fn cpu_candle_prefix_route(route: &TaskTypeConfig, free_mode_enabled: bool) -> bool {
+    !free_mode_enabled && route.fallback.is_empty() && route.primary.as_ref().is_some_and(|entry| {
+        entry.provider == "akasha_embedded"
+    })
+}
+
+#[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
+fn embedded_prefix_fits(request: &CompletionRequest, cap: usize) -> bool {
+    // Match the exact system and conversation formatting of the embedded
+    // provider. Keep the legacy request if tail truncation would drop tools.
+    let system_bytes = request.system_prompt.as_deref()
+        .filter(|prompt| !prompt.is_empty())
+        .map_or(0, |prompt| prompt.trim_end().len() + 2);
+    request.text_prompt().len().saturating_add(system_bytes) <= cap
+}
+
+// Caller has already verified the sole CPU Candle route. Being safe to
+// rebuild from canonical turn text does not require changing any wire bytes.
+#[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
+fn candle_turn_request(
+    request: &CompletionRequest,
+    prompt: String,
+    cap: usize,
+) -> (Option<CompletionRequest>, bool) {
+    if prompt == request.prompt {
+        return (None, embedded_prefix_fits(request, cap));
+    }
+    let mut candidate = request.clone();
+    candidate.prompt = prompt;
+    if embedded_prefix_fits(&candidate, cap) {
+        (Some(candidate), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// When `enable_fallback` is false, only the primary route is attempted.
 fn task_config_for_completion(
     task_config: &TaskTypeConfig,
@@ -850,6 +889,25 @@ impl LLMRouter {
         chunk_tx: std::sync::mpsc::Sender<String>,
         startup: std::time::Duration,
     ) -> Result<CompletionResponse, String> {
+        self.complete_stream_with_candle_prompt(request, chunk_tx, startup, None)
+            .await
+            .map(|(response, _)| response)
+    }
+
+    /// The optional prompt is an alternate layout of the same tool context
+    /// and user text. It is considered only for the already resolved CPU
+    /// Candle stream. Explicit routes and other providers use the legacy text.
+    /// The boolean permits repair from canonical turn text on the resolved
+    /// Candle route, including when both layouts had identical wire bytes.
+    /// No rendered prompt leaves the router.
+    #[doc(hidden)]
+    pub async fn complete_stream_with_candle_prompt(
+        &self,
+        request: &CompletionRequest,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        startup: std::time::Duration,
+        candle_prompt: Option<String>,
+    ) -> Result<(CompletionResponse, bool), String> {
         let preferred = request
             .preferred_task_type
             .as_deref()
@@ -902,6 +960,32 @@ impl LLMRouter {
             .model_options
             .clone();
         let task_config = tool_compatible_config(request, task_config, &model_options)?;
+        // A non-streaming provider goes through a fresh route resolution
+        // below, so that path must always use the original request.
+        let legacy_request = request;
+        #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
+        let (candle_request, canonical_candle_turn) = candle_prompt.map_or((None, false), |prompt| {
+            use akasha_embedded_llm::{config, EmbeddedLlm};
+
+            if !cpu_candle_prefix_route(&task_config, self.free_mode_enabled()) {
+                return (None, false);
+            }
+            let is_candle = EmbeddedLlm::active_backend().map_or_else(
+                || config::resolve_backend_choice().is_ok_and(|backend| backend.id() == "candle"),
+                |backend| backend == "candle",
+            );
+            if !is_candle {
+                return (None, false);
+            }
+            candle_turn_request(request, prompt, config::embedded_max_prompt_chars())
+        });
+        #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
+        let request = candle_request.as_ref().unwrap_or(request);
+        #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
+        let canonical_candle_turn = {
+            let _ = candle_prompt;
+            false
+        };
         let primary_entry = task_config.primary.as_ref();
         if let Some(entry) = primary_entry {
             if let Some(provider) = resolve(entry.provider.as_str()) {
@@ -941,7 +1025,7 @@ impl LLMRouter {
                             // Await the bridge so all queued chunks are forwarded before returning.
                             let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
-                            return Ok(resp);
+                            return Ok((resp, canonical_candle_turn));
                         }
                         Err(e) => {
                             let detail = e.to_string();
@@ -998,7 +1082,7 @@ impl LLMRouter {
                             if !any_chunk_sent.load(std::sync::atomic::Ordering::Relaxed) {
                                 let _ = chunk_tx_fallback.send(response.text.clone());
                             }
-                            return Ok(response);
+                            return Ok((response, canonical_candle_turn));
                         }
                     }
                 }
@@ -1006,9 +1090,9 @@ impl LLMRouter {
         }
 
         // Primary does not support streaming: complete then send full text once
-        let response = self.complete(request).await?;
+        let response = self.complete(legacy_request).await?;
         let _ = chunk_tx.send(response.text.clone());
-        Ok(response)
+        Ok((response, false))
     }
 }
 
@@ -1034,6 +1118,99 @@ mod tests {
     use crate::provider::{ProviderError, TokenUsage};
     use async_trait::async_trait;
     use std::time::Duration;
+
+    #[test]
+    fn cpu_candle_prefix_route_keeps_other_providers_and_fallbacks_unchanged() {
+        let entry = |provider: &str| RouteEntry {
+            provider: provider.into(), model: "default".into(), config: None,
+        };
+        let route = |provider: &str, fallback| TaskTypeConfig {
+            primary: Some(entry(provider)), fallback, constraints: None,
+        };
+        let sole_embedded = route("akasha_embedded", vec![]);
+        assert!(cpu_candle_prefix_route(&sole_embedded, false));
+        // Even a sole embedded route does not opt in under the free-model policy.
+        assert!(!cpu_candle_prefix_route(&sole_embedded, true));
+        assert!(!cpu_candle_prefix_route(&route("akasha_embedded", vec![entry("ollama")]), false));
+        assert!(!cpu_candle_prefix_route(&route("akasha_embedded", vec![entry("akasha_core")]), false));
+        for provider in ["akasha_core", "ollama", "openai", "openrouter", "openrouter_free"] {
+            assert!(!cpu_candle_prefix_route(&route(provider, vec![]), false));
+        }
+    }
+
+    #[tokio::test]
+    async fn alternate_candle_text_never_reaches_a_reloaded_non_candle_route() {
+        struct Echo;
+        #[async_trait]
+        impl LLMProvider for Echo {
+            fn name(&self) -> &str { "mock_other" }
+            fn is_available(&self) -> bool { true }
+            fn is_local(&self) -> bool { true }
+            fn supports_streaming(&self) -> bool { true }
+            async fn complete(&self, request: &CompletionRequest, timeout: Duration, model: Option<&str>)
+                -> Result<CompletionResponse, ProviderError> {
+                MockLocalProvider { response_text: request.prompt.clone() }
+                    .complete(request, timeout, model).await
+            }
+        }
+
+        let mut config = RoutingConfig::default_config();
+        config.set_primary_route("conversation", RouteEntry {
+            provider: "akasha_embedded".into(), model: "default".into(), config: None,
+        });
+        let mut router = LLMRouter::new(config.clone());
+        router.register_provider(Arc::new(Echo));
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt":"User:\nExact_42[tool context]", "preferred_task_type":"conversation",
+        })).unwrap();
+        config.set_primary_route("conversation", RouteEntry {
+            provider: "mock_other".into(), model: "ready".into(), config: None,
+        });
+        config.task_types.get_mut("conversation").unwrap().fallback.clear();
+        router.reload_routing_config(config);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (reply, canonical_candle_turn) = router.complete_stream_with_candle_prompt(
+            &request, tx, Duration::ZERO, Some("[tool context]\n\nUser:\nExact_42".into()),
+        ).await.unwrap();
+        assert!(!canonical_candle_turn);
+        assert_eq!(reply.provider_used.as_deref(), Some("mock_other"));
+        assert_eq!(reply.text, request.prompt);
+        assert_eq!(rx.recv().unwrap(), request.prompt);
+    }
+
+    #[test]
+    fn canonical_candle_repair_does_not_depend_on_different_wire_bytes() {
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "User:\nBonjour",
+        })).unwrap();
+        let same = request.prompt.clone();
+        let (alternate, canonical) = candle_turn_request(&request, same.clone(), same.len());
+        assert!(alternate.is_none());
+        assert!(canonical);
+        let (alternate, canonical) = candle_turn_request(&request, same.clone(), same.len() - 1);
+        assert!(alternate.is_none());
+        assert!(!canonical);
+
+        let distinct = format!("[Tool context]\n\n{same}");
+        let (alternate, canonical) = candle_turn_request(&request, distinct.clone(), distinct.len());
+        assert_eq!(alternate.unwrap().prompt, distinct);
+        assert!(canonical);
+        let (alternate, canonical) = candle_turn_request(&request, distinct.clone(), distinct.len() - 1);
+        assert!(alternate.is_none());
+        assert!(!canonical);
+    }
+
+    #[test]
+    fn embedded_prefix_budget_accounts_for_history_system_and_utf8() {
+        let mut request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "[Runtime context]\n\nUser:\nÉté_42",
+            "system_prompt": "Règles\n",
+        })).unwrap();
+        request.conversation = Some(vec![crate::ConversationMessage::user("Historique — outil".into())]);
+        let before = format!("Règles\n\n{}", request.text_prompt());
+        assert!(embedded_prefix_fits(&request, before.len()));
+        assert!(!embedded_prefix_fits(&request, before.len() - 1));
+    }
 
     #[test]
     fn studio_roles_use_code_route() {
