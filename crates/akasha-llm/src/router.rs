@@ -127,6 +127,26 @@ fn embedded_prefix_fits(request: &CompletionRequest, cap: usize) -> bool {
     request.text_prompt().len().saturating_add(system_bytes) <= cap
 }
 
+// Caller has already verified the sole CPU Candle route. Being safe to
+// rebuild from canonical turn text does not require changing any wire bytes.
+#[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
+fn candle_turn_request(
+    request: &CompletionRequest,
+    prompt: String,
+    cap: usize,
+) -> (Option<CompletionRequest>, bool) {
+    if prompt == request.prompt {
+        return (None, embedded_prefix_fits(request, cap));
+    }
+    let mut candidate = request.clone();
+    candidate.prompt = prompt;
+    if embedded_prefix_fits(&candidate, cap) {
+        (Some(candidate), true)
+    } else {
+        (None, false)
+    }
+}
+
 /// When `enable_fallback` is false, only the primary route is attempted.
 fn task_config_for_completion(
     task_config: &TaskTypeConfig,
@@ -877,8 +897,9 @@ impl LLMRouter {
     /// The optional prompt is an alternate layout of the same tool context
     /// and user text. It is considered only for the already resolved CPU
     /// Candle stream. Explicit routes and other providers use the legacy text.
-    /// The boolean records the layout actually sent, including a retry on the
-    /// same resolved route, without carrying the rendered prompt out of the router.
+    /// The boolean permits repair from canonical turn text on the resolved
+    /// Candle route, including when both layouts had identical wire bytes.
+    /// No rendered prompt leaves the router.
     #[doc(hidden)]
     pub async fn complete_stream_with_candle_prompt(
         &self,
@@ -943,31 +964,28 @@ impl LLMRouter {
         // below, so that path must always use the original request.
         let legacy_request = request;
         #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
-        let candle_request = candle_prompt.and_then(|prompt| {
+        let (candle_request, canonical_candle_turn) = candle_prompt.map_or((None, false), |prompt| {
             use akasha_embedded_llm::{config, EmbeddedLlm};
 
-            if prompt == request.prompt || !cpu_candle_prefix_route(&task_config, self.free_mode_enabled()) {
-                return None;
+            if !cpu_candle_prefix_route(&task_config, self.free_mode_enabled()) {
+                return (None, false);
             }
             let is_candle = EmbeddedLlm::active_backend().map_or_else(
                 || config::resolve_backend_choice().is_ok_and(|backend| backend.id() == "candle"),
                 |backend| backend == "candle",
             );
             if !is_candle {
-                return None;
+                return (None, false);
             }
-            let mut candidate = request.clone();
-            candidate.prompt = prompt;
-            embedded_prefix_fits(&candidate, config::embedded_max_prompt_chars()).then_some(candidate)
+            candle_turn_request(request, prompt, config::embedded_max_prompt_chars())
         });
         #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
         let request = candle_request.as_ref().unwrap_or(request);
         #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
-        let _ = candle_prompt;
-        #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
-        let used_candle_prefix = candle_request.is_some();
-        #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
-        let used_candle_prefix = false;
+        let canonical_candle_turn = {
+            let _ = candle_prompt;
+            false
+        };
         let primary_entry = task_config.primary.as_ref();
         if let Some(entry) = primary_entry {
             if let Some(provider) = resolve(entry.provider.as_str()) {
@@ -1007,7 +1025,7 @@ impl LLMRouter {
                             // Await the bridge so all queued chunks are forwarded before returning.
                             let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
-                            return Ok((resp, used_candle_prefix));
+                            return Ok((resp, canonical_candle_turn));
                         }
                         Err(e) => {
                             let detail = e.to_string();
@@ -1064,7 +1082,7 @@ impl LLMRouter {
                             if !any_chunk_sent.load(std::sync::atomic::Ordering::Relaxed) {
                                 let _ = chunk_tx_fallback.send(response.text.clone());
                             }
-                            return Ok((response, used_candle_prefix));
+                            return Ok((response, canonical_candle_turn));
                         }
                     }
                 }
@@ -1151,13 +1169,35 @@ mod tests {
         config.task_types.get_mut("conversation").unwrap().fallback.clear();
         router.reload_routing_config(config);
         let (tx, rx) = std::sync::mpsc::channel();
-        let (reply, used_candle_prefix) = router.complete_stream_with_candle_prompt(
+        let (reply, canonical_candle_turn) = router.complete_stream_with_candle_prompt(
             &request, tx, Duration::ZERO, Some("[tool context]\n\nUser:\nExact_42".into()),
         ).await.unwrap();
-        assert!(!used_candle_prefix);
+        assert!(!canonical_candle_turn);
         assert_eq!(reply.provider_used.as_deref(), Some("mock_other"));
         assert_eq!(reply.text, request.prompt);
         assert_eq!(rx.recv().unwrap(), request.prompt);
+    }
+
+    #[test]
+    fn canonical_candle_repair_does_not_depend_on_different_wire_bytes() {
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "User:\nBonjour",
+        })).unwrap();
+        let same = request.prompt.clone();
+        let (alternate, canonical) = candle_turn_request(&request, same.clone(), same.len());
+        assert!(alternate.is_none());
+        assert!(canonical);
+        let (alternate, canonical) = candle_turn_request(&request, same.clone(), same.len() - 1);
+        assert!(alternate.is_none());
+        assert!(!canonical);
+
+        let distinct = format!("[Tool context]\n\n{same}");
+        let (alternate, canonical) = candle_turn_request(&request, distinct.clone(), distinct.len());
+        assert_eq!(alternate.unwrap().prompt, distinct);
+        assert!(canonical);
+        let (alternate, canonical) = candle_turn_request(&request, distinct.clone(), distinct.len() - 1);
+        assert!(alternate.is_none());
+        assert!(!canonical);
     }
 
     #[test]
