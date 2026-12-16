@@ -283,6 +283,38 @@ fn chat_turn_prompt(
     format!("{resume}{current}{hint}{transport}{windows_paths}")
 }
 
+#[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
+fn candle_chat_turn_alternate(
+    resume: &str,
+    current: &str,
+    catalogue: Option<&str>,
+    stable_chat: bool,
+    windows_paths: &str,
+    legacy_protocol_repair: bool,
+) -> Option<String> {
+    // A legacy repair carries a previous provider envelope in its text.
+    // Keep its historical rendering even if routing switches to Candle now.
+    (!legacy_protocol_repair).then(|| {
+        chat_turn_prompt(resume, current, catalogue, stable_chat, windows_paths, true)
+    })
+}
+
+const CHAT_PROTOCOL_REPAIR: &str = "[Tool protocol repair — no operation executed this round]\nYour response was an unexecuted tool proposal, not an answer. Use the advertised native functions, or a line starting TOOL: <name> <arguments>. Do not use tool_use JSON or <|tool_call_start|> markers. Preserve the original request and completed results; do not repeat completed operations. After the actual tool result, answer the user with the obtained facts.\n";
+
+fn chat_protocol_repair_prompt(current: &str, delivered: &str, used_candle_prefix: bool) -> String {
+    if current.starts_with(CHAT_PROTOCOL_REPAIR) {
+        // A previous Candle repair already marked this canonical prompt.
+        // Retrying after a route change must not copy its wire formatting back.
+        return current.to_owned();
+    }
+    if used_candle_prefix {
+        // Use the unrendered prompt, not the legacy wire representation. The
+        // next route will attach its own tool guidance and resume overlay once.
+        return format!("{CHAT_PROTOCOL_REPAIR}\n{current}");
+    }
+    format!("{delivered}\n{CHAT_PROTOCOL_REPAIR}")
+}
+
 #[cfg(test)]
 mod chat_turn_prompt_tests {
     use super::{chat_turn_prompt, compact_tool_hint, embedded_tools_instruction_hint, TOOL_TRANSPORT};
@@ -361,6 +393,71 @@ mod chat_turn_prompt_tests {
         assert_eq!(chat_turn_prompt(resume, user, Some(""), true, "", true), format!("{resume}{user}"));
         assert_eq!(chat_turn_prompt(resume, user, Some(""), false, "", true),
             format!("{TOOL_TRANSPORT}\n\n{resume}{user}"));
+    }
+
+    #[test]
+    fn textual_tool_proposal_repairs_from_the_canonical_candle_turn() {
+        let resume = "[Resumed execution]\n[Saved execution state]\n";
+        let last_line = "Été_42";
+        let message = "Return only the text on the next line, no explanation:\nÉté_42";
+        let user = format!("User:\n{message}");
+        let fixture_tools = ["read_file".into(), "grep_content".into()];
+        let hint = embedded_tools_instruction_hint(Some(&fixture_tools)).unwrap();
+        let paths = "Windows path for tool argument: \"C:/example.txt\"\n";
+        let first = chat_turn_prompt(resume, &user, Some(&hint), false, paths, true);
+        let legacy = chat_turn_prompt(resume, &user, Some(&hint), false, paths, false);
+        assert!(first.ends_with(last_line));
+
+        // This stub returns an unexecuted Qwen-style proposal on the first
+        // turn; the real parser/guard below must recognize it as a repair.
+        let response = "<|tool_call_start|>[read_file(";
+        assert!(crate::api_tool_parser::parse_tool_calls(response).is_empty());
+        assert!(crate::chat_contract::unparsed_tool_request(response));
+        assert!(!crate::chat_contract::requested_tool_example(message, response));
+
+        let repair = super::chat_protocol_repair_prompt(&user, &legacy, true);
+        let second = chat_turn_prompt(resume, &repair, Some(&hint), false, paths, true);
+        assert_eq!(second, format!("{hint}{TOOL_TRANSPORT}{paths}\n\n{resume}{repair}"));
+        assert_eq!(second.lines().last(), Some(last_line));
+        assert_eq!(second.matches("[Resumed execution]").count(), 1);
+        assert_eq!(second.matches("[Outils — modèle local]").count(), 1);
+        assert_eq!(second.matches("[Tool transport]").count(), 1);
+        assert_eq!(second.matches("Windows path for tool argument:").count(), 1);
+        assert_eq!(second.matches("[Tool protocol repair").count(), 1);
+        assert!(second.contains("read_file, grep_content."));
+        assert!(!second.contains("write_file"));
+        assert!(!second.contains("run_command"));
+
+        let reloaded = chat_turn_prompt(resume, &repair, Some(&hint), false, paths, false);
+        assert_eq!(reloaded, format!("{resume}{repair}{hint}{TOOL_TRANSPORT}{paths}"));
+        assert_ne!(reloaded, second);
+        assert_eq!(super::chat_protocol_repair_prompt(&repair, &reloaded, false), repair);
+    }
+
+    #[test]
+    fn non_candle_repair_retains_the_legacy_wire_bytes() {
+        let current = "User:\nRequest";
+        let legacy = chat_turn_prompt("resume", current, Some("tool context"), false, "paths", false);
+        assert_eq!(
+            super::chat_protocol_repair_prompt(current, &legacy, false),
+            format!("{legacy}\n{}", super::CHAT_PROTOCOL_REPAIR),
+        );
+    }
+
+    #[test]
+    fn reloading_candle_cannot_prefix_a_repair_from_a_legacy_turn() {
+        let resume = "[Resumed execution]\n";
+        let user = "User:\nExact_42";
+        let tools = embedded_tools_instruction_hint(Some(&["read_file".into()])).unwrap();
+        let initial_legacy = chat_turn_prompt(resume, user, Some(&tools), false, "", false);
+        let repair = super::chat_protocol_repair_prompt(user, &initial_legacy, false);
+
+        assert!(super::candle_chat_turn_alternate(resume, &repair, Some(&tools), false, "", true).is_none());
+        assert_eq!(
+            super::candle_chat_turn_alternate(resume, user, Some(&tools), false, "", false)
+                .unwrap().lines().last(),
+            Some("Exact_42"),
+        );
     }
 
     #[test]
@@ -2331,6 +2428,7 @@ pub(crate) async fn run_message_via_llm(
         let mut studio_zero_tool_promise_nags = 0u32;
         let mut studio_unparsed_tool_marker_nags = 0u32;
         let mut chat_protocol_repairs = 0u32;
+        let mut legacy_protocol_repair = false;
         let chat_requires_mutation = !code_studio_disk_task && assigned_agent != "ask"
             && crate::studio_file_effects::has_request(clean_message);
         let mut chat_mutation_succeeded = false;
@@ -2811,18 +2909,21 @@ pub(crate) async fn run_message_via_llm(
             // Only the router can choose the alternate text after locking in
             // the effective stream route (including fees, fallbacks and tool checks).
             #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
-            let candle_prompt = (check_candle_prefix && !file_json_generation && mapping.is_none())
-                .then(|| chat_turn_prompt(
+            let candle_prompt = if check_candle_prefix && !file_json_generation && mapping.is_none() {
+                candle_chat_turn_alternate(
                     &resume_overlay,
                     &current_prompt,
                     catalogue,
                     stable_chat_prompt,
                     &windows_paths,
-                    true,
-                ));
+                    legacy_protocol_repair,
+                )
+            } else {
+                None
+            };
             #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
             let candle_prompt = {
-                let _ = check_candle_prefix;
+                let _ = (check_candle_prefix, legacy_protocol_repair);
                 None
             };
             let delivered_prompt = request.prompt.clone();
@@ -2850,6 +2951,7 @@ pub(crate) async fn run_message_via_llm(
                     break 'tool_rounds;
                 }
             }
+            let mut used_candle_prefix = false;
             let response = if literal_file_call.is_some() {
                 String::new()
             } else {
@@ -2926,8 +3028,8 @@ pub(crate) async fn run_message_via_llm(
             let privacy_scope = crate::privacy::task_scope(&store_path,task_id);
             let mut stream_join = tokio::spawn(akasha_core::privacy::scoped(privacy_scope, async move {
                 if code_studio_disk_task {
-                    router.complete_stream_bounded(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer).await
-                } else if let Some(route) = selected_route { router.complete_stream_for_entry(&request, &route, stream_tx).await }
+                    router.complete_stream_bounded(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer).await.map(|response| (response, false))
+                } else if let Some(route) = selected_route { router.complete_stream_for_entry(&request, &route, stream_tx).await.map(|response| (response, false)) }
                 else { router.complete_stream_with_candle_prompt(&request, stream_tx, startup, candle_prompt).await }
             }));
             let mut accumulated = String::new();
@@ -3116,7 +3218,8 @@ pub(crate) async fn run_message_via_llm(
                 break;
             } else {
                 match tokio::time::timeout(remaining, &mut stream_join).await {
-                    Ok(Ok(Ok(resp))) => {
+                    Ok(Ok(Ok((resp, sent_candle_prefix)))) => {
+                        used_candle_prefix = sent_candle_prefix;
                         if let Some(goal)=goal_tracker.as_mut() {
                             let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(resp.text.len() as u64));
                             goal.state.tokens_used=goal.state.tokens_used.saturating_add(used);
@@ -3410,7 +3513,13 @@ pub(crate) async fn run_message_via_llm(
                 let retry = chat_protocol_repairs <= 2;
                 run_outcome.checks.push(serde_json::json!({"kind":"chat_tool_protocol","status":if retry {"retried"}else{"failed"},"attempt":chat_protocol_repairs,"operations_executed_this_round":0}));
                 if retry {
-                    current_prompt = format!("{delivered_prompt}\n[Tool protocol repair — no operation executed this round]\nYour response was an unexecuted tool proposal, not an answer. Use the advertised native functions, or a line starting TOOL: <name> <arguments>. Do not use tool_use JSON or <|tool_call_start|> markers. Preserve the original request and completed results; do not repeat completed operations. After the actual tool result, answer the user with the obtained facts.\n");
+                    legacy_protocol_repair =
+                        !used_candle_prefix && !current_prompt.starts_with(CHAT_PROTOCOL_REPAIR);
+                    current_prompt = chat_protocol_repair_prompt(
+                        &current_prompt,
+                        &delivered_prompt,
+                        used_candle_prefix,
+                    );
                     continue;
                 }
                 run_outcome.termination = TerminationReason::ProviderError;
@@ -3602,6 +3711,7 @@ pub(crate) async fn run_message_via_llm(
                 user_message,
                 response_plain
             );
+                legacy_protocol_repair = false;
                 continue;
             }
 
@@ -5555,6 +5665,9 @@ pub(crate) async fn run_message_via_llm(
                     "Read-only source results are in the auxiliary context. Reuse unchanged input facts. Read a different source or range only if it is still needed. Before editing an existing file, obtain its current exact content if it is absent from context.".to_owned()
                 } else { results_blob };
                 // Re-inject the user's request so the model always knows what to answer (avoids treating another demand or losing context).
+                // The next prompt is reconstructed from recorded tool results
+                // and the user request, not the previous wire envelope.
+                legacy_protocol_repair = false;
                 current_prompt = if code_studio_disk_task || durable_tool_task {
                     String::new()
                 } else if round_had_ask_user {
@@ -5957,6 +6070,7 @@ pub(crate) async fn run_message_via_llm(
                     current_prompt = format!(
                         "{guardrail_reminder_block}{write_reminder}{web_search_reminder}{web_search_followup_reminder}{transport_reminder}{geolocation_distance_reminder}{plugin_catalog_reminder}{social_feed_reminder}{device_camera_reminder}{image_generation_reminder}{github_vault_reminder}{code_dev_sandbox_reminder}{user_prefix}User:\n{user_message}"
                     );
+                    legacy_protocol_repair = false;
                     round = 0;
                     continue;
                 }
