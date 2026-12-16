@@ -869,12 +869,16 @@ impl LLMRouter {
         chunk_tx: std::sync::mpsc::Sender<String>,
         startup: std::time::Duration,
     ) -> Result<CompletionResponse, String> {
-        self.complete_stream_with_candle_prompt(request, chunk_tx, startup, None).await
+        self.complete_stream_with_candle_prompt(request, chunk_tx, startup, None)
+            .await
+            .map(|(response, _)| response)
     }
 
     /// The optional prompt is an alternate layout of the same tool context
     /// and user text. It is considered only for the already resolved CPU
     /// Candle stream. Explicit routes and other providers use the legacy text.
+    /// The boolean records the layout actually sent, including a retry on the
+    /// same resolved route, without carrying the rendered prompt out of the router.
     #[doc(hidden)]
     pub async fn complete_stream_with_candle_prompt(
         &self,
@@ -882,7 +886,7 @@ impl LLMRouter {
         chunk_tx: std::sync::mpsc::Sender<String>,
         startup: std::time::Duration,
         candle_prompt: Option<String>,
-    ) -> Result<CompletionResponse, String> {
+    ) -> Result<(CompletionResponse, bool), String> {
         let preferred = request
             .preferred_task_type
             .as_deref()
@@ -942,7 +946,7 @@ impl LLMRouter {
         let candle_request = candle_prompt.and_then(|prompt| {
             use akasha_embedded_llm::{config, EmbeddedLlm};
 
-            if !cpu_candle_prefix_route(&task_config, self.free_mode_enabled()) {
+            if prompt == request.prompt || !cpu_candle_prefix_route(&task_config, self.free_mode_enabled()) {
                 return None;
             }
             let is_candle = EmbeddedLlm::active_backend().map_or_else(
@@ -960,6 +964,10 @@ impl LLMRouter {
         let request = candle_request.as_ref().unwrap_or(request);
         #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
         let _ = candle_prompt;
+        #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
+        let used_candle_prefix = candle_request.is_some();
+        #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
+        let used_candle_prefix = false;
         let primary_entry = task_config.primary.as_ref();
         if let Some(entry) = primary_entry {
             if let Some(provider) = resolve(entry.provider.as_str()) {
@@ -999,7 +1007,7 @@ impl LLMRouter {
                             // Await the bridge so all queued chunks are forwarded before returning.
                             let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
-                            return Ok(resp);
+                            return Ok((resp, used_candle_prefix));
                         }
                         Err(e) => {
                             let detail = e.to_string();
@@ -1056,7 +1064,7 @@ impl LLMRouter {
                             if !any_chunk_sent.load(std::sync::atomic::Ordering::Relaxed) {
                                 let _ = chunk_tx_fallback.send(response.text.clone());
                             }
-                            return Ok(response);
+                            return Ok((response, used_candle_prefix));
                         }
                     }
                 }
@@ -1066,7 +1074,7 @@ impl LLMRouter {
         // Primary does not support streaming: complete then send full text once
         let response = self.complete(legacy_request).await?;
         let _ = chunk_tx.send(response.text.clone());
-        Ok(response)
+        Ok((response, false))
     }
 }
 
@@ -1143,9 +1151,10 @@ mod tests {
         config.task_types.get_mut("conversation").unwrap().fallback.clear();
         router.reload_routing_config(config);
         let (tx, rx) = std::sync::mpsc::channel();
-        let reply = router.complete_stream_with_candle_prompt(
+        let (reply, used_candle_prefix) = router.complete_stream_with_candle_prompt(
             &request, tx, Duration::ZERO, Some("[tool context]\n\nUser:\nExact_42".into()),
         ).await.unwrap();
+        assert!(!used_candle_prefix);
         assert_eq!(reply.provider_used.as_deref(), Some("mock_other"));
         assert_eq!(reply.text, request.prompt);
         assert_eq!(rx.recv().unwrap(), request.prompt);
