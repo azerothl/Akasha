@@ -128,7 +128,7 @@ if ($isCudaBuild) {
     Write-Host "  Commande : & '$akashaExe' config models embedded-download" -ForegroundColor Cyan
 } else {
     Write-Host ""
-    Write-Host "Build CPU (Candle) : utilisable immediatement ; le premier appel peut etre lent (1-3 min)." -ForegroundColor Cyan
+    Write-Host "CPU (Candle) : le premier message necessite Internet pour telecharger Qwen3 et ses fichiers (~400 Mo), sauf si le cache Hugging Face est deja complet." -ForegroundColor Cyan
 }
 
 $doDownload = $false

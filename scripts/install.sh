@@ -61,7 +61,7 @@ export PATH="$INSTALL_DIR:$PATH"
 akasha init --defaults || true
 
 echo ""
-echo "Build CPU (Candle) par defaut sur ce zip ; premier appel potentiellement lent (1-3 min)."
+echo "CPU (Candle) : le premier message necessite Internet pour telecharger Qwen3 et ses fichiers (~400 Mo), sauf si le cache Hugging Face est deja complet."
 if [[ "$DOWNLOAD_EMBEDDED" == true ]]; then
     echo "Telechargement du modele embarque..."
     akasha config models embedded-download || echo "embedded-download a echoue — relancez manuellement ou via l'assistant UI."
