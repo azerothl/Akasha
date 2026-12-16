@@ -69,6 +69,70 @@ pub(crate) fn is_embedded_probe_request(raw: &[u8]) -> bool {
         == Some(crate::embedded_first_message::PATH.as_bytes())
 }
 
+// Only a possible native probe is allowed to read beyond the daemon's
+// original first read. Bytes consumed while identifying another route stay
+// in the original buffer, including any body prefix already delivered.
+pub(crate) async fn receive_embedded_probe(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    raw: &mut Vec<u8>,
+    wait: std::time::Duration,
+) -> Result<bool, String> {
+    use tokio::io::AsyncReadExt;
+    const MAX_HEADERS: usize = 8192;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let identified = is_embedded_probe_request(raw);
+        let prefix = !raw.is_empty()
+            && (b"POST ".starts_with(raw)
+                || raw
+                    .strip_prefix(b"POST ")
+                    .is_some_and(|target| {
+                        crate::embedded_first_message::PATH.as_bytes().starts_with(target)
+                    }));
+        if !identified && !prefix {
+            return Ok(false);
+        }
+        let invalid = || json_response(
+            "400 Bad Request",
+            r#"{"error":"embedded_probe_invalid_framing"}"#,
+        );
+        if raw.len() > MAX_HEADERS {
+            return Err(invalid());
+        }
+        if raw.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            return match embedded_probe_reject_framing(raw) {
+                Some(response) => Err(response),
+                None => Ok(true),
+            };
+        }
+        if raw.len() == MAX_HEADERS {
+            return Err(invalid());
+        }
+        let mut chunk = [0; 1024];
+        // The exact path without its delimiter can still be the start of
+        // another path. Probe one byte at a time until the path is definite,
+        // never consuming the rest of another request's headers or body.
+        let target_ended = raw
+            .split(|byte| *byte == b'\n')
+            .next()
+            .and_then(|line| line.splitn(2, |byte| *byte == b' ').nth(1))
+            .is_some_and(|target| target.contains(&b' ') || target.contains(&b'?'));
+        let count = if identified && target_ended {
+            chunk.len().min(MAX_HEADERS - raw.len())
+        } else {
+            1
+        };
+        match tokio::time::timeout_at(deadline, reader.read(&mut chunk[..count])).await {
+            Ok(Ok(0) | Err(_)) => return Err(invalid()),
+            Ok(Ok(read)) => raw.extend_from_slice(&chunk[..read]),
+            Err(_) => return Err(json_response(
+                "408 Request Timeout",
+                r#"{"error":"embedded_probe_incomplete_headers"}"#,
+            )),
+        }
+    }
+}
+
 fn probe_host_is_loopback(host: &str) -> bool {
     let (host, port) = if let Some(ipv6) = host.strip_prefix("[::1]") {
         ("[::1]", if ipv6.is_empty() { None } else {
@@ -214,6 +278,106 @@ mod tests {
             headers.insert("origin".into(), origin.into());
             assert!(csrf_reject_response("POST", path, &headers).is_some());
         }
+    }
+
+    async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        (client.unwrap(), accepted.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn embedded_probe_accepts_a_native_request_split_in_target_or_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = crate::embedded_first_message::PATH;
+        let request = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n");
+        for cut in [1, 13, request.len() - 3] {
+            let (mut client, mut server) = pair().await;
+            client.write_all(&request.as_bytes()[..cut]).await.unwrap();
+            let mut initial = vec![0; cut];
+            server.read_exact(&mut initial).await.unwrap();
+            let (result, write) = tokio::join!(
+                receive_embedded_probe(&mut server, &mut initial, std::time::Duration::from_secs(2)),
+                client.write_all(&request.as_bytes()[cut..])
+            );
+            write.unwrap();
+            assert!(result.unwrap(), "fragment at byte {cut}");
+            assert_eq!(initial, request.as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_probe_does_not_dispatch_incomplete_disconnected_or_invalid_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = crate::embedded_first_message::PATH;
+        for (tail, expected) in [(None, "408"), (Some(""), "400"), (Some("Origin: http://localhost\r\n\r\n"), "403")] {
+            let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+            let (mut client, mut server) = pair().await;
+            client.write_all(head.as_bytes()).await.unwrap();
+            let mut initial = vec![0; head.len()];
+            server.read_exact(&mut initial).await.unwrap();
+            if let Some(tail) = tail {
+                client.write_all(tail.as_bytes()).await.unwrap();
+                client.shutdown().await.unwrap();
+            }
+            let result = receive_embedded_probe(&mut server, &mut initial, std::time::Duration::from_millis(100)).await;
+            // An error is handled before normal parsing/dispatch.
+            assert!(result.unwrap_err().starts_with(&format!("HTTP/1.1 {expected}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_probe_header_limit_and_other_route_body_are_preserved() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, mut server) = pair().await;
+        let wait = std::time::Duration::from_secs(2);
+        let mut oversized = format!("POST {} HTTP/1.1\r\n", crate::embedded_first_message::PATH).into_bytes();
+        oversized.resize(8192, b'x');
+        assert!(receive_embedded_probe(&mut server, &mut oversized, wait).await.is_err());
+
+        let regular = b"POST /api/message HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+        client.write_all(&regular[..10]).await.unwrap();
+        let mut prefix = vec![0; 10];
+        server.read_exact(&mut prefix).await.unwrap();
+        client.write_all(&regular[10..]).await.unwrap();
+        client.shutdown().await.unwrap();
+        assert!(!receive_embedded_probe(&mut server, &mut prefix, wait).await.unwrap());
+        assert_eq!(prefix, b"POST /api/m");
+        server.read_to_end(&mut prefix).await.unwrap();
+        assert_eq!(prefix, regular);
+        let (method, path, body, _) = crate::api_http::parse_request(&prefix);
+        assert_eq!((method.as_str(), path.as_str(), body.as_deref()), ("POST", "/api/message", Some(b"{}".as_slice())));
+    }
+
+    #[tokio::test]
+    async fn similar_target_does_not_consume_normal_headers_or_body() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, mut server) = pair().await;
+        let mut initial = format!("POST {}", crate::embedded_first_message::PATH).into_bytes();
+        let before = initial.len();
+        client.write_all(b"-other HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+        assert!(!receive_embedded_probe(&mut server, &mut initial, std::time::Duration::from_secs(2)).await.unwrap());
+        assert_eq!(&initial[before..], b"-");
+    }
+
+    #[tokio::test]
+    async fn embedded_probe_read_error_is_a_refusal() {
+        struct ReadError;
+        impl tokio::io::AsyncRead for ReadError {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        let mut initial = format!("POST {} HTTP/1.1\r\nHost: localhost\r\n", crate::embedded_first_message::PATH).into_bytes();
+        let error = receive_embedded_probe(&mut ReadError, &mut initial, std::time::Duration::from_secs(2)).await.unwrap_err();
+        assert!(error.starts_with("HTTP/1.1 400 "));
     }
 
     #[test]
