@@ -2,6 +2,7 @@
 
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 mod startup_probe;
+mod embedded_first_message;
 mod brain_review;
 mod create_image;
 mod create_image_core;
@@ -715,66 +716,29 @@ async fn set_embedded_runtime(
     Ok(json)
 }
 
-/// POST /api/message with akasha_embedded for onboarding wizard first-message test.
+/// Run only the daemon's dedicated local model probe. Never fall back to chat.
 #[tauri::command]
-async fn wizard_test_embedded_message(port: Option<u16>) -> Result<serde_json::Value, String> {
-    let port = port.unwrap_or_else(default_daemon_port);
-    let base = daemon_base_url(port);
-    let url = format!("{}/api/message", base);
-    let client = http_client();
-    let prompt = "Bonjour — réponds en une phrase pour confirmer que le modèle embarqué fonctionne.";
-    let body = serde_json::json!({
-        "message": prompt,
-        "provider": "akasha_embedded",
-        "max_tokens": 64
-    });
-    let resp = client
-        .post(&url)
-        .json(&body)
+async fn wizard_test_embedded_message(port: Option<u16>) -> Result<String, String> {
+    let base = daemon_base_url(port.unwrap_or_else(default_daemon_port));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(315))
+        .build()
+        .map_err(|_| "embedded_unverified")?;
+    let response = client
+        .post(format!("{base}/api/router/embedded/first-message"))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("{}", resp.status()));
-    }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let task_id = json
-        .get("task_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if task_id.is_empty() {
-        return Ok(serde_json::json!({ "ok": true, "reply": "Message accepted." }));
-    }
-    let task_url = format!("{}/api/tasks/{}", base, task_id);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-    loop {
-        if std::time::Instant::now() > deadline {
-            return Err("timeout".to_string());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let poll = client.get(&task_url).send().await.map_err(|e| e.to_string())?;
-        if !poll.status().is_success() {
-            continue;
-        }
-        let task_json: serde_json::Value = poll.json().await.map_err(|e| e.to_string())?;
-        let status = task_json.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if status == "completed" || status == "done" {
-            let reply = task_json
-                .get("result")
-                .or(task_json.get("reply"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("OK");
-            return Ok(serde_json::json!({ "ok": true, "reply": reply }));
-        }
-        if status == "failed" {
-            let err = task_json
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("task failed");
-            return Err(err.to_string());
-        }
-    }
+        .map_err(|error| {
+            if error.is_timeout() { "embedded_timeout" } else { "embedded_unavailable" }
+        })?;
+    let ok = response.status().is_success();
+    let result = response
+        .json()
+        .await
+        .map_err(|_| "embedded_unverified")?;
+    embedded_first_message::verified_reply(ok, &result).map(str::to_owned).map_err(str::to_owned)
 }
 
 /// GET /api/doctor — health checks (for slash /doctor).

@@ -1548,6 +1548,15 @@ impl Daemon {
                                     };
                                     let (method, path, body, headers) = parse_request(&full_buf);
                                     let (path_only, _) = crate::api_security::split_path_query(&path);
+                                    if path_only == crate::embedded_first_message::PATH
+                                        && !stream.peer_addr().is_ok_and(|peer| peer.ip().is_loopback())
+                                    {
+                                        let response = crate::api_http::json_response(
+                                            "403 Forbidden", r#"{"error":"loopback_required"}"#,
+                                        );
+                                        let _ = stream.write_all(response.as_bytes()).await;
+                                        return;
+                                    }
                                     if method == "GET" && path_only == "/api/events" {
                                         if let Some(response)=crate::api_security::csrf_reject_response(&method,&path,&headers) {let _=stream.write_all(response.as_bytes()).await;return;}
 

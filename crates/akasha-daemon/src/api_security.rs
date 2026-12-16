@@ -73,7 +73,12 @@ pub fn csrf_reject_response(
     // apply to them as well as mutations (including opaque sandbox origins).
     let delivery_read = method == "GET" && (path.starts_with("/api/studio/projects/") && path.contains("/delivery/") || path=="/api/tasks" || path.starts_with("/api/tasks/") || path=="/api/pending-human-input" || path=="/api/permissions/queue" || path.starts_with("/api/permissions/queue/") || path=="/api/events" || path.starts_with("/api/events/"));
     let composio = path == "/api/mcp/composio" || path.starts_with("/api/mcp/composio/");
-    if composio && headers.get("host").is_some_and(|host| {
+    let embedded_probe = path == crate::embedded_first_message::PATH;
+    if embedded_probe && headers.get("origin").is_some_and(|origin| origin.trim() == "null") {
+        return Some(json_response("403 Forbidden", r#"{"error":"origin_not_allowed"}"#));
+    }
+
+    if (composio || embedded_probe) && headers.get("host").is_some_and(|host| {
         host.contains(['/', '@', '?', '#']) || !origin_is_local(&format!("http://{host}"))
     }) {
         return Some(json_response("403 Forbidden", r#"{"error":"host_not_allowed"}"#));
@@ -104,6 +109,18 @@ pub fn csrf_reject_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_probe_rejects_foreign_host_and_browser_origin() {
+        let path = crate::embedded_first_message::PATH;
+        for origin in ["null", "https://external.example"] {
+            assert!(csrf_reject_response("POST", path, &header_map_origin(origin)).is_some());
+        }
+        let headers = HashMap::from([("host".into(), "foreign.example".into())]);
+        assert!(csrf_reject_response("POST", path, &headers).is_some());
+        let headers = HashMap::from([("host".into(), "127.0.0.1:3876".into())]);
+        assert!(csrf_reject_response("POST", path, &headers).is_none());
+    }
 
     #[test]
     fn composio_rejects_foreign_hosts_and_opaque_origins() {

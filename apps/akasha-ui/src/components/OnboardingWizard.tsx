@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useFocusScope } from "../hooks/useFocusScope";
 import { ConsumerOnboardingWizard } from "./ConsumerOnboardingWizard";
 import type { PrivacyFetch } from "./RemotePrivacy";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { E2E_WEB, e2eDaemonGetJson } from "../e2eDaemon";
 
 const WIZARD_DONE_KEY = "akasha_setup_wizard_done";
@@ -126,6 +126,7 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
   const [calibrateProgress, setCalibrateProgress] = useState<CalibrateProgress | null>(null);
   const [firstMessageResult, setFirstMessageResult] = useState<string | null>(null);
   const [firstMessageError, setFirstMessageError] = useState<string | null>(null);
+  const canTestFirstMessage = !E2E_WEB && isTauri();
 
   const steps = [
     t("onboarding.step.welcome"),
@@ -244,25 +245,26 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
   }, [loadEmbedded]);
 
   const runFirstMessageTest = useCallback(async () => {
+    if (!canTestFirstMessage) return;
     setBusy(true);
     setFirstMessageError(null);
     setFirstMessageResult(null);
     try {
-      const res = await invoke<{ ok?: boolean; reply?: string }>("wizard_test_embedded_message", {
-        port: DAEMON_PORT,
-      });
-      setFirstMessageResult(res.reply ?? t("onboarding.firstMessage.ok"));
+      const reply = await invoke<string>("wizard_test_embedded_message", { port: DAEMON_PORT });
+      if (typeof reply !== "string" || !reply.trim()) throw new Error("embedded_unverified");
+      setFirstMessageResult(reply);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (msg.includes("timeout")) {
-        setFirstMessageError(t("onboarding.firstMessage.timeout"));
-      } else {
-        setFirstMessageError(msg);
-      }
+      const code = e instanceof Error ? e.message : String(e);
+      const messageKey =
+        code === "embedded_timeout" ? "onboarding.firstMessage.timeout"
+          : code === "embedded_busy" ? "onboarding.firstMessage.busy"
+          : code === "embedded_unavailable" ? "onboarding.firstMessage.unavailable"
+          : "onboarding.firstMessage.unverified";
+      setFirstMessageError(t(messageKey));
     } finally {
       setBusy(false);
     }
-  }, [t]);
+  }, [canTestFirstMessage, t]);
 
   const saveProfile = useCallback(async () => {
     if (!howToCall.trim()) return;
@@ -437,7 +439,8 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
           <>
             <p>{t("onboarding.firstMessage.hint")}</p>
             <p className="onboarding-loading-hint">{t("onboarding.embedded.loadingHint")}</p>
-            <button type="button" className="btn-primary" disabled={busy || !daemonOk} onClick={() => void runFirstMessageTest()}>
+            {!canTestFirstMessage && <p>{t("onboarding.firstMessage.desktopOnly")}</p>}
+            <button type="button" className="btn-primary" disabled={busy || !daemonOk || !canTestFirstMessage} onClick={() => void runFirstMessageTest()}>
               {busy ? t("onboarding.firstMessage.running") : t("onboarding.firstMessage.run")}
             </button>
             {firstMessageResult ? (
