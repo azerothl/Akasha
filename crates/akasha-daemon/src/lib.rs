@@ -9,6 +9,7 @@ pub mod permissions_center;
 pub mod privacy;
 pub mod profile_backup;
 pub mod model_qualification;
+mod embedded_first_message;
 pub mod document_worker;
 pub mod document_import;
 pub mod document_api;

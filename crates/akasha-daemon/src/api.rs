@@ -4938,6 +4938,13 @@ pub async fn handle_api(
     if let Some(response)=crate::consumer_surface::reject(method,path.split('?').next().unwrap_or(path)){return response;}
 
     let (path_only, query_str) = crate::api_security::split_path_query(path);
+    if method == "POST" && path_only == crate::embedded_first_message::PATH {
+        if path.contains('?') || body.as_ref().is_some_and(|body| !body.is_empty()) {
+            return json_response("400 Bad Request", r#"{"error":"embedded_probe_takes_no_input"}"#);
+        }
+        // This synthetic diagnostic must not dispatch chat or lifecycle hooks.
+        return crate::embedded_first_message::handle(llm_router).await;
+    }
     if method=="GET"&&path_only=="/api/consumer/demo" {return json_response("200 OK",&crate::consumer_demo::files().to_string());}
     if let Some(response)=crate::consumer_pilot::route(method,path_only,body.as_deref(),data_dir){return response;}
     if let Some(response)=crate::consumer_services::route(method,path_only,body.as_deref(),data_dir){return response;}
