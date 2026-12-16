@@ -301,13 +301,13 @@ fn candle_chat_turn_alternate(
 
 const CHAT_PROTOCOL_REPAIR: &str = "[Tool protocol repair — no operation executed this round]\nYour response was an unexecuted tool proposal, not an answer. Use the advertised native functions, or a line starting TOOL: <name> <arguments>. Do not use tool_use JSON or <|tool_call_start|> markers. Preserve the original request and completed results; do not repeat completed operations. After the actual tool result, answer the user with the obtained facts.\n";
 
-fn chat_protocol_repair_prompt(current: &str, delivered: &str, used_candle_prefix: bool) -> String {
+fn chat_protocol_repair_prompt(current: &str, delivered: &str, canonical_candle_turn: bool) -> String {
     if current.starts_with(CHAT_PROTOCOL_REPAIR) {
         // A previous Candle repair already marked this canonical prompt.
         // Retrying after a route change must not copy its wire formatting back.
         return current.to_owned();
     }
-    if used_candle_prefix {
+    if canonical_candle_turn {
         // Use the unrendered prompt, not the legacy wire representation. The
         // next route will attach its own tool guidance and resume overlay once.
         return format!("{CHAT_PROTOCOL_REPAIR}\n{current}");
@@ -442,6 +442,29 @@ mod chat_turn_prompt_tests {
             super::chat_protocol_repair_prompt(current, &legacy, false),
             format!("{legacy}\n{}", super::CHAT_PROTOCOL_REPAIR),
         );
+    }
+
+    #[test]
+    fn equal_small_talk_layout_still_has_a_reachable_canonical_repair() {
+        let raw_user = "Bonjour";
+        let user = "User:\nBonjour";
+        let resume = "[Resumed execution]\n";
+        // Small talk has an empty catalogue/transport and no native paths.
+        let legacy = chat_turn_prompt(resume, user, Some(""), true, "", false);
+        let alternate = super::candle_chat_turn_alternate(resume, user, Some(""), true, "", false).unwrap();
+        assert_eq!(legacy, alternate);
+
+        // A short unfinished claim can escape the small-talk off-topic guard
+        // while taking the ordinary protocol-repair branch (no tools ran).
+        let response = "I will check.";
+        assert!(!crate::api::response_looks_off_topic_for_small_talk(response));
+        assert!(crate::api_tool_parser::parse_tool_calls(response).is_empty());
+        assert!(crate::chat_contract::unfinished_action_promise(raw_user, response));
+        let repaired = super::chat_protocol_repair_prompt(user, &legacy, true);
+        let second = chat_turn_prompt(resume, &repaired, Some(""), true, "", true);
+        assert_eq!(second.lines().last(), Some(raw_user));
+        assert_eq!(second.matches("[Resumed execution]").count(), 1);
+        assert_eq!(second.matches("[Tool protocol repair").count(), 1);
     }
 
     #[test]
@@ -2951,7 +2974,7 @@ pub(crate) async fn run_message_via_llm(
                     break 'tool_rounds;
                 }
             }
-            let mut used_candle_prefix = false;
+            let mut canonical_candle_turn = false;
             let response = if literal_file_call.is_some() {
                 String::new()
             } else {
@@ -3218,8 +3241,8 @@ pub(crate) async fn run_message_via_llm(
                 break;
             } else {
                 match tokio::time::timeout(remaining, &mut stream_join).await {
-                    Ok(Ok(Ok((resp, sent_candle_prefix)))) => {
-                        used_candle_prefix = sent_candle_prefix;
+                    Ok(Ok(Ok((resp, sent_canonical_candle_turn)))) => {
+                        canonical_candle_turn = sent_canonical_candle_turn;
                         if let Some(goal)=goal_tracker.as_mut() {
                             let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(resp.text.len() as u64));
                             goal.state.tokens_used=goal.state.tokens_used.saturating_add(used);
@@ -3514,11 +3537,11 @@ pub(crate) async fn run_message_via_llm(
                 run_outcome.checks.push(serde_json::json!({"kind":"chat_tool_protocol","status":if retry {"retried"}else{"failed"},"attempt":chat_protocol_repairs,"operations_executed_this_round":0}));
                 if retry {
                     legacy_protocol_repair =
-                        !used_candle_prefix && !current_prompt.starts_with(CHAT_PROTOCOL_REPAIR);
+                        !canonical_candle_turn && !current_prompt.starts_with(CHAT_PROTOCOL_REPAIR);
                     current_prompt = chat_protocol_repair_prompt(
                         &current_prompt,
                         &delivered_prompt,
-                        used_candle_prefix,
+                        canonical_candle_turn,
                     );
                     continue;
                 }
