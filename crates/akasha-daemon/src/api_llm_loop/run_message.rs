@@ -259,17 +259,27 @@ fn compact_tool_hint(
 
 /// A missing catalogue is an explicit text-only turn. An empty string, by
 /// contrast, may mean the active tools were already described in the system.
+fn tool_transport_for_turn(stable_chat: bool) -> &'static str {
+    if stable_chat { "" } else { TOOL_TRANSPORT }
+}
+
 fn chat_turn_prompt(
     resume: &str,
     current: &str,
     catalogue: Option<&str>,
     stable_chat: bool,
     windows_paths: &str,
+    tools_before_user: bool,
 ) -> String {
     let Some(hint) = catalogue else {
         return format!("{resume}{current}");
     };
-    let transport = if stable_chat { "" } else { TOOL_TRANSPORT };
+    let transport = tool_transport_for_turn(stable_chat);
+    if tools_before_user && !(hint.is_empty() && transport.is_empty() && windows_paths.is_empty()) {
+        // Keep runtime tool context separate from the current user request.
+        // On resume, the saved state heading still immediately precedes current.
+        return format!("{hint}{transport}{windows_paths}\n\n{resume}{current}");
+    }
     format!("{resume}{current}{hint}{transport}{windows_paths}")
 }
 
@@ -293,7 +303,7 @@ mod chat_turn_prompt_tests {
         let hint = compact_tool_hint(&policy, role, false);
         assert_eq!(hint.as_deref(), Some(""));
         assert_eq!(
-            chat_turn_prompt("", "q", hint.as_deref(), false, "paths"),
+            chat_turn_prompt("", "q", hint.as_deref(), false, "paths", false),
             format!("q{TOOL_TRANSPORT}paths")
         );
 
@@ -314,20 +324,54 @@ mod chat_turn_prompt_tests {
         let request = "User:\nReturn only the next line:\nÉté_42";
         let hint = embedded_tools_instruction_hint(Some(&[]));
         for stable_chat in [false, true] {
-            let prompt = chat_turn_prompt("history\n", request, hint.as_deref(), stable_chat, "path");
+            let prompt = chat_turn_prompt("history\n", request, hint.as_deref(), stable_chat, "path", false);
             assert_eq!(prompt, format!("history\n{request}"));
         }
+    }
+
+    #[test]
+    fn candle_keeps_the_exact_user_line_last_with_stock_and_scoped_tools() {
+        let resume = "[Resumed execution]\n[Saved execution state]\n";
+        let request = "User:\nReturn only the text on the next line, no explanation:\nÉté_42";
+        let paths = "Windows path for tool argument: \"C:/example.txt\"\n";
+        for names in [None, Some(&["read_file".into(), "grep_content".into()][..])] {
+            let hint = embedded_tools_instruction_hint(names).unwrap();
+            for stable_chat in [false, true] {
+                for resume in ["", resume] {
+                    let output = chat_turn_prompt(resume, request, Some(&hint), stable_chat, paths, true);
+                    let transport = super::tool_transport_for_turn(stable_chat);
+                    assert_eq!(output, format!("{hint}{transport}{paths}\n\n{resume}{request}"));
+                    assert_eq!(output.lines().last(), Some("Été_42"));
+                    assert!(output.contains("Format : une seule ligne TOOL:"));
+                    if names.is_some() {
+                        assert!(output.contains("read_file, grep_content."));
+                        assert!(!output.contains("run_command"));
+                        assert!(!output.contains("write_file"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn candle_preserves_text_only_and_already_announced_tool_transports() {
+        let resume = "[Saved execution state]\n";
+        let user = "User:\nExact_42";
+        assert_eq!(chat_turn_prompt(resume, user, None, false, "ignored", true), format!("{resume}{user}"));
+        assert_eq!(chat_turn_prompt(resume, user, Some(""), true, "", true), format!("{resume}{user}"));
+        assert_eq!(chat_turn_prompt(resume, user, Some(""), false, "", true),
+            format!("{TOOL_TRANSPORT}\n\n{resume}{user}"));
     }
 
     #[test]
     fn enabled_tool_transport_stays_in_its_original_location() {
         let hint = embedded_tools_instruction_hint(Some(&["read_file".into()])).unwrap();
         for stable_chat in [false, true] {
-            let prompt = chat_turn_prompt("r", "q", Some(&hint), stable_chat, "paths");
+            let prompt = chat_turn_prompt("r", "q", Some(&hint), stable_chat, "paths", false);
             let transport = if stable_chat { "" } else { TOOL_TRANSPORT };
             assert_eq!(prompt, format!("rq{hint}{transport}paths"));
         }
-        assert_eq!(chat_turn_prompt("", "q", Some(""), false, ""), format!("q{TOOL_TRANSPORT}"));
+        assert_eq!(chat_turn_prompt("", "q", Some(""), false, "", false), format!("q{TOOL_TRANSPORT}"));
     }
 }
 
@@ -2676,6 +2720,20 @@ pub(crate) async fn run_message_via_llm(
                     names.extend(crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && !crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name));
                 }
             }
+            let catalogue = if code_studio_disk_task || compact_text_only {
+                None
+            } else if direct_catalogue_expanded {
+                Some("")
+            } else {
+                Some(tool_instruction.as_str())
+            };
+            let windows_paths = if catalogue.is_some() && native_tools.is_some() {
+                windows_tool_path_hints(&task_scope)
+            } else {
+                String::new()
+            };
+            let check_candle_prefix = embedded_compact && compact_is_embedded_provider
+                && !durable_tool_task && selected_model_route.is_none() && catalogue.is_some();
             let mut request = CompletionRequest {
                 require_tool: compiler_repair.is_some() || foundation_boundary.is_some() || inspection_focus || code_studio_disk_task && (build_missing_target.is_some() || goal_tracker.is_some() || (run_outcome.requires_file_effect() && !run_outcome.confirmed_file_mutation())
                     || (!explicit_file_goals.is_empty() && super::studio_completion::requires_tool_retry(&current_prompt,&run_outcome.checks)))
@@ -2685,23 +2743,14 @@ pub(crate) async fn run_message_via_llm(
                 conversation: if code_studio_disk_task { Some(conversation.clone()) }
                     else if durable_tool_task { Some(auxiliary_context.iter().chain(conversation.iter()).cloned().collect()) }
                     else if auxiliary_context.is_empty() { None } else { Some(auxiliary_context.clone()) },
-                // Local engines may serialize the entire turn as one user message.
-                // Keep the actual request last, not an instruction about absent tools.
-                prompt: if code_studio_disk_task {
-                    format!("{}{}", resume_overlay, current_prompt)
-                } else {
-                    let catalogue = if compact_text_only {
-                        None
-                    } else if direct_catalogue_expanded {
-                        Some("")
-                    } else {
-                        Some(tool_instruction.as_str())
-                    };
-                    let windows_paths = if native_tools.is_some() {
-                        windows_tool_path_hints(&task_scope)
-                    } else { String::new() };
-                    chat_turn_prompt(&resume_overlay, &current_prompt, catalogue, stable_chat_prompt, &windows_paths)
-                },
+                prompt: chat_turn_prompt(
+                    &resume_overlay,
+                    &current_prompt,
+                    catalogue,
+                    stable_chat_prompt,
+                    &windows_paths,
+                    false,
+                ),
                 max_tokens: Some(goal_tracker.as_ref().map(|goal|completion_max_tokens.min(goal.goal.max_tokens.saturating_sub(goal.state.tokens_used) as u32)).unwrap_or(completion_max_tokens)),
                 temperature: Some(completion_temperature),
                 preferred_task_type,
@@ -2758,6 +2807,24 @@ pub(crate) async fn run_message_via_llm(
                 request.system_prompt = Some("Return only the requested JSON column mapping.".into());
                 request.max_tokens = Some(512);
             }
+            // Keep the original request for every other provider and workflow.
+            // Only the router can choose the alternate text after locking in
+            // the effective stream route (including fees, fallbacks and tool checks).
+            #[cfg(all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda")))]
+            let candle_prompt = (check_candle_prefix && !file_json_generation && mapping.is_none())
+                .then(|| chat_turn_prompt(
+                    &resume_overlay,
+                    &current_prompt,
+                    catalogue,
+                    stable_chat_prompt,
+                    &windows_paths,
+                    true,
+                ));
+            #[cfg(any(not(feature = "embedded"), feature = "embedded-llama-cpp", feature = "embedded-cuda"))]
+            let candle_prompt = {
+                let _ = check_candle_prefix;
+                None
+            };
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
             let literal_file_call = if scope_unchanged {
@@ -2861,7 +2928,7 @@ pub(crate) async fn run_message_via_llm(
                 if code_studio_disk_task {
                     router.complete_stream_bounded(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer).await
                 } else if let Some(route) = selected_route { router.complete_stream_for_entry(&request, &route, stream_tx).await }
-                else { router.complete_stream_with_startup(&request, stream_tx, startup).await }
+                else { router.complete_stream_with_candle_prompt(&request, stream_tx, startup, candle_prompt).await }
             }));
             let mut accumulated = String::new();
             let mut visible_stream_bytes = 0usize;
