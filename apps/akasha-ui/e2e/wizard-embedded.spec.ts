@@ -70,6 +70,42 @@ test.describe("Onboarding wizard (embedded)", () => {
     });
   });
 
+  test("Candle first-use help and navigation fit small desktop windows", async ({ page }) => {
+    await page.route("**/api/router/embedded-status", (route) =>
+      route.fulfill({ json: {
+        backend: "candle", device: "cpu", embedded_loaded: false, ready_for_chat: true,
+        compiled_backends: ["candle", "baguettotron"],
+        hint: "Embedded model will load on first use (Candle CPU: first call may take 1–3 min)",
+      } }),
+    );
+    await page.route("**/api/router/embedded/models", (route) =>
+      route.fulfill({ json: {
+        models: [{ id: "qwen3.5-0.8b-q4", label: "Qwen3.5 0.8B Instruct — local model (GGUF Q4_K_M)" }],
+      } }),
+    );
+    await page.goto("/");
+    const dialog = page.getByRole("dialog");
+    const next = dialog.getByRole("button", { name: /Next|Suivant/i });
+    await next.click();
+    await next.click();
+    await expect(dialog.getByText(/400 M[Bo]/)).toBeVisible();
+    const modal = dialog.locator(".onboarding-wizard-modal");
+    const picker = modal.getByRole("combobox");
+    await expect(picker).toBeVisible();
+    for (const [width, height] of [[640, 480], [400, 400]]) {
+      await page.setViewportSize({ width, height });
+      await expect(modal).toBeInViewport({ ratio: 1 });
+      expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      await picker.focus();
+      await page.keyboard.press("Tab"); // Back
+      await page.keyboard.press("Tab"); // Next
+      await expect(next).toBeFocused();
+      await expect(next).toBeInViewport({ ratio: 1 });
+    }
+    await page.keyboard.press("Enter");
+    await expect(picker).toHaveCount(0);
+  });
+
   test("wizard shows embedded download when GGUF missing", async ({ page }) => {
     await page.goto("/");
     await expect(page.getByRole("dialog")).toBeVisible({ timeout: 15000 });

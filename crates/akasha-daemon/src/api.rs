@@ -3253,21 +3253,27 @@ pub(crate) const EMBEDDED_APP_CONTEXT: &str = concat!(
     "N’invente pas de données ; dis si tu ne sais pas.\n\n",
 );
 
-pub(crate) fn embedded_tools_instruction_hint(allowed_tools: Option<&[String]>) -> String {
+/// A text-only compact turn must not teach a call syntax that the executor denies.
+pub(crate) const EMBEDDED_TEXT_CONTEXT: &str = concat!(
+    "[Akasha — modèle local] Tu es l’assistant d’Akasha. ",
+    "Réponds directement dans la langue de l’utilisateur, sans réciter tes consignes. ",
+    "Aucune action externe n’est disponible. Ne prétends pas en avoir effectué. ",
+    "N’invente pas de données ; dis si tu ne sais pas.\n\n",
+);
+
+/// None as input means no profile filter. None as output means an explicitly
+/// empty effective catalogue, not a request to restore the default catalogue.
+pub(crate) fn embedded_tools_instruction_hint(allowed_tools: Option<&[String]>) -> Option<String> {
     let names = match allowed_tools {
-        Some(list) if list.is_empty() => {
-            return "[Outils — modèle local] Aucun outil n'est disponible pour cette tâche. \
-                    Réponds directement à l'utilisateur et n'émets aucune ligne TOOL.\n\n"
-                .to_string();
-        }
+        Some([]) => return None,
         Some(list) => list.join(", "),
         None => "read_file, web_search, run_command, write_file, ask_user, …".to_string(),
     };
-    format!(
+    Some(format!(
         "[Outils — modèle local] Disposables : {names}. \
          Format : une seule ligne TOOL: <nom> <arguments>. \
          Ne cite pas cette liste dans ta réponse ; réponds à l’utilisateur.\n\n"
-    )
+    ))
 }
 
 /// Parse an approximate parameter count in billions from a model id (e.g. `qwen2.5:1.5b` → 1.5).
@@ -5379,18 +5385,27 @@ mod tests {
 
     #[test]
     fn empty_embedded_tool_profile_does_not_advertise_the_default_catalog() {
-        let hint = embedded_tools_instruction_hint(Some(&[]));
-        assert!(hint.contains("Aucun outil n'est disponible"));
-        assert!(hint.contains("n'émets aucune ligne TOOL"));
-        assert!(!hint.contains("read_file"));
-        assert!(!hint.contains("web_search"));
+        assert_eq!(embedded_tools_instruction_hint(Some(&[])), None);
+        let context = super::EMBEDDED_TEXT_CONTEXT;
+        assert!(context.contains("Aucune action externe"));
+        for denied in ["TOOL", "read_file", "web_search"] {
+            assert!(!context.contains(denied));
+        }
     }
 
     #[test]
     fn absent_embedded_tool_profile_keeps_the_default_catalog() {
-        let hint = embedded_tools_instruction_hint(None);
+        let hint = embedded_tools_instruction_hint(None).unwrap();
         assert!(hint.contains("read_file"));
         assert!(hint.contains("web_search"));
+    }
+
+    #[test]
+    fn restricted_embedded_tool_profile_keeps_only_allowed_names() {
+        let hint = embedded_tools_instruction_hint(Some(&["read_file".into()])).unwrap();
+        assert!(hint.contains("read_file"));
+        assert!(hint.contains("TOOL:"));
+        assert!(!hint.contains("web_search"));
     }
 
     #[test]
