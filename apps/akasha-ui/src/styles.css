@@ -1187,6 +1187,16 @@ pre,
   box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
 }
 
+.onboarding-wizard-modal:not(.consumer-onboarding-modal) {
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.onboarding-wizard-modal #wizard-model-pick {
+  max-width: 100%;
+}
+
 .human-input-modal h2 {
   margin: 0 0 1rem;
   font-size: 1.125rem;
