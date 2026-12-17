@@ -73,51 +73,80 @@ try {
 
     $before = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
     if ($before.embedded_available -ne $true -or $before.embedded_loaded -ne $false) { throw 'Expected an unloaded local model' }
-    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-    $listener.Start()
-    try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
-    $env:Q74_CDP_PORT = "$port"
-    # Use a unique synthetic browser-data folder so a prior WebView process cannot
-    # retain a different set of options. Runtime executable and channel stay stock.
-    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'isolated-webview'
-    $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
-    try {
-        $ui = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru -WindowStyle Normal
-    } finally {
-        Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
-        Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds(55)
-    $cdpReady = $false
+    # Use the Windows accessibility tree in this hosted desktop. No browser
+    # debugging flags, runtime/profile overrides, or registry changes.
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
+    $ui = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru -WindowStyle Normal
+    $uiDeadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
+        $ui.Refresh()
         if ($ui.HasExited) { throw 'Installed UI exited before rendering' }
-        $webview = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-        if ($webview) {
-            if (@($webview | Where-Object LocalAddress -NotIn @('127.0.0.1', '::1')).Count) { throw 'Unexpected CDP address' }
-            $probeJson = $null
-            try { $probeJson = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 3 } catch { }
-            $cdpReady = ($null -ne $probeJson.webSocketDebuggerUrl)
+        $window = $ui.MainWindowHandle
+        if (!$window) { Start-Sleep -Milliseconds 250 }
+    } until ($window -or [DateTime]::UtcNow -gt $uiDeadline)
+    if (!$window) { throw 'Installed UI did not create its native window' }
+    $root = [Windows.Automation.AutomationElement]::FromHandle($window)
+    if ($root.Current.ProcessId -ne $ui.Id) { throw 'Unexpected UI automation root' }
+    function Read-NativeElements {
+        @($root.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { !$_.Current.IsOffscreen })
+    }
+    function Save-NativeShot([string]$name) {
+        $r = $root.Current.BoundingRectangle
+        if ([int]$r.Width -lt 100 -or [int]$r.Height -lt 100 -or $r.Width -gt 8192 -or $r.Height -gt 8192) {
+            throw 'Unexpected native window bounds'
         }
-        if (!$cdpReady) { Start-Sleep -Milliseconds 250 }
-    } until ($cdpReady -or [DateTime]::UtcNow -gt $deadline)
-    $ui.Refresh()
-    $proc = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue)
-    [pscustomobject]@{
-        uiPid = $ui.Id; uiSession = $ui.SessionId; uiWindow = $ui.MainWindowHandle.ToInt64()
-        browserSession = @($proc | Where-Object { $_.SessionId -eq $ui.SessionId }).Count
-        syntheticBrowser = @($proc | Where-Object { $_.CommandLine -like '*isolated-webview*' }).Count
-        browserWithPort = @($proc | Where-Object { $_.CommandLine -like "*--remote-debugging-port=$port*" }).Count
-        browserDataCreated = (Test-Path -LiteralPath (Join-Path $work 'isolated-webview'))
-        cdpReady = $cdpReady
-    } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $evidence 'launch-diagnostic.json')
-    if (!$cdpReady) { throw 'No local installed WebView DevTools connection' }
-
-    $driver = Join-Path $PSScriptRoot 'q74-webview.mjs'
-    Push-Location (Join-Path $env:GITHUB_WORKSPACE 'apps\akasha-ui')
+        $bitmap = [Drawing.Bitmap]::new([int]$r.Width, [int]$r.Height)
+        try {
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+                $graphics.CopyFromScreen([int]$r.X, [int]$r.Y, 0, 0, $bitmap.Size)
+                $bitmap.Save((Join-Path $evidence $name), [Drawing.Imaging.ImageFormat]::Png)
+            } finally { $graphics.Dispose() }
+        } finally { $bitmap.Dispose() }
+    }
+    function Find-NativeButton([string]$name, [int]$seconds) {
+        $d = [DateTime]::UtcNow.AddSeconds($seconds)
+        do {
+            $found = @(Read-NativeElements | Where-Object {
+                $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+                $_.Current.IsEnabled -and $_.Current.Name -match $name
+            })
+            if ($found.Count -eq 1) { return $found[0] }
+            if ($found.Count -gt 1) { throw 'Ambiguous native button' }
+            Start-Sleep -Milliseconds 350
+        } until ([DateTime]::UtcNow -gt $d)
+    }
+    $send = '^(send (the )?test message|envoyer le message test)$'
     try {
-        & node $driver
-        if ($LASTEXITCODE -ne 0) { throw "Native WebView qualification failed: $LASTEXITCODE" }
-    } finally { Pop-Location }
+        $button = Find-NativeButton $send 1
+        for ($count = 0; !$button -and $count -lt 4; $count++) {
+            $next = Find-NativeButton '^(next|suivant)$' 30
+            if (!$next) { throw 'Could not locate Next on the real installed wizard' }
+            $next.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $button = Find-NativeButton $send 2
+        }
+        if (!$button) { throw 'Expected test-message button not found' }
+        $beforeNames = @(Read-NativeElements | ForEach-Object { $_.Current.Name })
+        Save-NativeShot 'wizard-first-message.png'
+        $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+        $answerDeadline = [DateTime]::UtcNow.AddSeconds(330)
+        do {
+            $answer = Read-NativeElements | ForEach-Object { $_.Current.Name } |
+                Where-Object { $_ -and $_.Length -le 500 -and $_ -match '^\s*(hello|hi|bonjour|salut)\b[\s!,.?]' -and $_ -cnotin $beforeNames } |
+                Select-Object -First 1
+            if (!$answer) { Start-Sleep -Milliseconds 400 }
+        } until ($answer -or [DateTime]::UtcNow -gt $answerDeadline)
+        if (!$answer) { throw 'No new greeting after the actual wizard button invocation' }
+        Save-NativeShot 'wizard-first-reply.png'
+        [pscustomobject]@{ answer = $answer; realWizardClick = $true; automation = 'Windows UI Automation' } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'rendered-reply.json')
+    } finally {
+        @(Read-NativeElements | ForEach-Object {
+            [pscustomobject]@{ name = $_.Current.Name; type = $_.Current.ControlType.ProgrammaticName }
+        } | Select-Object -First 250) |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'native-tree.json')
+    }
     $after = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
     $statusAgain = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 10
     if ($statusAgain.pid -ne $daemon.Id -or $after.embedded_loaded -ne $true -or
