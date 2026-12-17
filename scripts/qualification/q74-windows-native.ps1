@@ -166,6 +166,9 @@ try {
 
 
 # Separate test of persisted data from the actual prior daemon, in this job only.
+$migrationPort = 39274
+$base = "http://127.0.0.1:$migrationPort"
+$env:AKASHA_PORT = "$migrationPort"
 $legacyZip = Join-Path $work 'akasha-0121-official.zip'
 $legacyHash = '8efc0866449d57ea21df8e382da563c5c52f6734a90bb9a12a29a0e597dc087e'
 & curl.exe --fail --location --silent --show-error --retry 2 --max-time 120 'https://github.com/azerothl/Akasha/releases/download/v0.12.1/akasha-full-windows-x86_64.zip' -o $legacyZip
@@ -185,7 +188,7 @@ try {
 } finally { Pop-Location }
 
 function Start-QualificationService([string]$binary, [string]$profile, [string]$name) {
-    if (@(Get-NetTCPConnection -LocalPort 3876 -State Listen -ErrorAction SilentlyContinue).Count) { throw 'Another daemon owns the port' }
+    if (@(Get-NetTCPConnection -LocalPort $migrationPort -State Listen -ErrorAction SilentlyContinue).Count) { throw 'Another daemon owns the isolated migration port' }
     $env:AKASHA_DATA_DIR = $profile
     $args = @{
         FilePath = $binary; WorkingDirectory = (Split-Path -Parent $binary); PassThru = $true
@@ -212,6 +215,11 @@ function Stop-QualificationService([Diagnostics.Process]$process) {
     if ($process -and !$process.HasExited) {
         Stop-Process -InputObject $process
         if (!$process.WaitForExit(10000)) { throw 'Test daemon did not exit' }
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        while (@(Get-NetTCPConnection -LocalPort $migrationPort -State Listen -ErrorAction SilentlyContinue).Count) {
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'Test listener did not exit' }
+            Start-Sleep -Milliseconds 250
+        }
     }
 }
 function Hash-Profile([string]$profile) {
