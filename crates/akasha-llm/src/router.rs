@@ -108,6 +108,15 @@ fn resolve_preferred_task_type(preferred: &str, config: &RoutingConfig) -> Strin
     resolve_task_type_with_fallback_chain(preferred, fallbacks, config)
 }
 
+fn route_context(entry: &crate::config::RouteEntry) -> Option<u32> {
+    let value = match entry.config.as_ref()? {
+        serde_json::Value::Object(map) => map.get("num_ctx"),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| item.get("num_ctx")),
+        _ => None,
+    }?.as_u64()?;
+    (value > 0).then_some(value.min(u32::MAX as u64) as u32)
+}
+
 // The route is the one already resolved, cost-guarded and filtered for this
 // request. This check is not a second lookup of mutable route configuration.
 #[cfg(any(test, all(feature = "embedded", not(feature = "embedded-llama-cpp"), not(feature = "embedded-cuda"))))]
@@ -339,16 +348,25 @@ impl LLMRouter {
             .into_iter()
             .flat_map(|(_, route)| route.primary.into_iter().chain(route.fallback))
             .filter(|entry| entry.provider.eq_ignore_ascii_case(provider) && entry.model == model)
-            .find_map(|entry| {
-                entry.config.and_then(|value| match value {
-                    serde_json::Value::Object(map) => map.get("num_ctx").and_then(|value| value.as_u64()),
-                    serde_json::Value::Array(items) => items.iter().find_map(|item| item.get("num_ctx").and_then(|value| value.as_u64())),
-                    _ => None,
-                })
-            })
-            .filter(|value| *value > 0)
-            .map(|value| value.min(u32::MAX as u64) as u32);
+            .find_map(|entry| route_context(&entry));
         route_context.or_else(|| configured_ollama_num_ctx(provider, model, &config.model_options))
+    }
+
+    /// Prompt planning only. Use this task's settings, even if Studio uses
+    /// the same model with a different context. Runtime discovery stays final.
+    pub fn ollama_windows_for_task(&self, task: &str) -> Vec<(String, Option<u32>)> {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        let category = resolve_preferred_task_type(task, &config);
+        let Some(route) = config.get_route(&category) else { return Vec::new() };
+        let fallback = config.free_models.enabled || config.global.enable_fallback.unwrap_or(true);
+        route.primary.iter().chain(route.fallback.iter().filter(|_| fallback))
+            .filter(|entry| entry.provider.eq_ignore_ascii_case("ollama"))
+            .map(|entry| {
+                let window = route_context(entry).or_else(||
+                    configured_ollama_num_ctx(&entry.provider, &entry.model, &config.model_options));
+                (entry.model.clone(), window)
+            })
+            .collect()
     }
 
     /// Routes by category (primary + fallback) for GET /api/router/routes and CLI/TUI.
@@ -1039,7 +1057,8 @@ impl LLMRouter {
                                 let _ = bridge_handle.await;
                                 return Err(crate::provider::format_provider_error(&entry.provider, &e));
                             }
-                            if provider_error_is_context_window_exceeded(&e) {
+                            let context_exceeded = provider_error_is_context_window_exceeded(&e);
+                            if context_exceeded {
                                 warn!(
                                     error = %e,
                                     provider = %entry.provider,
@@ -1057,11 +1076,23 @@ impl LLMRouter {
                             // Wait for the bridge to drain any already-queued chunks before checking.
                             let _ = bridge_handle.await;
                             let mut task_config = task_config.clone();
-                            if request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
-                                && provider_error_is_tool_incompatible(&e)
-                            {
+                            let incompatible = request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+                                && provider_error_is_tool_incompatible(&e);
+                            if incompatible || context_exceeded {
                                 task_config.primary = None;
-                                task_config.fallback.retain(|route| route.provider != entry.provider || route.model != entry.model);
+                                // Streaming and non-streaming have the same context
+                                // guard. A separately configured larger window on the
+                                // same model is still a valid fallback.
+                                task_config.fallback.retain(|route| {
+                                    if incompatible {
+                                        route.provider != entry.provider || route.model != entry.model
+                                    } else {
+                                        route != entry
+                                    }
+                                });
+                                if context_exceeded {
+                                    self.metrics.record_failure(&entry.provider, &entry.model);
+                                }
                                 if task_config.fallback.is_empty() {
                                     return Err(crate::provider::format_provider_error(&entry.provider, &e));
                                 }
@@ -1307,6 +1338,71 @@ mod tests {
             route,
             Some(("openrouter".to_string(), "qwen/test".to_string()))
         );
+    }
+
+    #[test]
+    fn prompt_planning_uses_only_enabled_routes_for_the_current_task() {
+        let mut config = RoutingConfig::default_config();
+        config.free_models.enabled = false;
+        config.task_types.insert("conversation".into(), serde_json::from_value(serde_json::json!({
+            "primary": {"provider":"openai","model":"large"},
+            "fallback": [{"provider":"ollama","model":"local","config":[{"num_ctx":8192}]}]
+        })).unwrap());
+        config.task_types.insert("studio".into(), serde_json::from_value(serde_json::json!({
+            "primary": {"provider":"ollama","model":"local","config":{"num_ctx":32768}}
+        })).unwrap());
+        config.global.enable_fallback = Some(true);
+        let router = LLMRouter::new(config.clone());
+        assert_eq!(router.ollama_windows_for_task("conversation"), [("local".into(), Some(8192))]);
+        assert_eq!(router.ollama_windows_for_task("studio"), [("local".into(), Some(32768))]);
+        config.global.enable_fallback = Some(false);
+        assert!(LLMRouter::new(config).ollama_windows_for_task("conversation").is_empty());
+    }
+
+    #[tokio::test]
+    async fn streaming_context_guard_skips_duplicate_routes_but_allows_a_larger_window() {
+        struct Guarded(std::sync::Mutex<Vec<u32>>);
+        #[async_trait]
+        impl LLMProvider for Guarded {
+            fn name(&self) -> &str { "guarded" }
+            fn is_available(&self) -> bool { true }
+            fn is_local(&self) -> bool { true }
+            async fn complete(&self, request: &CompletionRequest, timeout: Duration, model: Option<&str>)
+                -> Result<CompletionResponse, ProviderError> {
+                self.0.lock().unwrap().push(request.num_ctx.unwrap());
+                request.bounded_context()?;
+                MockLocalProvider { response_text: "answer".into() }
+                    .complete(request, timeout, model).await
+            }
+        }
+        let route = |size| RouteEntry {
+            provider: "guarded".into(), model: "same-model".into(),
+            config: Some(serde_json::json!({"num_ctx":size})),
+        };
+        let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "x".repeat(30_000), "preferred_task_type": "conversation",
+        })).unwrap();
+        for enabled in [false, true] {
+            let mut config = RoutingConfig::default_config();
+            config.global.enable_fallback = Some(enabled);
+            config.task_types.insert("conversation".into(), TaskTypeConfig {
+                primary: Some(route(8192)), fallback: vec![route(8192), route(16384)], constraints: None,
+            });
+            let mut router = LLMRouter::new(config);
+            let provider = Arc::new(Guarded(std::sync::Mutex::new(Vec::new())));
+            router.register_provider(provider.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = router.complete_stream(&request, tx).await;
+            if enabled {
+                assert_eq!(result.unwrap().text, "answer");
+                assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["answer"]);
+                assert_eq!(*provider.0.lock().unwrap(), [8192, 16384]);
+            } else {
+                assert!(result.unwrap_err().contains("context_window_preflight_rejected"));
+                assert!(rx.try_recv().is_err());
+                assert_eq!(*provider.0.lock().unwrap(), [8192]);
+            }
+        }
     }
 
     #[tokio::test]

@@ -21,6 +21,41 @@ pub struct ConversationTurn {
     pub content: String,
 }
 
+impl ConversationTurn {
+    fn context_prefix(&self) -> &'static str {
+        match self.role.as_str() {
+            "user" => "User:\n",
+            "assistant" => "Assistant:\n",
+            "system" => "[Context]\n",
+            _ => "\n",
+        }
+    }
+
+    fn context_overhead(&self) -> usize {
+        // All role labels are ASCII. Include the two trailing newlines.
+        self.context_prefix().len() + 2
+    }
+
+    fn write_context(&self, out: &mut String, content_chars: usize) {
+        out.push_str(self.context_prefix());
+        if self.content.len() <= content_chars || self.content.chars().count() <= content_chars {
+            out.push_str(&self.content);
+        } else if content_chars > 0 {
+            // Preserve the opening subject and any corrections at the end.
+            let head = content_chars / 2;
+            let tail = content_chars - head - 1;
+            out.extend(self.content.chars().take(head));
+            out.push('…');
+            if tail > 0 {
+                if let Some((start, _)) = self.content.char_indices().rev().nth(tail - 1) {
+                    out.push_str(&self.content[start..]);
+                }
+            }
+        }
+        out.push_str("\n\n");
+    }
+}
+
 /// Max compactions per session to avoid costly loops (spec observability / Phase 1.5).
 pub const MAX_COMPACTIONS_PER_SESSION: u32 = 5;
 
@@ -225,18 +260,52 @@ impl ShortTermStore {
     pub fn turns_to_context(turns: &[ConversationTurn]) -> String {
         let mut out = String::new();
         for t in turns {
-            let prefix = match t.role.as_str() {
-                "user" => "User:",
-                "assistant" => "Assistant:",
-                "system" => "[Context]",
-                _ => "",
-            };
-            out.push_str(prefix);
-            out.push_str("\n");
-            out.push_str(&t.content);
-            out.push_str("\n\n");
+            t.write_context(&mut out, usize::MAX);
         }
         out
+    }
+
+    /// Pack complete exchanges newest first, then render in chronological order.
+    /// Only historical turns are passed here. A zero cap retains the uncapped format.
+    pub fn turns_to_recent_context(turns: &[ConversationTurn], max_chars: usize) -> String {
+        // A clipped preview needs one character on either side of the ellipsis.
+        const MIN_PREVIEW: usize = 3;
+        if max_chars == 0 {
+            return Self::turns_to_context(turns);
+        }
+        let mut start = turns.len();
+        let mut remaining = max_chars;
+        while start > 0 {
+            let end = start;
+            let paired = end >= 2
+                && turns[end - 1].role == "assistant"
+                && turns[end - 2].role == "user";
+            let first = end - if paired { 2 } else { 1 };
+            let exchange = &turns[first..end];
+            let overhead: usize = exchange.iter().map(ConversationTurn::context_overhead).sum();
+            let contents: usize = exchange.iter().map(|t| t.content.chars().count()).sum();
+            if overhead + contents > remaining {
+                if end != turns.len() {
+                    break;
+                }
+                // A very long last answer must not displace its user's request.
+                let mut out = String::new();
+                let budget = remaining.saturating_sub(overhead);
+                if paired && budget >= 2 * MIN_PREVIEW {
+                    let user_chars = exchange[0].content.chars().count();
+                    let reply_chars = exchange[1].content.chars().count();
+                    let user_budget = user_chars.min(budget - reply_chars.min(budget / 2));
+                    exchange[0].write_context(&mut out, user_budget);
+                    exchange[1].write_context(&mut out, budget - user_budget);
+                } else if remaining >= exchange[0].context_overhead() + MIN_PREVIEW {
+                    exchange[0].write_context(&mut out, remaining - exchange[0].context_overhead());
+                }
+                return out;
+            }
+            start = first;
+            remaining -= overhead + contents;
+        }
+        Self::turns_to_context(&turns[start..])
     }
 
     /// Load a session from disk ({session_id}.json). Used on demand in get_turns for any session; day-* can also be loaded at startup via load_day_from_disk.
@@ -300,5 +369,61 @@ impl ShortTermStore {
             let _ = tokio::fs::remove_file(path).await;
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConversationTurn, ShortTermStore};
+
+    fn turn(role: &str, content: &str) -> ConversationTurn {
+        ConversationTurn { role: role.into(), content: content.into() }
+    }
+
+    #[test]
+    fn recent_context_prefers_complete_recent_exchanges_over_an_old_long_message() {
+        let turns = [
+            turn("user", &"Sujet précédent".repeat(200)),
+            turn("assistant", "D’accord."),
+            turn("user", "Le micro est-il actif ?"),
+            turn("assistant", "Lequel ?"),
+            turn("user", "Celui de Sonar, pas la caméra."),
+            turn("assistant", "Sonar est actif."),
+        ];
+        let expected = ShortTermStore::turns_to_context(&turns[2..]);
+        let limit = expected.chars().count();
+        assert_eq!(ShortTermStore::turns_to_recent_context(&turns, limit), expected);
+        assert_eq!(
+            ShortTermStore::turns_to_recent_context(&turns, limit - 1),
+            ShortTermStore::turns_to_context(&turns[4..]),
+        );
+    }
+
+    #[test]
+    fn recent_context_preserves_both_labels_and_unicode_when_last_exchange_is_oversized() {
+        let turns = [
+            turn("user", &format!("Début {} fin 🎙", "é".repeat(300))),
+            turn("assistant", &format!("Réponse {} été", "œ".repeat(500))),
+        ];
+        let result = ShortTermStore::turns_to_recent_context(&turns, 80);
+        assert_eq!(result.chars().count(), 80);
+        assert!(result.starts_with("User:\nDébut "));
+        assert!(result.contains("fin 🎙\n\nAssistant:\nRéponse "));
+        assert!(result.ends_with(" été\n\n"));
+        assert_eq!(result.matches('…').count(), 2);
+    }
+
+    #[test]
+    fn recent_context_gives_spare_budget_to_the_longer_turn_and_keeps_plain_format() {
+        let pair = [turn("user", "Corrige le titre"), turn("assistant", &"x".repeat(400))];
+        let result = ShortTermStore::turns_to_recent_context(&pair, 64);
+        assert!(result.starts_with("User:\nCorrige le titre\n\nAssistant:\n"));
+        assert_eq!(result.chars().count(), 64);
+        assert!(ShortTermStore::turns_to_recent_context(&pair, 5).is_empty());
+        let summary = [turn("system", "Résumé")];
+        for limit in [0, 100] {
+            assert_eq!(ShortTermStore::turns_to_recent_context(&summary, limit), "[Context]\nRésumé\n\n");
+        }
+        assert!(ShortTermStore::turns_to_recent_context(&[], 50).is_empty());
     }
 }

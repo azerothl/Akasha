@@ -20,6 +20,16 @@ fn receipt(content: &str) -> Option<Value> {
     let start = content.find('{')?;
     serde_json::Deserializer::from_str(&content[start..]).into_iter::<Value>().next()?.ok()
 }
+/// Keep both ends within a UTF-8 byte budget, including the omission label.
+pub(crate) fn excerpt(text: &str, limit: usize, marker: &str) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let remaining = limit.saturating_sub(marker.len());
+    let head = text.floor_char_boundary(remaining / 2);
+    let tail = text.ceil_char_boundary(text.len() - (remaining - head));
+    format!("{}{marker}{}", &text[..head], &text[tail..])
+}
 fn group_summary(group: &[ConversationMessage]) -> Option<String> {
     let first = group.first()?;
     if !matches!(first.role, MessageRole::Assistant) || first.tool_calls.is_empty() {return None;}
@@ -55,14 +65,12 @@ fn excerpt_reads(history: &mut [ConversationMessage], limit: usize) {
         }
     }}
     for message in history.iter_mut() {
-        if !message.tool_call_id.as_ref().is_some_and(|id|readable.contains(id)){continue;}
+        if !matches!(message.role, MessageRole::Tool) || !message.tool_call_id.as_ref().is_some_and(|id|readable.contains(id)){continue;}
         let Some(mut value)=receipt(&message.content) else {continue;};
-        if value["success"]!=true || value["result_unknown"]==true {continue;}
+        if value["success"]!=true || value["result_unknown"]==true || value["state"]=="result_unknown" {continue;}
         let Some(output)=value["output"].as_str() else {continue;};
         if output.len()<=limit {continue;}
-        let head:String=output.chars().take(limit/2).collect();
-        let tail:String=output.chars().rev().take(limit/2).collect::<String>().chars().rev().collect();
-        value["output"]=json!(format!("{head}\n[CONTEXT EXCERPT: middle omitted; this is not the complete file. Read the needed line range with read_file before editing omitted sections.]\n{tail}"));
+        value["output"]=json!(excerpt(output, limit, "\n[CONTEXT EXCERPT: middle omitted; this is not the complete file. Read the needed line range with read_file before editing omitted sections.]\n"));
         value["context_excerpt"]=json!(true);
         message.content=format!("[Recorded execution result — excerpt for model context; full receipt retained in durable history]\n{value}");
     }
@@ -113,6 +121,14 @@ impl CompletionRequest {
         for (i,g) in groups.iter_mut().enumerate() {
             if g[0].runtime_control && Some(i) != latest_control && Some(i) != latest_failure {g.clear();}
         }
+        // A stale runtime reminder can overflow even the first two tool rounds,
+        // when there are no old execution receipts to summarize yet.
+        if groups.iter().any(Vec::is_empty) {
+            result.conversation = Some(groups.iter().flatten().cloned().collect());
+            if bytes(&result) <= budget {
+                return Ok(result);
+            }
+        }
         for index in candidates.iter().take(candidates.len().saturating_sub(2)) {
             if let Some(summary) = group_summary(&groups[*index]) {summaries.push(summary);groups[*index].clear();}
             let note = ConversationMessage::assistant(format!("[Compacted historical execution receipts: {} completed groups; last records below. These are historical results, not fresh execution. Read current files before edits. Never replay operations from this summary.]\n{}",summaries.len(),summaries.iter().rev().take(12).rev().cloned().collect::<Vec<_>>().join("\n")));
@@ -124,9 +140,14 @@ impl CompletionRequest {
         }
         let available = ctx.saturating_sub(margin).saturating_sub(bytes(&result).div_ceil(3) as u32);
         if available >= 512 {result.max_tokens=Some(reserve.min(available));return Ok(result);}
-        for limit in [8000,4000,2000] {
+        for limit in [8000,4000,2000,1000,512] {
             if let Some(history)=result.conversation.as_mut(){excerpt_reads(history,limit);}
             if bytes(&result)<=budget{return Ok(result);}
+            // Once the last reads fit, shorter output preserves more actual
+            // source than repeatedly clipping them down to the smallest limit.
+            if ctx.saturating_sub(margin).saturating_sub(bytes(&result).div_ceil(3) as u32) >= 512 {
+                break;
+            }
         }
         // A large most-recent multi-file read is protected. Reduce only the
         // response reservation, never raise configured context or drop that read.
@@ -238,6 +259,43 @@ mod tests {
         assert!(wire.contains(&format!("APP_SOURCE {}","A".repeat(15000))));
         assert!(wire.contains(&format!("ENGINE_SOURCE {}","G".repeat(15000))));
     }
+    #[test]
+    fn stale_controls_are_removed_even_without_old_tool_calls() {
+        let mut request = fixture();
+        request.conversation = Some(vec![
+            ConversationMessage::user("Never publish".into()),
+            ConversationMessage::runtime_control("old reminder".repeat(3000)),
+            ConversationMessage::runtime_control("[Repair the FIRST actual error]".into()),
+            ConversationMessage::runtime_control("latest reminder".into()),
+        ]);
+        let bounded = request.bounded_context().unwrap();
+        let text = bounded.chat_messages(json!("")).to_string();
+        assert!(text.contains("Never publish"));
+        assert!(text.contains("[Repair the FIRST actual error]"));
+        assert!(text.contains("latest reminder"));
+        assert!(!text.contains("old reminder"));
+    }
+
+    #[test]
+    fn file_excerpts_bound_multibyte_reads_in_small_windows() {
+        let mut request = fixture();
+        request.conversation.as_mut().unwrap().truncate(3);
+        request.system_prompt = Some("s".repeat(4000));
+        request.num_ctx = Some(4096);
+        request.conversation.as_mut().unwrap()[2].content = json!({
+            "success": true, "file_version": "v1", "output": format!("Début{}Fin", "🙂".repeat(9000))
+        }).to_string();
+        let bounded = request.bounded_context().unwrap();
+        assert!(bytes(&bounded).div_ceil(3) + bounded.max_tokens.unwrap() as usize <= 4096 - 512);
+        let history = bounded.conversation.as_ref().unwrap();
+        let data = receipt(&history[2].content).unwrap();
+        assert_eq!(data["file_version"], "v1");
+        let text = data["output"].as_str().unwrap();
+        assert!(text.starts_with("Début") && text.ends_with("Fin"));
+        assert_eq!(text.matches("CONTEXT EXCERPT").count(), 1);
+        assert!(text.len() <= 2000);
+    }
+
     #[test]
     fn internal_control_metadata_does_not_leak() {
         let mut request=fixture();request.conversation=Some(vec![ConversationMessage::runtime_control("runtime".into())]);

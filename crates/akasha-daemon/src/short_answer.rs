@@ -61,8 +61,41 @@ static CONCRETE_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid concrete context")
 });
 
+// A selector may otherwise turn a singular pronoun into an operation on
+// *both* objects, before a conversation model gets to see the ambiguity.
+fn missing_target(message: &str) -> Option<&'static str> {
+    static TARGETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:deux|trois|plusieurs|two|three|several)\s+(?:fichiers|dossiers|projets|documents|comptes|versions|branches|messages|files|folders|projects|accounts)\b"
+    ).expect("multiple possible targets"));
+    static ACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)(?:^|[.!?;\n])\s*(?:(?<fr>(?:modifie|efface|supprime|remplace|publie|envoie|corrige|renomme|déplace|mets)-(?:le|la)(?:\s+à jour)?|(?:peux-tu|tu peux|pourrais-tu)\s+(?:le|la)\s+(?:modifier|supprimer|remplacer|publier|envoyer|corriger|renommer|déplacer|mettre à jour))|(?:(?:can you|please)\s+)?(?:delete|remove|update|edit|publish|send|rename|move|replace)\s+it)\b"
+    ).expect("singular action"));
+    if message.len() > 4096 || !TARGETS.is_match(message) {
+        return None;
+    }
+    let action = ACTION.captures(message)?;
+    let span = action.get(0)?;
+    let before = &message[..span.start()];
+    let after = message[span.end()..].trim_start();
+    let subject = &before[TARGETS.find(before)?.end()..];
+    if subject.contains(". ") || subject.contains(['?', '!', '\n'])
+        || before.matches('"').count() % 2 != 0 || before.matches('«').count() != before.matches('»').count()
+        || !(after.trim_matches(['.', '!', '?']).is_empty()
+            || ["avec ", "par ", "en ", "with ", "to "].iter().any(|prefix| after.starts_with(prefix)))
+    {
+        return None;
+    }
+    Some(if action.name("fr").is_some() {
+        "Quel élément est concerné parmi ceux que tu as mentionnés ? Indique son nom ou son chemin. Aucune action n’a été effectuée."
+    } else {
+        "Which of the items you mentioned should I act on? Please give its name or path. No action has been taken."
+    })
+}
+
 pub(crate) fn route_reason(message: &str) -> Option<&'static str> {
-    if DISCOUNT.is_match(message) {
+    if missing_target(message).is_some() {
+        Some("clarify_target")
+    } else if DISCOUNT.is_match(message) {
         Some("local_discount_calculation")
     } else if CONCEPT_QUESTION.is_match(message.trim()) && !CONCRETE_CONTEXT.is_match(message) {
         Some("general_explanation")
@@ -97,6 +130,9 @@ fn decimal(value: u64, scale: u64, places: usize) -> String {
 }
 
 fn local_answer(message: &str) -> Option<(String, bool)> {
+    if let Some(question) = missing_target(crate::api_llm_loop::chat_context::without_web_preference(message)) {
+        return Some((question.to_owned(), false));
+    }
     let captures = DISCOUNT.captures(message)?;
     let Some(discount) = captures
         .name("discount")
@@ -295,7 +331,10 @@ pub(crate) async fn run(
                     Ok(answer.to_string())
                 }
             }
-            Ok(Err(error)) => Err(error),
+            Ok(Err(error)) => {
+                tracing::warn!(%task_id, %error, "Short answer generation failed");
+                Err(crate::api_llm_loop::chat_context::provider_message(&error).to_owned())
+            }
             Err(_) => Err("Le délai de réponse du modèle est dépassé.".into()),
         }
     };
@@ -343,6 +382,27 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_mutation_requires_a_target_before_planning() {
+        for request in [
+            "J’ai deux fichiers de version : site.txt et logiciel.txt. Mets-le à jour avec le contenu « Version 2.0 ».",
+            "J’ai deux projets, le site et le logiciel Windows. Peux-tu le corriger ?",
+            "I have two accounts, A and B. Delete it.",
+        ] {
+            assert_eq!(route_reason(request), Some("clarify_target"));
+            let (question, verified) = local_answer(request).unwrap();
+            assert!(!verified && question.contains('?'));
+        }
+        for request in [
+            "J’ai deux fichiers. Mets à jour le premier.", "Deux projets. Modifie-les.",
+            "J’ai deux fichiers. Mets-le à jour uniquement si B existe.",
+            "Deux documents. Explique comment en supprimer un.",
+            "I have two projects. Update both.", "Modifie-le.",
+        ] {
+            assert!(missing_target(request).is_none());
+        }
+    }
 
     #[test]
     fn benchmark_discount_uses_order_and_decimal_amounts() {

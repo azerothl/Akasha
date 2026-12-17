@@ -48,6 +48,28 @@ Exemples : `cargo test -p akasha-daemon`, `cargo test -p akasha-llm`, `cargo tes
 cargo test -p akasha-daemon --no-default-features --features "embedded" --lib
 ```
 
+#### Reprise du chat et limites de contexte
+
+Le test HTTP démarre un daemon isolé avec un fournisseur simulé sur la boucle locale. Il vérifie les lectures effectuées, les prolongations et le choix proposé à l'utilisateur. Sous Windows, ajouter `.exe` au chemin du daemon.
+
+```bash
+cargo build -p akasha-daemon --no-default-features
+python spec/dev/quality/chat_rounds_audit.py --daemon target/debug/akasha-daemon
+python spec/dev/quality/chat_rounds_audit.py --daemon target/debug/akasha-daemon --explicit-limit
+python spec/dev/quality/chat_rounds_audit.py --daemon target/debug/akasha-daemon --stale
+python spec/dev/quality/chat_rounds_audit.py --daemon target/debug/akasha-daemon --check-cap
+```
+
+Le chat ordinaire peut poursuivre après 10 puis 20 tours d'outils si au moins trois des cinq derniers tours, dont le dernier, ont apporté un résultat nouveau. Le scénario par défaut termine les 12 lectures. Une limite explicite de 10 tours ou une lecture répétée au dixième tour impose un choix. Le scénario de 31 lectures vérifie que le daemon attend une réponse au trentième tour. Les tâches Studio et les budgets explicites gardent leurs propres règles.
+
+Les tests suivants couvrent les documents et les notes, la conservation des dernières corrections, le cas de 12 147 tokens estimés pour une fenêtre de 8 192 et la reprise sur un modèle de secours disposant de plus de contexte.
+
+```bash
+cargo test -p akasha-daemon --no-default-features --lib chat_context::
+cargo test -p akasha-daemon --no-default-features --lib memory::tests
+cargo test -p akasha-llm --no-default-features --lib context
+```
+
 #### Intégration binaire `akasha` (CLI)
 
 **Emplacement** : `crates/akasha-cli/tests/cli_smoke.rs`.
