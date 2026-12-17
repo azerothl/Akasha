@@ -210,16 +210,6 @@ pre,
   border-radius: 4px;
   font-weight: 500;
 }
-.daemon-status-ok {
-  background: color-mix(in srgb, var(--akasha-success, #22c55e) 20%, transparent);
-  color: var(--akasha-success, #22c55e);
-  border: 1px solid var(--akasha-success, #22c55e);
-}
-.daemon-status-off {
-  background: color-mix(in srgb, var(--akasha-error) 20%, transparent);
-  color: var(--akasha-error);
-  border: 1px solid var(--akasha-error);
-}
 
 .sidebar-right-toggle {
   padding: 0.25rem 0.5rem;

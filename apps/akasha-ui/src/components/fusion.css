@@ -119,7 +119,6 @@
 .app.fusion .view-header-main { flex: 1 1 185px; }
 .app.fusion .view-title { gap: 6px; font-size: 1rem; }
 .app.fusion .view-header-actions { gap: 7px; }
-.app.fusion .view-header-actions .daemon-status { display: none; }
 .app.fusion .view-mode-badge {
   border: 0;
   color: var(--fusion-sub);
