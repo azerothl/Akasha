@@ -13,8 +13,10 @@
     "windows": [
       {
         "title": "Akasha",
-        "width": 800,
-        "height": 600,
+        "width": 1340,
+        "height": 840,
+        "center": true,
+        "preventOverflow": { "width": 32, "height": 64 },
         "minWidth": 400,
         "minHeight": 400
       }
@@ -24,6 +26,7 @@
         "default-src": "'self' customprotocol: asset:",
         "connect-src": "ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:*",
         "font-src": "'self' data:",
+        "media-src": "'self' asset: data: blob:",
         "img-src": "'self' asset: http://asset.localhost blob: data: https: http:",
         "style-src": "'unsafe-inline' 'self'",
         "frame-src": "'self' https://www.openstreetmap.org https://openstreetmap.org"

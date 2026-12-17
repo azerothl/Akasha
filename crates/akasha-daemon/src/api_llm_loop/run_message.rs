@@ -90,7 +90,8 @@ pub(crate) async fn round_limit_choice(
 ) -> Option<String> {
     let pending = pending.as_ref()?;
     let question = "Limite de tours d'outils atteinte. Souhaitez-vous continuer la tâche ?".to_string();
-    let context = format!("La tâche a utilisé {round} tours (max {max}). Vous avez cinq minutes pour choisir.");
+    let unit = if round == 1 { "tour" } else { "tours" };
+    let context = format!("La tâche a utilisé {round} {unit} sur {max}. Vous avez cinq minutes pour choisir.");
     let choices = vec!["Continuer (+10 tours)".to_string(), "Réinitialiser et continuer (+10 tours)".to_string(), "Arrêter".to_string()];
     let (tx, rx) = oneshot::channel();
     let request_id = Uuid::new_v4().to_string();

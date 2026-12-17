@@ -1,7 +1,14 @@
 import { useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export type PendingQuestion = { question: string; context: string; choices?: string[]; request_id?: string };
+export type PendingQuestion = {
+  question: string;
+  context: string;
+  choices?: string[];
+  request_id?: string;
+  parent_task_id?: string;
+  expires_at?: string;
+};
 
 /** One shared submission path for the dialog, inline form and chat choices. */
 export function useHumanReply(options: {

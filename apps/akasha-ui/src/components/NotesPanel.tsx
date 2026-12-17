@@ -36,10 +36,11 @@ type Props = {
   t: (key: string) => string;
   locale: "fr" | "en";
   daemonPort?: number;
+  createdNote?: NoteMeta | null;
   onDiscussNote?: (ctx: ChatNoteContext) => void;
 };
 
-export function NotesPanel({ t, daemonPort, onDiscussNote }: Props) {
+export function NotesPanel({ t, daemonPort, createdNote, onDiscussNote }: Props) {
   const [notes, setNotes] = useState<NoteMeta[]>([]);
   const [activeId, setActiveId] = useState<string>("");
   const [activeDoc, setActiveDoc] = useState<NoteDocument | null>(null);
@@ -49,6 +50,12 @@ export function NotesPanel({ t, daemonPort, onDiscussNote }: Props) {
   const pendingContent = useRef<string | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const titleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // The panel stays mounted in the background. Preserve its current, possibly unsaved editor.
+  useEffect(() => {
+    if (!createdNote || loading) return;
+    setNotes(prev => prev.some(note => note.id === createdNote.id) ? prev : [createdNote, ...prev]);
+  }, [createdNote, loading]);
 
   const refreshList = useCallback(async () => {
     const list = await listNotes(daemonPort);

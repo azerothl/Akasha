@@ -5,9 +5,11 @@ import { ConsumerOnboardingWizard } from "./ConsumerOnboardingWizard";
 import type { PrivacyFetch } from "./RemotePrivacy";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { E2E_WEB, e2eDaemonGetJson } from "../e2eDaemon";
+import { DAEMON_PORT } from "../daemonPort";
+import { FusionIcon, FusionMark } from "./FusionMark";
+import "./fusionOnboarding.css";
 
 const WIZARD_DONE_KEY = "akasha_setup_wizard_done";
-import { DAEMON_PORT } from "../daemonPort";
 
 type Props = {
   locale: "fr" | "en";
@@ -35,6 +37,11 @@ type EmbeddedStatus = {
   calibration_done?: boolean;
   last_bench_tok_per_s?: number | null;
 };
+
+// An installed backend awaiting a model download still supports setup.
+function lacksEmbeddedEngine(status: EmbeddedStatus | null) {
+  return status?.embedded_available === false && status.compiled_backends?.length === 0;
+}
 
 type ManifestModel = {
   id: string;
@@ -104,9 +111,32 @@ export function OnboardingWizard(props: Props) {
     }).catch(() => {if (!disposed) timer=window.setTimeout(()=>setRetry(value=>value+1),1500);});
     return () => { disposed=true;window.clearTimeout(timer); };
   }, [props.fetchEndpoint,props.daemonOk,retry]);
-  if (!checked) return createPortal(<div className="human-input-overlay onboarding-overlay"><div className="human-input-modal"><p role="status">{props.locale === "en" ? "Preparing setup. Waiting for Akasha…" : "Préparation du démarrage. En attente d’Akasha…"}</p><button type="button" className="btn-secondary" onClick={props.onComplete}>{props.locale === "en" ? "Finish setup later" : "Terminer le démarrage plus tard"}</button></div></div>, document.body);
+  if (!checked) return <PendingSetup {...props} />;
   if (consumer && props.fetchEndpoint) return <ConsumerOnboardingWizard locale={props.locale} daemonOk={props.daemonOk} fetchEndpoint={props.fetchEndpoint} onComplete={() => { markSetupWizardDone(); props.onComplete(); }} onDismiss={props.onComplete} />;
   return <LegacyOnboardingWizard {...props} />;
+}
+
+function PendingSetup({ locale, onComplete, t }: Props) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusScope(dialogRef, true, onComplete, { inertOutside: true });
+  return createPortal(
+    <div ref={dialogRef} tabIndex={-1} className="human-input-overlay onboarding-overlay"
+      role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+      <div className="human-input-modal onboarding-wizard-modal">
+        <div className="onboarding-wizard-header">
+          <FusionMark />
+          <h2 id="onboarding-title" tabIndex={-1} data-initial-focus>{t("onboarding.title")}</h2>
+        </div>
+        <p role="status">
+          {locale === "en" ? "Preparing setup. Waiting for Akasha…" : "Préparation du démarrage. En attente d’Akasha…"}
+        </p>
+        <button type="button" className="btn-secondary" onClick={onComplete}>
+          {locale === "en" ? "Finish setup later" : "Terminer le démarrage plus tard"}
+        </button>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
@@ -146,6 +176,7 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
         ? await e2eDaemonGetJson<EmbeddedStatus>("/api/router/embedded-status")
         : await invoke<EmbeddedStatus>("get_embedded_status", { port: DAEMON_PORT });
       setEmbeddedStatus(status);
+      if (lacksEmbeddedEngine(status)) return;
       const hw = E2E_WEB
         ? await e2eDaemonGetJson<HardwareInfo>("/api/router/embedded/hardware")
         : await invoke<HardwareInfo>("get_embedded_hardware", { port: DAEMON_PORT });
@@ -306,170 +337,194 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
   const canAdvanceFromCalibrate = embeddedStatus?.calibration_done === true;
 
   const calibrateBlocked = step === 3 && needsCalibrate && !canAdvanceFromCalibrate;
+  const noEmbeddedEngine = lacksEmbeddedEngine(embeddedStatus);
 
   return createPortal(
     <div ref={dialogRef} tabIndex={-1} className="human-input-overlay onboarding-overlay" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
-      <div className="human-input-modal onboarding-wizard-modal">
-        <h2 id="onboarding-title" ref={headingRef} tabIndex={-1} data-initial-focus>{t("onboarding.title")}</h2>
-        <p className="onboarding-wizard-steps-label">
-          {steps[step]} ({step + 1}/{steps.length})
-        </p>
-        {step === 0 && (
-          <>
-            <p>{t("onboarding.intro")}</p>
-            <p className="muted">
-              {daemonOk ? t("onboarding.daemon.ok") : t("onboarding.daemon.off")}
-            </p>
-          </>
-        )}
-        {step === 1 && (
-          <>
-            <p>{t("onboarding.health.hint")}</p>
-            <button type="button" className="btn-primary" disabled={busy || !daemonOk} onClick={() => void runDoctorFix()}>
-              {busy ? "…" : t("onboarding.health.runFix")}
-            </button>
-            {doctorMsg ? <pre className="onboarding-doctor-output">{doctorMsg}</pre> : null}
-          </>
-        )}
-        {step === 2 && (
-          <>
-            {embeddedStatus ? (
-              <div className="onboarding-embedded-status">
-                <p>
-                  <strong>{t("onboarding.embedded.backend")}:</strong>{" "}
-                  {embeddedStatus.backend ?? "—"} ({embeddedStatus.device ?? "—"})
-                </p>
-                {hardwareInfo?.profile?.tier_id ? (
-                  <p className="muted">
-                    {t("onboarding.embedded.tier")}: {hardwareInfo.profile.tier_id}
-                    {hardwareInfo.profile.gpu_name ? ` — ${hardwareInfo.profile.gpu_name}` : ""}
-                  </p>
-                ) : null}
-                <p className="muted">{embeddedStatus.hint}</p>
-                {embeddedStatus.compiled_backends?.length ? (
-                  <p className="muted">
-                    {t("onboarding.embedded.compiled")}: {embeddedStatus.compiled_backends.join(", ")}
-                  </p>
-                ) : null}
-                {showLoadingHint ? (
-                  <p className="onboarding-loading-hint">{t("onboarding.embedded.loadingHint")}</p>
-                ) : null}
-                {models.length > 0 ? (
-                  <label htmlFor="wizard-model-pick">
-                    {t("onboarding.embedded.pickModel")}
-                    <select
-                      id="wizard-model-pick"
-                      className="onboarding-wizard-input"
-                      value={selectedModelId}
-                      onChange={(e) => setSelectedModelId(e.target.value)}
-                    >
-                      {models.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {modelLabel(m)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-                {needsDownload ? (
-                  <>
-                    <button type="button" className="btn-primary" disabled={busy || !daemonOk} onClick={() => void startDownload()}>
-                      {busy ? "…" : t("onboarding.embedded.download")}
-                    </button>
-                    {downloadProgress ? (
-                      <p className="muted">
-                        {downloadProgress.state === "running"
-                          ? `${t("onboarding.embedded.downloading")} ${Math.round(downloadProgress.percent ?? 0)}%`
-                          : downloadProgress.state === "error"
-                            ? downloadProgress.error
-                            : downloadProgress.state === "done"
-                              ? t("onboarding.embedded.downloadDone")
-                              : null}
-                      </p>
-                    ) : null}
-                  </>
-                ) : embeddedStatus.ready_for_chat ? (
-                  <p>{t("onboarding.embedded.ready")}</p>
-                ) : null}
-              </div>
-            ) : (
-              <p className="muted">{t("onboarding.embedded.loading")}</p>
-            )}
-          </>
-        )}
-        {step === 3 && (
-          <>
-            <p>{t("onboarding.calibrate.hint")}</p>
-            <p className="onboarding-loading-hint">{t("onboarding.calibrate.duration")}</p>
-            {embeddedStatus?.calibration_done && embeddedStatus.last_bench_tok_per_s != null ? (
-              <p>
-                {t("onboarding.calibrate.done")}: {embeddedStatus.recommended_model_id ?? "—"},{" "}
-                {embeddedStatus.active_engine_policy ?? "—"}, ~{embeddedStatus.last_bench_tok_per_s.toFixed(1)}{" "}
-                tok/s
+      <div className="human-input-modal onboarding-wizard-modal onboarding-stepped">
+        <div className="onboarding-wizard-body" key={step}>
+          <div className="onboarding-wizard-header">
+            <FusionMark />
+            <h2 id="onboarding-title">{t("onboarding.title")}</h2>
+            <span id="onboarding-position">{step + 1} / {steps.length}</span>
+          </div>
+          <div className="onboarding-progress" aria-hidden="true">
+            {steps.map((_, index) => <span key={index} className={index <= step ? "filled" : undefined} />)}
+          </div>
+          <h3 className="onboarding-wizard-steps-label" ref={headingRef}
+            tabIndex={-1} data-initial-focus aria-describedby="onboarding-position">
+            {steps[step]}
+          </h3>
+          {step === 0 && (
+            <>
+              <p>{t("onboarding.intro")}</p>
+              <p className="onboarding-connection" role="status" data-connected={daemonOk}>
+                {daemonOk ? t("onboarding.daemon.ok") : t("onboarding.daemon.off")}
               </p>
-            ) : needsCalibrate ? (
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={busy || !daemonOk}
-                onClick={() => void startCalibration()}
-              >
-                {busy ? t("onboarding.calibrate.running") : t("onboarding.calibrate.run")}
+            </>
+          )}
+          {step === 1 && (
+            <>
+              <p>{t("onboarding.health.hint")}</p>
+              <button type="button" className="btn-primary" disabled={busy || !daemonOk} onClick={() => void runDoctorFix()}>
+                {busy ? "…" : t("onboarding.health.runFix")}
               </button>
-            ) : (
-              <p className="muted">{t("onboarding.calibrate.skipHint")}</p>
-            )}
-            {calibrateProgress ? (
-              <p className="muted">
-                {calibrateProgress.state === "running"
-                  ? `${t("onboarding.calibrate.progress")} ${calibrateProgress.current ?? 0}/${calibrateProgress.total ?? 3}${
-                      calibrateProgress.current_config ? ` — ${calibrateProgress.current_config}` : ""
-                    } (${Math.round(calibrateProgress.percent ?? 0)}%)`
-                  : calibrateProgress.state === "error"
-                    ? calibrateProgress.error
-                    : calibrateProgress.state === "done" && calibrateProgress.winner
-                      ? `${t("onboarding.calibrate.winner")}: ${calibrateProgress.winner.model_id}, ${
-                          calibrateProgress.winner.backend
-                        }, ~${calibrateProgress.winner.tok_per_s.toFixed(1)} tok/s`
-                      : null}
-              </p>
-            ) : null}
-          </>
-        )}
-        {step === 4 && (
-          <>
-            <p>{t("onboarding.firstMessage.hint")}</p>
-            <p className="onboarding-loading-hint">{t("onboarding.embedded.loadingHint")}</p>
-            {!canTestFirstMessage && <p>{t("onboarding.firstMessage.desktopOnly")}</p>}
-            <button type="button" className="btn-primary" disabled={busy || !daemonOk || !canTestFirstMessage} onClick={() => void runFirstMessageTest()}>
-              {busy ? t("onboarding.firstMessage.running") : t("onboarding.firstMessage.run")}
-            </button>
-            {firstMessageResult ? (
-              <pre className="onboarding-doctor-output">{firstMessageResult}</pre>
-            ) : null}
-            {firstMessageError ? <p className="onboarding-error">{firstMessageError}</p> : null}
-          </>
-        )}
-        {step === 5 && (
-          <>
-            <p>{t("onboarding.channels.hint")}</p>
-            <p className="muted">{t("onboarding.channels.detail")}</p>
-          </>
-        )}
-        {step === 6 && (
-          <>
-            <label htmlFor="wizard-how-to-call">{t("onboarding.profile.label")}</label>
-            <input
-              id="wizard-how-to-call"
-              className="onboarding-wizard-input"
-              value={howToCall}
-              onChange={(e) => setHowToCall(e.target.value)}
-              placeholder={t("onboarding.profile.placeholder")}
-            />
-          </>
-        )}
-        {step === 7 && <p>{t("onboarding.ready")}</p>}
+              {doctorMsg ? <pre className="onboarding-doctor-output" role="status">{doctorMsg}</pre> : null}
+            </>
+          )}
+          {step === 2 && noEmbeddedEngine && <p>{t("onboarding.embedded.unavailable")}</p>}
+          {step === 2 && !noEmbeddedEngine && (
+            <>
+              {embeddedStatus ? (
+                <div className="onboarding-embedded-status">
+                  <p>
+                    <strong>{t("onboarding.embedded.backend")}:</strong>{" "}
+                    {embeddedStatus.backend ?? "—"} ({embeddedStatus.device ?? "—"})
+                  </p>
+                  {hardwareInfo?.profile?.tier_id ? (
+                    <p className="muted">
+                      {t("onboarding.embedded.tier")}: {hardwareInfo.profile.tier_id}
+                      {hardwareInfo.profile.gpu_name ? ` — ${hardwareInfo.profile.gpu_name}` : ""}
+                    </p>
+                  ) : null}
+                  <p className="muted">{embeddedStatus.hint}</p>
+                  {embeddedStatus.compiled_backends?.length ? (
+                    <p className="muted">
+                      {t("onboarding.embedded.compiled")}: {embeddedStatus.compiled_backends.join(", ")}
+                    </p>
+                  ) : null}
+                  {showLoadingHint ? (
+                    <p className="onboarding-loading-hint">{t("onboarding.embedded.loadingHint")}</p>
+                  ) : null}
+                  {models.length > 0 ? (
+                    <label htmlFor="wizard-model-pick">
+                      {t("onboarding.embedded.pickModel")}
+                      <select
+                        id="wizard-model-pick"
+                        className="onboarding-wizard-input"
+                        value={selectedModelId}
+                        onChange={(e) => setSelectedModelId(e.target.value)}
+                      >
+                        {models.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {modelLabel(m)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+                  {needsDownload ? (
+                    <>
+                      <button type="button" className="btn-primary" disabled={busy || !daemonOk} onClick={() => void startDownload()}>
+                        {busy ? "…" : t("onboarding.embedded.download")}
+                      </button>
+                      {downloadProgress ? (
+                        <p className="muted" role="status">
+                          {downloadProgress.state === "running"
+                            ? `${t("onboarding.embedded.downloading")} ${Math.round(downloadProgress.percent ?? 0)}%`
+                            : downloadProgress.state === "error"
+                              ? downloadProgress.error
+                              : downloadProgress.state === "done"
+                                ? t("onboarding.embedded.downloadDone")
+                                : null}
+                        </p>
+                      ) : null}
+                    </>
+                  ) : embeddedStatus.ready_for_chat ? (
+                    <p>{t("onboarding.embedded.ready")}</p>
+                  ) : null}
+                </div>
+              ) : (
+                <p className="muted">{t("onboarding.embedded.loading")}</p>
+              )}
+            </>
+          )}
+          {step === 3 && noEmbeddedEngine && <p>{t("onboarding.calibrate.unavailable")}</p>}
+          {step === 3 && !noEmbeddedEngine && (
+            <>
+              <p>{t("onboarding.calibrate.hint")}</p>
+              <p className="onboarding-loading-hint">{t("onboarding.calibrate.duration")}</p>
+              {embeddedStatus?.calibration_done && embeddedStatus.last_bench_tok_per_s != null ? (
+                <p>
+                  {t("onboarding.calibrate.done")}: {embeddedStatus.recommended_model_id ?? "—"},{" "}
+                  {embeddedStatus.active_engine_policy ?? "—"}, ~{embeddedStatus.last_bench_tok_per_s.toFixed(1)}{" "}
+                  tok/s
+                </p>
+              ) : needsCalibrate ? (
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy || !daemonOk}
+                  onClick={() => void startCalibration()}
+                >
+                  {busy ? t("onboarding.calibrate.running") : t("onboarding.calibrate.run")}
+                </button>
+              ) : (
+                <p className="muted">{t("onboarding.calibrate.skipHint")}</p>
+              )}
+              {calibrateProgress ? (
+                <p className="muted" role="status">
+                  {calibrateProgress.state === "running"
+                    ? `${t("onboarding.calibrate.progress")} ${calibrateProgress.current ?? 0}/${calibrateProgress.total ?? 3}${
+                        calibrateProgress.current_config ? ` — ${calibrateProgress.current_config}` : ""
+                      } (${Math.round(calibrateProgress.percent ?? 0)}%)`
+                    : calibrateProgress.state === "error"
+                      ? calibrateProgress.error
+                      : calibrateProgress.state === "done" && calibrateProgress.winner
+                        ? `${t("onboarding.calibrate.winner")}: ${calibrateProgress.winner.model_id}, ${
+                            calibrateProgress.winner.backend
+                          }, ~${calibrateProgress.winner.tok_per_s.toFixed(1)} tok/s`
+                        : null}
+                </p>
+              ) : null}
+            </>
+          )}
+          {step === 4 && noEmbeddedEngine && <p>{t("onboarding.firstMessage.noEngine")}</p>}
+          {step === 4 && !noEmbeddedEngine && (
+            <>
+              <p>{t("onboarding.firstMessage.hint")}</p>
+              <p className="onboarding-loading-hint">{t("onboarding.embedded.loadingHint")}</p>
+              {!canTestFirstMessage && <p>{t("onboarding.firstMessage.desktopOnly")}</p>}
+              <button type="button" className="btn-primary" disabled={busy || !daemonOk || !canTestFirstMessage} onClick={() => void runFirstMessageTest()}>
+                {busy ? t("onboarding.firstMessage.running") : t("onboarding.firstMessage.run")}
+              </button>
+              {firstMessageResult ? (
+                <pre className="onboarding-doctor-output" role="status">{firstMessageResult}</pre>
+              ) : null}
+              {firstMessageError ? <p className="onboarding-error" role="alert">{firstMessageError}</p> : null}
+            </>
+          )}
+          {step === 5 && (
+            <>
+              <p>{t("onboarding.channels.hint")}</p>
+              <p className="muted">{t("onboarding.channels.detail")}</p>
+            </>
+          )}
+          {step === 6 && (
+            <>
+              <label htmlFor="wizard-how-to-call">{t("onboarding.profile.label")}</label>
+              <input
+                id="wizard-how-to-call"
+                className="onboarding-wizard-input"
+                value={howToCall}
+                onChange={(e) => setHowToCall(e.target.value)}
+                placeholder={t("onboarding.profile.placeholder")}
+              />
+            </>
+          )}
+          {step === 7 && <p>{t("onboarding.ready")}</p>}
+        </div>
         <div className="onboarding-actions onboarding-wizard-actions">
+          <button
+            type="button"
+            className="onboarding-dismiss btn-secondary"
+            onClick={() => {
+              markSetupWizardDone();
+              onComplete();
+            }}
+          >
+            {t("onboarding.dismiss")}
+          </button>
           {step > 0 ? (
             <button type="button" className="btn-secondary" onClick={() => setStep((s) => s - 1)}>
               {t("onboarding.back")}
@@ -483,6 +538,7 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
               onClick={() => setStep((s) => s + 1)}
             >
               {t("onboarding.next")}
+              <FusionIcon name="arrow" />
             </button>
           ) : (
             <button
@@ -499,16 +555,6 @@ function LegacyOnboardingWizard({ locale, daemonOk, onComplete, t }: Props) {
               {t("onboarding.finish")}
             </button>
           )}
-          <button
-            type="button"
-            className="onboarding-dismiss"
-            onClick={() => {
-              markSetupWizardDone();
-              onComplete();
-            }}
-          >
-            {t("onboarding.dismiss")}
-          </button>
         </div>
       </div>
     </div>,

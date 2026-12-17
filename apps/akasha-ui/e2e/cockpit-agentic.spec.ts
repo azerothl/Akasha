@@ -48,13 +48,13 @@ test.describe("Cockpit agentic (P6)", () => {
     await expect(page.getByRole("toolbar", { name: /Chat options|Options de chat/i })).toBeVisible({
       timeout: 30000,
     });
-    await page.getByRole("button", { name: /^Ask$/i }).click();
-    await expect(page.getByRole("button", { name: /^Ask$/i })).toHaveAttribute("aria-pressed", "true");
-    await page.getByRole("button", { name: /Architect|Architecte/i }).click();
-    await expect(page.getByRole("button", { name: /Architect|Architecte/i })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    const composer = page.getByRole("combobox", { name: /Agent mode|Mode agent/i });
+    for (const mode of ["ask", "architect"]) {
+      await composer.selectOption(mode);
+      await expect(composer).toHaveValue(mode);
+      expect(await page.evaluate(() => localStorage.getItem("akasha_chat_composer_mode"))).toBe(mode);
+      expect(await page.evaluate(() => localStorage.getItem("akasha_chat_agent_mode"))).toBe(mode === "ask" ? "0" : "1");
+    }
     await expect(page.getByRole("region", { name: /Active work|Travail actif/i })).toBeVisible({
       timeout: 15000,
     });

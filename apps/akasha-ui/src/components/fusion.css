@@ -1,0 +1,505 @@
+@font-face {
+  font-family: Inter;
+  src: url("../assets/fusion/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root[data-theme="light"] {
+  --akasha-bg: #fff;
+  --akasha-bg-surface: #f6f6fa;
+  --akasha-bg-surface-hover: #eeedf5;
+  --akasha-bg-elevated: #fff;
+  --akasha-bg-card: #fafafe;
+  --akasha-text: #22212d;
+  --akasha-text-muted: #646477;
+  --akasha-text-dim: #69697c;
+  --akasha-border: #e1e0e9;
+  --akasha-accent: #5e3ad2;
+  --akasha-accent-hover: #4b27bc;
+  --akasha-accent-light: #6444df;
+}
+
+:root[data-theme="dark_akasha"] {
+  --akasha-bg: #19191f;
+  --akasha-bg-surface: #131319;
+  --akasha-bg-surface-hover: #2b2b35;
+  --akasha-bg-elevated: #22232b;
+  --akasha-bg-card: #202027;
+  --akasha-text: #f4f3fa;
+  --akasha-text-muted: #b1b1c2;
+  --akasha-text-dim: #aaa9bb;
+  --akasha-border: #373741;
+  --akasha-accent: #b6a2ff;
+  --akasha-accent-hover: #c9bcff;
+  --akasha-accent-light: #b6a2ff;
+}
+
+:root:is([data-theme="light"], [data-theme="dark_akasha"]) {
+  --akasha-btn-primary-bg: #6141d6;
+  --akasha-btn-primary-hover-bg: #5030c0;
+  --akasha-on-accent: white;
+  --akasha-btn-secondary-border: color-mix(in srgb, var(--akasha-text) 18%, var(--akasha-bg));
+  --akasha-btn-secondary-fg: var(--akasha-text);
+  --akasha-btn-secondary-border-hover: var(--akasha-text-muted);
+  --akasha-btn-secondary-bg-hover: var(--akasha-bg-surface-hover);
+}
+
+.app.fusion {
+  --akasha-radius: 12px;
+  --akasha-radius-button: 8px;
+  --fusion-header-height: 66px;
+  --fusion-side: var(--akasha-bg-surface);
+  --fusion-surface: var(--akasha-bg-elevated);
+  --fusion-line: var(--akasha-border);
+  --fusion-sub: var(--akasha-text-muted);
+  --fusion-accent: var(--akasha-accent);
+  --fusion-hover: var(--akasha-bg-surface-hover);
+  --fusion-soft: color-mix(in srgb, var(--fusion-accent) 12%, var(--akasha-bg));
+  --fusion-chat-bg: color-mix(in srgb, var(--fusion-side) 62%, var(--akasha-bg));
+}
+.fusion-mark { display: block; color: var(--fusion-accent); flex: none; }
+.app.fusion :is(button, input, select, textarea) { font-family: inherit; }
+.app.fusion :is(.btn-primary, .btn-secondary, .refresh-btn) { border-radius: var(--akasha-radius-button); }
+.app.fusion .fusion-cover {
+  height: clamp(138px, 23.8cqi, 199px);
+  display: flex;
+  align-items: flex-end;
+  border-radius: 14px;
+  background: var(--fusion-soft) url("../assets/fusion/night.webp") center 43% / cover;
+}
+:is([data-theme="light"], [data-theme="light_latte"]) .app.fusion .fusion-cover {
+  background-image: url("../assets/fusion/day.webp");
+}
+
+.fusion-new, .fusion-search {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  min-height: var(--nav-row);
+  background: transparent;
+  color: var(--akasha-text);
+  border: 1px solid transparent;
+  border-radius: 10px;
+  padding: 6px 11px;
+  font-size: .875rem;
+  font-weight: 460;
+  cursor: pointer;
+  text-align: left;
+}
+.fusion-new {
+  margin: 4px 0 12px;
+  gap: 8px;
+  padding-inline: 8px;
+  min-height: 43px;
+  background: var(--fusion-surface);
+  border-color: var(--fusion-line);
+  box-shadow: 0 1px 3px #24105808;
+  font-weight: 560;
+}
+.fusion-new svg { color: var(--fusion-accent); }
+.fusion-search svg, .fusion-search kbd { color: var(--fusion-sub); }
+.fusion-search kbd { margin-left: auto; font: inherit; font-size: .75rem; }
+:is(.fusion-new, .fusion-search):hover { background: var(--fusion-hover); }
+
+.app.fusion .container-main-inner { container: fusion-main / inline-size; }
+.app.fusion :is(.container-main, .container-main-inner, .main, .panel, .fusion-stage) {
+  min-width: 0;
+  min-height: 0;
+}
+.app.fusion .view-header {
+  min-height: var(--fusion-header-height);
+  gap: 10px;
+  flex-flow: row wrap;
+  background: var(--akasha-bg);
+  padding: 8px clamp(14px, 2.5cqi, 32px);
+  border-bottom: 1px solid var(--fusion-line);
+}
+.app.fusion .view-header-main { flex: 1 1 185px; }
+.app.fusion .view-title { gap: 6px; font-size: 1rem; }
+.app.fusion .view-header-actions { gap: 7px; }
+.app.fusion .view-header-actions .daemon-status { display: none; }
+.app.fusion .view-mode-badge {
+  border: 0;
+  color: var(--fusion-sub);
+  background: transparent;
+  padding: 0 8px;
+  font-size: .8125rem;
+}
+.app.fusion .view-title .chat-thread-picker {
+  font-size: .875rem;
+  flex: 0 1 auto;
+  font-weight: 560;
+  background: var(--akasha-bg);
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  padding-inline: 5px;
+}
+.fusion-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: .875rem;
+  font-weight: 450;
+  color: var(--fusion-sub);
+  max-width: 40%;
+  overflow-wrap: anywhere;
+}
+.fusion-breadcrumb > * { flex: none; }
+.app.fusion :is(.fusion-icon-button, .sidebar-right-toggle, .chat-thread-new, .sidebar-mobile-toggle, .sidebar-right-close) {
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  min-width: 34px;
+  padding: 5px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fusion-sub);
+  font-size: .875rem;
+  font-weight: 540;
+  cursor: pointer;
+}
+.app.fusion :is(.fusion-icon-button, .sidebar-right-toggle, .chat-thread-new) { display: inline-flex; }
+.app.fusion .fusion-open { padding-inline: 10px; }
+.app.fusion .view-title .chat-thread-picker:hover,
+.app.fusion :is(.fusion-icon-button, .sidebar-right-toggle, .chat-thread-new, .sidebar-mobile-toggle, .sidebar-right-close):hover {
+  background: var(--fusion-hover);
+  color: var(--akasha-text);
+}
+.app.fusion .fusion-icon-button[aria-pressed=true],
+.app.fusion .sidebar-right-toggle[aria-expanded=true] {
+  background: var(--fusion-soft);
+  color: var(--fusion-accent);
+}
+
+.app.fusion .fusion-workspace {
+  container: fusion-workspace / inline-size;
+  padding: 0;
+}
+.fusion-stage {
+  display: grid;
+  flex: 1;
+  grid-template: "tabs" auto "chat" minmax(0, 1fr) / minmax(0, 1fr);
+}
+.fusion-stage[data-split=true] {
+  grid-template: "paper tabs" auto "paper chat" minmax(0, 1fr) / minmax(0, 1fr) clamp(375px, 35%, 485px);
+}
+.fusion-document { grid-area: paper; }
+.app.fusion .fusion-chat { grid-area: chat; padding: 0; }
+.fusion-stage[data-split=true] :is(.fusion-tabs, .fusion-chat) {
+  background: var(--fusion-chat-bg);
+  border-left: 1px solid var(--fusion-line);
+}
+.fusion-tabs {
+  grid-area: tabs;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  gap: 16px;
+  padding: 0 clamp(16px, 2.3cqi, 28px);
+  min-height: 54px;
+  border-bottom: 1px solid var(--fusion-line);
+}
+.fusion-tabs > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  margin-bottom: -1px;
+  padding: 3px 4px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--fusion-sub);
+  font-size: .875rem;
+  font-weight: 540;
+  cursor: pointer;
+}
+.fusion-tabs > button:hover { color: var(--akasha-text); }
+.fusion-tabs > button:focus-visible { outline-offset: -3px; }
+.fusion-tabs > button[aria-pressed=true] {
+  color: var(--fusion-accent);
+  border-bottom-color: currentColor;
+}
+.fusion-live { width: 7px; height: 7px; border-radius: 100%; background: #c97710; }
+.fusion-tabs .chat-dual-pane-toolbar {
+  width: auto;
+  margin: 0 0 0 auto;
+  padding: 0;
+  gap: 4px;
+}
+.app.fusion .fusion-chat > .settings-theme-select {
+  margin: 6px var(--chat-inset);
+  max-width: calc(100% - var(--chat-inset) * 2);
+}
+.fusion-chat .chat-panel-top { padding-inline: var(--chat-inset); }
+.fusion-chat .chat-panel-toolbar { margin: 5px 0 0; }
+.fusion-chat .chat-panel-toolbar-actions { gap: 3px; }
+.app.fusion .chat-panel-toolbar .chat-toolbar-btn {
+  border: none;
+  background: transparent;
+  color: var(--fusion-sub);
+  min-height: 32px;
+  padding: 4px 9px;
+  font-size: .8125rem;
+}
+.app.fusion .chat-panel-toolbar .chat-toolbar-btn:hover { background: var(--fusion-hover); }
+.fusion-work:empty { display: none; }
+.fusion-work { flex: none; max-height: 26vh; overflow: auto; }
+.fusion-stage[data-view=mission] .fusion-work { flex: 1 0 11rem; max-height: none; }
+.fusion-stage[data-view=mission] .chat-viewport { display: none; }
+.fusion-stage[data-compact=true] { grid-template: "tabs" auto "chat" minmax(0, 1fr) / minmax(0, 1fr); }
+.fusion-stage[data-compact=true] :is(.fusion-tabs, .fusion-chat) { border-left: none; }
+.fusion-stage[data-compact=true] .fusion-document { grid-area: chat; }
+.fusion-stage[data-compact=true]:not([data-view=document]) .fusion-document,
+.fusion-stage[data-compact=true][data-split=true][data-view=document] .fusion-chat { display: none; }
+@container fusion-chat (max-width: 610px) {
+  .fusion-chat .chat-toolbar-long { display: none; }
+  .fusion-chat .chat-toolbar-short { display: inline; }
+}
+@container fusion-workspace (max-width: 475px) {
+  .fusion-tabs { padding-inline: 7px; gap: 5px; min-height: 46px; }
+  .fusion-tabs > button { font-size: .8125rem; gap: 4px; }
+  .fusion-tabs:has(.fusion-doc-tab) > button svg { display: none; }
+}
+@container fusion-main (max-width: 950px) {
+  .app.fusion .view-header { gap: 4px; }
+  .app.fusion .view-header-actions { gap: 3px; }
+  .app.fusion :is(.fusion-open span, .fusion-breadcrumb, .view-mode-badge) { display: none; }
+}
+@container fusion-main (max-width: 540px) {
+  .app.fusion .view-header { padding: 5px 10px; }
+  .app.fusion .view-header-main { flex-basis: 100%; }
+  .app.fusion .view-header-actions { margin-inline: 0; flex: 1; }
+  .app.fusion .view-header-actions .sidebar-mobile-toggle { margin-right: auto; }
+  .app.fusion .view-header .chat-thread-picker { flex: 1; }
+}
+@media (max-width: 1024px) {
+  .app.fusion .sidebar-right {
+    position: fixed;
+    display: flex;
+    right: 0;
+    inset-block: 0;
+    width: min(340px,100%);
+    min-width: 0;
+    z-index: 20;
+    background: var(--fusion-side);
+    box-shadow: -8px 0 40px #0002;
+  }
+}
+@media (max-height: 760px) {
+  .app.fusion { --fusion-header-height: 54px; }
+  .fusion-tabs { min-height: 46px; }
+}
+@media (max-height: 520px) {
+  .fusion-tabs { min-height: 40px; }
+}
+@media (pointer: coarse) {
+  .app.fusion :is(.fusion-icon-button, .sidebar-right-toggle, .chat-thread-new, .sidebar-mobile-toggle, .sidebar-right-close, .fusion-tabs > button, .chat-panel-toolbar .chat-toolbar-btn) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+.fusion-mission-detail {
+  max-width: var(--akasha-chat-max-width);
+  padding: clamp(20px, 5cqi, 32px) var(--chat-inset);
+  margin: auto;
+  overflow-wrap: anywhere;
+}
+.fusion-mission-detail h3 {
+  font-size: 1.16rem;
+  margin: 0 0 1rem;
+  letter-spacing: -.025em;
+}
+.fusion-mission-detail :is(p, small), .fusion-progress-heading {
+  font-size: .8125rem;
+  color: var(--fusion-sub);
+  line-height: 1.6;
+}
+.fusion-progress-heading, .fusion-progress { display: flex; justify-content: space-between; gap: 5px; }
+.fusion-progress { margin: 10px 0 20px; }
+.fusion-progress span { height: 5px; flex: 1; background: var(--fusion-line); border-radius: 3px; }
+.fusion-mission-detail [data-state] { --step-color: var(--fusion-line); }
+.fusion-mission-detail :is([data-state=done], [data-state=completed]) { --step-color: #209576; }
+.fusion-mission-detail :is([data-state=running], [data-state=in_progress], [data-state=waiting]) { --step-color: #cf7c14; }
+.fusion-mission-detail [data-state=failed] { --step-color: var(--akasha-error, #ca4549); }
+.fusion-progress span[data-state] { background: var(--step-color); }
+.fusion-mission-detail ol { list-style: none; padding: 0; }
+.fusion-mission-detail li {
+  border-inline-start: 3px solid var(--step-color);
+  margin-block: 16px;
+  padding-inline-start: 14px;
+  font-size: .9rem;
+  line-height: 1.5;
+}
+.fusion-mission-detail li button { color: var(--fusion-accent); padding: 0; background: none; border: 0; cursor: pointer; }
+.fusion-mission-detail small { display: block; }
+
+.fusion-dialog {
+  width: min(475px, 94vw);
+  max-height: 90dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  background: var(--fusion-surface);
+  color: var(--akasha-text);
+  border: 1px solid var(--fusion-line);
+  border-radius: 18px;
+  box-shadow: 0 20px 70px #08032033;
+  padding: clamp(18px, 4vw, 28px);
+}
+.fusion-dialog::backdrop { background: #10102170; }
+.fusion-dialog h2 { font-size: 1.2rem; margin: 0 0 20px; letter-spacing: -.02em; }
+.fusion-dialog p, .fusion-dialog label { color: var(--fusion-sub); font-size: .875rem; line-height: 1.5; }
+.fusion-dialog:has(.human-input-close) h2 { padding-right: 36px; margin-bottom: 14px; }
+.fusion-dialog .human-input-close {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  font-size: 1.2rem;
+}
+.fusion-dialog .human-input-question { color: var(--akasha-text); font-size: 1rem; }
+.fusion-dialog .human-input-choices:last-child { margin-bottom: 0; }
+.fusion-dialog .human-input-choice-btn { white-space: normal; overflow-wrap: anywhere; }
+.fusion-dialog .human-input-free button {
+  background: var(--akasha-btn-primary-bg);
+  color: var(--akasha-on-accent);
+}
+.app.fusion .global-human-input-banner {
+  margin: 6px 12px;
+  padding: 6px 10px;
+  gap: 6px;
+  background: var(--fusion-soft);
+  border-color: var(--fusion-line);
+  border-radius: 10px;
+}
+.app.fusion .human-input-banner-action {
+  min-height: 34px;
+  background: var(--akasha-btn-primary-bg);
+  color: var(--akasha-on-accent);
+  border-radius: 8px;
+}
+@media (max-height: 520px) {
+  .fusion-dialog .human-input-context { margin-bottom: 6px; }
+  .fusion-dialog .human-input-choices { gap: 5px; }
+}
+.fusion-dialog input, .fusion-dialog pre {
+  padding: 12px;
+  background: var(--fusion-side);
+  color: var(--akasha-text);
+  width: 100%;
+  border-radius: 8px;
+  border: 1px solid var(--fusion-line);
+}
+.fusion-dialog input { display: block; margin-top: 6px; font-size: 1rem; }
+.fusion-dialog pre { max-height: 38dvh; overflow: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
+.fusion-dialog footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 22px;
+}
+.fusion-dialog footer button { padding: .65rem .8rem; font-size: .83rem; }
+
+.fusion-breadcrumb .fusion-folder-name { flex: 1; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.fusion-cover > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #fff;
+  background: linear-gradient(transparent, #14102799);
+  text-shadow: 0 1px 5px #0f0527;
+  width: 100%;
+  border-radius: 0 0 14px 14px;
+  padding: 32px 22px 19px;
+  font-size: .875rem;
+  font-weight: 720;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+.fusion-cover > div span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.fusion-document-markdown .chapter-heading span {
+  font: 560 .8125rem/1.7 Inter, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  color: var(--fusion-accent);
+}
+@container fusion-document (min-width: 510px) {
+  .fusion-document-markdown :is(.chapter-heading, .chapter-heading + p) { padding-left: 5rem; }
+  .fusion-document-markdown .chapter-heading { position: relative; }
+  .fusion-document-markdown .chapter-heading span { position: absolute; top: .1rem; left: 0; }
+}
+.app.fusion .fusion-chat .message.assistant blockquote {
+  margin: 15px 0;
+  background: var(--fusion-surface);
+  border-radius: 14px;
+  border: 1px solid var(--fusion-line);
+  padding: 15px 18px;
+}
+.app.fusion .fusion-chat .message.assistant blockquote p {
+  margin: 0;
+  text-wrap: balance;
+  font: 400 1.18rem/1.5 Georgia, "Times New Roman", serif;
+  letter-spacing: -.015em;
+  color: var(--akasha-text);
+}
+.app.fusion .fusion-chat--split .message.assistant:last-child .chat-message-document-btn {
+  background: var(--akasha-btn-primary-bg);
+  color: var(--akasha-on-accent);
+  border-color: transparent;
+  font-weight: 560;
+  padding: 7px 12px;
+}
+.app.fusion .fusion-chat--split .message.assistant:last-child .chat-message-document-btn svg { color: currentColor; }
+.app.fusion .fusion-chat--split .message.assistant:last-child .chat-message-document-btn:hover { background: var(--akasha-btn-primary-hover-bg); }
+.app.fusion .sidebar-right { border-color: var(--fusion-line); }
+.app.fusion .sidebar-right :is(.sidebar-right-search, .sidebar-right-task-card-inner) { border-radius: 9px; }
+.app.fusion .sidebar-right-search { min-height: 36px; padding-inline: 10px; }
+.app.fusion .sidebar-right-search::placeholder { font-family: inherit; color: var(--fusion-sub); }
+.app.fusion .sidebar-right-filters { flex-wrap: wrap; gap: 5px; }
+.app.fusion .sidebar-right-filters button,
+.app.fusion .sidebar-right-thread-actions button {
+  min-height: 32px;
+  cursor: pointer;
+  background: transparent;
+  color: var(--fusion-sub);
+  border: 0;
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  font-size: .75rem;
+  padding: 5px 7px;
+}
+.app.fusion .sidebar-right-filters button { padding-inline: 10px; font-size: .8125rem; }
+.app.fusion .sidebar-right-filters button[aria-selected=true] {
+  background: var(--fusion-soft);
+  color: var(--fusion-accent);
+  font-weight: 580;
+}
+.app.fusion .sidebar-right-thread-actions { gap: 1px; margin-top: 3px; }
+.app.fusion .sidebar-right :is(.sidebar-right-thread-actions, .sidebar-right-filters) button:hover {
+  background: var(--fusion-hover);
+  color: var(--akasha-text);
+}
+@media (pointer: coarse) {
+  .app.fusion .sidebar-right :is(.sidebar-right-thread-actions, .sidebar-right-filters) button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@container fusion-main (max-width: 355px) {
+  .app.fusion .view-header { padding-inline: 5px; }
+  .app.fusion .view-header-actions { gap: 0; justify-content: space-between; }
+  .app.fusion .view-header-actions .sidebar-mobile-toggle { margin: 0; }
+  .app.fusion .view-header-actions .fusion-open { padding-inline: 4px; }
+}

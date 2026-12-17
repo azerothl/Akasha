@@ -89,3 +89,35 @@ it("refreshes path handlers and applies assistant redaction after a role change"
   expect(oldPath).not.toHaveBeenCalled();
   expect(newPath).toHaveBeenCalledWith("/local");
 });
+
+it("offers the document action only for finished answers and transfers their masked text", async () => {
+  const open = vi.fn();
+  const text = "password=" + "a".repeat(20) + "\nAKASHA_LOCAL_SECRET";
+  const messages: ChatMessage[] = [
+    { role: "user", text: "prompt" },
+    { role: "system", text: "notification" },
+    { role: "assistant", text: "interrupted", error: true },
+    { role: "assistant", text: "draft", streaming: true },
+    { role: "assistant", text: "ask" },
+    { role: "assistant", text: " " },
+    { role: "assistant", text, taskId: "answer" },
+  ];
+  const view = (documentOpen: boolean) => (
+    <ChatRenderer
+      messages={messages}
+      parseAskUser={t => t === "ask" ? { question: "Continue?" } : null}
+      onOpenDocument={open}
+      documentOpen={documentOpen}
+    />
+  );
+  const { rerender } = render(view(false));
+  await screen.findByText("Continue?");
+  fireEvent.click(screen.getByRole("button", { name: "Ouvrir dans l’atelier" }));
+  expect(open).toHaveBeenCalledWith({
+    role: "assistant", taskId: "answer", text: "password=••••••••\nAKASHA_••••",
+  });
+  rerender(view(true));
+  fireEvent.click(screen.getByRole("button", { name: "Appliquer au document" }));
+  expect(open).toHaveBeenCalledTimes(2);
+  expect(messages[6].text).toBe(text);
+});

@@ -1,16 +1,11 @@
 import { Suspense, lazy, memo, type ReactNode } from "react";
 import { ModelUsageBadge } from "./ModelUsageBadge";
+import { FusionMark } from "./FusionMark";
+import { MonoIcon } from "./MonoIcon";
 import { preprocessDataUrlImages } from "../preprocessDataUrlImages";
 import { preprocessMessagePaths } from "../preprocessMessagePaths";
 import type { ModelUsageStats } from "../modelUsage";
-import { redactDisplaySecrets } from "../utils/redactDisplay";
-
-function blurSecrets(text: string): string {
-  return text
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-••••••••")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, "Bearer ••••••••")
-    .replace(/\bAKASHA_[A-Z0-9_]{4,}\b/g, "AKASHA_••••");
-}
+import { blurSecrets, displayAssistantText } from "../utils/redactDisplay";
 
 const LazyMarkdownContent = lazy(() => import("../MarkdownContent").then((m) => ({ default: m.default })));
 
@@ -40,6 +35,8 @@ type Props = {
   renderMapVisual?: (m: ChatMessage) => ReactNode;
   renderAskUserChoice?: (choice: string, index: number, row: ChatMessage, ask: AskUserData) => ReactNode;
   onOpenTaskDetail?: (taskId: string) => void;
+  onOpenDocument?: (message: ChatMessage) => void;
+  documentOpen?: boolean;
   taskDetailLabel?: string;
   locale?: string;
 };
@@ -52,7 +49,7 @@ const ChatMarkdown = memo(function ChatMarkdown({ role, text, onPathClick }: {
   onPathClick?: Props["onPathClick"];
 }) {
   const display = role === "question" ? text : preprocessMessagePaths(
-    preprocessDataUrlImages(blurSecrets(role === "assistant" ? redactDisplaySecrets(text) : text)),
+    preprocessDataUrlImages(role === "assistant" ? displayAssistantText(text) : blurSecrets(text)),
   );
   return (
     <Suspense fallback={<span className="markdown-rendered">…</span>}>
@@ -71,15 +68,22 @@ export function ChatRenderer({
   renderMapVisual,
   renderAskUserChoice,
   onOpenTaskDetail,
+  onOpenDocument,
+  documentOpen,
   taskDetailLabel = "View task",
   locale = "fr",
 }: Props) {
   const userLabel = locale === "en" ? "You" : "Vous";
   const systemLabel = locale === "en" ? "System" : "Système";
+  const documentLabel = documentOpen
+    ? locale === "en" ? "Apply to document" : "Appliquer au document"
+    : locale === "en" ? "Open in workspace" : "Ouvrir dans l’atelier";
   return (
     <div className="chat-messages-column">
       {messages.map((m, i) => {
         const askUserData = m.role === "assistant" ? parseAskUser(m.text) : null;
+        const finishedAnswer = m.role === "assistant" && !m.streaming;
+        const canOpenDocument = finishedAnswer && onOpenDocument && !m.error && !askUserData && Boolean(m.text.trim());
         return (
           <div
             key={i}
@@ -89,10 +93,10 @@ export function ChatRenderer({
               {m.role === "user" && userAvatar ? (
                 <img src={userAvatar} alt="" className="message-avatar message-avatar-user" />
               ) : null}
-              {m.role === "assistant" && agentAvatar ? (
-                <img src={agentAvatar} alt="" className="message-avatar message-avatar-assistant" />
+              {m.role === "assistant" ? (
+                agentAvatar ? <img src={agentAvatar} alt="" className="message-avatar message-avatar-assistant" /> : <FusionMark />
               ) : null}
-              <span className="role" aria-hidden>
+              <span className="role">
                 {m.role === "user" ? userLabel : m.role === "system" ? systemLabel : agentName}
               </span>
             </div>
@@ -126,8 +130,18 @@ export function ChatRenderer({
                 {m.streaming ? <span className="message-streaming-caret" aria-hidden /> : null}
               </div>
             )}
-            {m.role === "assistant" && !m.streaming && (m.usage || (m.taskId && onOpenTaskDetail)) ? (
+            {finishedAnswer && (canOpenDocument || m.usage || (m.taskId && onOpenTaskDetail)) ? (
               <div className="message-footer">
+                {canOpenDocument ? (
+                  <button
+                    type="button"
+                    className="chat-message-document-btn"
+                    onClick={() => onOpenDocument({ ...m, text: displayAssistantText(m.text) })}
+                  >
+                    <MonoIcon name="note" />
+                    {documentLabel}
+                  </button>
+                ) : null}
                 {m.usage ? <ModelUsageBadge usage={m.usage} compact /> : null}
                 {m.taskId && onOpenTaskDetail ? (
                   <button

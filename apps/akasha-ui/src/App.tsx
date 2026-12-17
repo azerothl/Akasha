@@ -3,7 +3,7 @@ import { defaultExportBasename, exportChatPlainText, heuristicToolBatchSummary }
 import { invoke } from "@tauri-apps/api/core";
 import { E2E_WEB, e2eDaemonGetJson, e2eDaemonHttpUrl } from "./e2eDaemon";
 import { taskTitle, taskStatus } from "./tasks/presentation";
-import { useHumanReply } from "./tasks/useHumanReply";
+import { useHumanReply, type PendingQuestion } from "./tasks/useHumanReply";
 
 import type { RGJsonData, RGOptions, RGNode, RelationGraphComponent } from "relation-graph/react";
 import {
@@ -16,7 +16,7 @@ import { getCached, setCached } from "./useTabCache";
 import { useI18n } from "./useI18n";
 
 
-import { AppNavigation } from "./components/AppNavigation";
+import { AppNavigation, SidebarToggle } from "./components/AppNavigation";
 import "./components/consumerFlows.css";
 import {MemoryEntryActions} from "./components/MemoryEntryActions";
 import {useConsumerProfile} from "./components/useConsumerProfile";
@@ -35,8 +35,15 @@ import { OnboardingWizard, readSetupWizardPending } from "./components/Onboardin
 import { NotificationCenter } from "./components/NotificationCenter";
 import { AppNotificationsSync } from "./components/AppNotificationsSync";
 import { useNotify } from "./notifications/useNotifyOnMessage";
+import { useVoiceMessage } from "./hooks/useVoiceMessage";
 import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
+import { FusionIcon, FusionMark } from "./components/FusionMark";
+import { FusionThreads } from "./components/FusionThreads";
+import { FusionMission, type MissionDetails } from "./components/FusionMission";
+import { FusionWorkspace } from "./components/FusionWorkspace";
+import { FusionDialog, FusionProposal, FusionSaveNote } from "./components/FusionDialogs";
+import { useFusionStudio, type FusionDraft } from "./components/useFusionStudio";
 import { ChatViewport } from "./components/ChatViewport";
 import { ChatCompositionBar, type ComposerMode } from "./components/ChatCompositionBar";
 import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
@@ -55,7 +62,7 @@ import {
   buildMessageWithNoteContext,
   type ChatNoteContext,
 } from "./chatNoteContext";
-import { getNote, listNotes } from "./notesApi";
+import { getNote, listNotes, type NoteMeta } from "./notesApi";
 import type { ResearchReportDocument } from "./researchReportExport";
 import {
   buildCookbookPricingLookup,
@@ -78,6 +85,7 @@ import { THEME_IDS, THEME_STORAGE_KEY, type ThemeId } from "./themeTypes";
 
 export type { ThemeId } from "./themeTypes";
 import { deferPanel } from "./components/deferPanel";
+import { useContextSidebar } from "./hooks/useContextSidebar";
 import { useMobileSidebar } from "./hooks/useMobileSidebar";
 import { loadRecoveryDraft, useChatDraftRecovery } from "./hooks/useChatDraftRecovery";
 const RelationGraph = deferPanel(() => import("relation-graph/react"));
@@ -223,7 +231,7 @@ function isChatStreamToolPhase(message: string): boolean {
 
 /** Avoid replacing React state when task list data is unchanged (prevents full App re-renders / scroll reset on every get_tasks poll). */
 function tasksListsEqual(
-  a: Array<{ id: string; status: string; label?: string; created_at?: string; parent_task_id?: string; assigned_agent?: string }>,
+  a: Array<{ id: string; status: string; label?: string; created_at?: string; parent_task_id?: string; assigned_agent?: string; session_id?: string }>,
   b: typeof a,
 ): boolean {
   if (a.length !== b.length) return false;
@@ -236,7 +244,8 @@ function tasksListsEqual(
       x.label !== y.label ||
       x.created_at !== y.created_at ||
       x.parent_task_id !== y.parent_task_id ||
-      x.assigned_agent !== y.assigned_agent
+      x.assigned_agent !== y.assigned_agent ||
+      x.session_id !== y.session_id
     ) {
       return false;
     }
@@ -1488,16 +1497,8 @@ function App() {
   const [chatIncognito, setChatIncognito] = useState(() => localStorage.getItem(CHAT_INCOGNITO_KEY) === "1");
   const [chatDualPane, setChatDualPane] = useState(() => localStorage.getItem(CHAT_DUAL_PANE_KEY) === "1");
   const [dualPaneSessionId, setDualPaneSessionId] = useState<string | null>(null);
-  const [rightSidebarOpen, setRightSidebarOpen] = useState(() => {
-    try {
-      const raw = localStorage.getItem(TASK_SIDEBAR_STORAGE_KEY);
-      if (raw === "0") return false;
-      if (raw === "1") return true;
-    } catch {
-      /* ignore */
-    }
-    return false;
-  });
+  const { ref: historyPanelRef, open: rightSidebarOpen, setOpen: setTaskSidebarOpen, dismiss: closeDrawer } =
+    useContextSidebar(TASK_SIDEBAR_STORAGE_KEY);
   const [createTaskDialogOpen, setCreateTaskDialogOpen] = useState(false);
   const [eventTriggers, setEventTriggers] = useState<
     Array<{ id: string; name: string; enabled: boolean; trigger_type: string; last_fired_at?: string | null }>
@@ -1761,6 +1762,18 @@ function App() {
     []
   );
   const [health, setHealth] = useState<HealthState | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(AKASHA_SESSION_ID_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const studio = useFusionStudio(sessionId);
+  const { show: showDocument, resetView, remove: removeDocument, adopt: adoptDocument } = studio;
+  const [savingDraft, setSavingDraft] = useState<FusionDraft | null>(null);
+  const [savedNote, setSavedNote] = useState<NoteMeta | null>(null);
+  const historySearchRef = useRef<HTMLInputElement>(null);
   const [message, setMessage] = useState(loadRecoveryDraft);
   const [chatResearchContext, setChatResearchContext] = useState<ChatResearchContext | null>(null);
   const [chatNoteContext, setChatNoteContext] = useState<ChatNoteContext | null>(null);
@@ -1799,6 +1812,8 @@ function App() {
   const discussResearchReport = useCallback(
     (doc: ResearchReportDocument) => {
       if (!doc.reportMarkdown.trim()) return;
+      setConsumerHome(false);
+      showDocument({ title: doc.topic, markdown: doc.reportMarkdown, source: "research" });
       setChatNoteContext(null);
       setChatResearchContext({
         topic: doc.topic,
@@ -1807,16 +1822,18 @@ function App() {
       });
       setTab("chat");
     },
-    [setTab],
+    [setTab, showDocument],
   );
 
   const discussNote = useCallback(
     (ctx: ChatNoteContext) => {
       setChatResearchContext(null);
       setChatNoteContext(ctx);
+      setConsumerHome(false);
+      showDocument({ title: ctx.title, markdown: ctx.markdown, source: "notes" });
       setTab("chat");
     },
-    [setTab],
+    [setTab, showDocument],
   );
 
   const tryCookbookRecipeInChat = useCallback(
@@ -1829,10 +1846,12 @@ function App() {
           : `[Recette cookbook : ${title}]\n`;
       setChatResearchContext(null);
       setChatNoteContext(null);
+      setConsumerHome(false);
+      resetView();
       setMessage(`${prefix}${ctx.prompt ?? ""}`);
       setTab("chat");
     },
-    [locale, setTab],
+    [locale, setTab, resetView],
   );
 
   const openCompareFromCookbook = useCallback(
@@ -1923,7 +1942,9 @@ function App() {
 
   const attachNoteToChat = useCallback(async (noteId: string) => {
     try {
+      const owner = sessionIdRef.current;
       const doc = await getNote(noteId, DAEMON_PORT);
+      if (owner !== sessionIdRef.current) return;
       setChatResearchContext(null);
       setChatNoteContext({
         noteId: doc.id,
@@ -2006,15 +2027,6 @@ function App() {
     }
     return loadSavedUiMode() === "expert" ? "normal" : "minimal";
   });
-  const setTaskSidebarOpen = useCallback((open: boolean) => {
-    setRightSidebarOpen(open);
-    try {
-      localStorage.setItem(TASK_SIDEBAR_STORAGE_KEY, open ? "1" : "0");
-    } catch {
-      /* ignore */
-    }
-  }, []);
-
   const toggleTaskPanelSection = useCallback((key: "steps" | "events") => {
     setTaskPanelSections((prev) => {
       const next = { ...prev, [key]: !prev[key] };
@@ -2100,7 +2112,7 @@ function App() {
     return heuristicToolBatchSummary(names);
   }, [runningTaskEvents, runningTaskChips]);
   /** Human in the loop: when the agent asks for user input, we store question/context/choices per task_id. */
-  const [pendingHumanInput, setPendingHumanInput] = useState<Record<string, { question: string; context: string; choices?: string[]; request_id?: string; parent_task_id?: string; expires_at?: string }>>({});
+  const [pendingHumanInput, setPendingHumanInput] = useState<Record<string, PendingQuestion>>({});
   /** Task id for which the human-input modal is open (null = closed). */
   const [humanInputModalTaskId, setHumanInputModalTaskId] = useState<string | null>(null);
   /** Device bridge: pending request from agent (camera, mic, etc.) for UI to fulfill. */
@@ -2113,14 +2125,6 @@ function App() {
   } | null>(null);
   /** Voice (TTS/STT): whether STT is configured (show "message vocal" button). */
   const [voiceStatus, setVoiceStatus] = useState<{ stt_configured?: boolean; tts_configured?: boolean } | null>(null);
-  /** Voice: recording in progress for message vocal. */
-  const [voiceRecording, setVoiceRecording] = useState(false);
-  const voiceMediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const voiceChunksRef = useRef<Blob[]>([]);
-  /** When true, the next completed task reply should be played via TTS (question was sent by voice). */
-  const replyWithTtsRef = useRef(false);
-  /** Ref to handleSend so handleVoiceMessageToggle can call it without being declared after. */
-  const handleSendRef = useRef<(overrideMessage?: string, fromVoice?: boolean) => Promise<void>>(() => Promise.resolve());
   /** Dernière tâche chat : seule elle met à jour la bulle assistant (stream + réponse finale). */
   const lastChatTaskIdRef = useRef<string | null>(null);
   /** Active session id for filtering stream/poll updates when multiple chat threads exist. */
@@ -2465,13 +2469,6 @@ function App() {
   const [pluginStatusList, setPluginStatusList] = useState<PluginStatusEntry[]>([]);
   const [pluginStatusLoading, setPluginStatusLoading] = useState(false);
   const [pluginStatusError, setPluginStatusError] = useState<string | null>(null);
-  const [sessionId, setSessionId] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem(AKASHA_SESSION_ID_KEY);
-    } catch {
-      return null;
-    }
-  });
   const initialSessionId = useRef(sessionId);
   useChatDraftRecovery(message, sessionId);
   const [chatThreads, setChatThreads] = useState<ChatThreadEntry[]>(() => loadChatThreadsInitial());
@@ -2679,13 +2676,15 @@ function App() {
     const day = Math.floor(Date.now() / 86400000);
     return lines[day % lines.length];
   }, [buddyLineEnabled, t, locale]);
+  const runningCount = Object.keys(runningTaskChips).length;
+  const activeTasksLabel = t(runningCount === 1 ? "chat.active_task" : "chat.active_tasks")
+    .replace("{{count}}", String(runningCount));
   const companionBubbleText = useMemo(() => {
     if (!buddyLineEnabled) return null;
     if (Object.keys(pendingHumanInput).length > 0) return t("chat.companion_action_required");
     if (loading) return t("chat.companion_thinking");
     if (message.trim().length > 0) return t("chat.companion_draft");
-    const runningCount = Object.keys(runningTaskChips).length;
-    if (runningCount > 0) return t("chat.active_tasks").replace("{{count}}", String(runningCount));
+    if (runningCount > 0) return activeTasksLabel;
     if (chatTipsEnabled && tipBannerText && !tipBannerDismissed) return tipBannerText;
     return buddyCaption ?? t("chat.companion_idle");
   }, [
@@ -2693,7 +2692,8 @@ function App() {
     pendingHumanInput,
     loading,
     message,
-    runningTaskChips,
+    runningCount,
+    activeTasksLabel,
     chatTipsEnabled,
     tipBannerText,
     tipBannerDismissed,
@@ -2858,7 +2858,7 @@ function App() {
     if (!health?.ok) return;
     const version = ++humanInputSnapshotVersion.current;
     try {
-      const data = await invoke<{ pending?: Array<{ task_id: string; question: string; context?: string; choices?: string[]; request_id?: string; parent_task_id?: string; expires_at?: string }> }>(
+      const data = await invoke<{ pending?: Array<{ task_id: string } & Partial<PendingQuestion>> }>(
         "get_pending_human_input",
         { port: DAEMON_PORT }
       );
@@ -2938,6 +2938,7 @@ function App() {
         // Only wait for the history itself, not optional onboarding/greetings.
         setHistoryLoading(false);
         if (data?.session_id) {
+          if (!initialSessionId.current) adoptDocument(data.session_id);
           setSessionId(data.session_id);
           try {
             localStorage.setItem(AKASHA_SESSION_ID_KEY, data.session_id);
@@ -2998,7 +2999,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [adoptDocument]);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
@@ -3076,9 +3077,9 @@ function App() {
 
   const chatThreadOptions = useMemo(() => sortedChatThreads.map((th) => (
     <option key={th.id} value={th.id}>
-      {th.folder ? th.folder + " / " : ""}{chatThreadLabel(th)}
+      {th.folder && th.id !== sessionId ? th.folder + " / " : ""}{chatThreadLabel(th)}
     </option>
-  )), [sortedChatThreads, chatThreadLabel]);
+  )), [sortedChatThreads, chatThreadLabel, sessionId]);
 
   const filteredChatThreads = useMemo(() => {
     const q = chatThreadSearch.trim().toLowerCase();
@@ -3100,6 +3101,14 @@ function App() {
       ),
     );
   }, []);
+
+  const resetThreadContext = useCallback(() => {
+    resetView();
+    setChatResearchContext(null);
+    setChatNoteContext(null);
+    setRemoteConsents([]);
+    setNotePickerOpen(false);
+  }, [resetView]);
 
   const forkChatThread = useCallback(
     async (sourceId: string) => {
@@ -3144,6 +3153,7 @@ function App() {
       ]);
       historyVersion.current++;
       setHistoryLoading(false);
+      resetThreadContext();
       setSessionId(newId);
       sessionIdRef.current = newId;
       try {
@@ -3153,7 +3163,7 @@ function App() {
       }
       setMessages(copied);
     },
-    [chatThreads, messages],
+    [chatThreads, messages, resetThreadContext],
   );
 
   const activeWorkTasks = useMemo(() => {
@@ -3179,6 +3189,7 @@ function App() {
   }, [activeWorkTasks]);
 
   const createChatThread = useCallback(() => {
+    resetThreadContext();
     const id = crypto.randomUUID();
     historyVersion.current++;
     setHistoryLoading(false);
@@ -3193,11 +3204,12 @@ function App() {
     }
     setMessages([]);
     lastChatTaskIdRef.current = null;
-  }, []);
+  }, [resetThreadContext]);
 
   const selectChatThread = useCallback(
     async (id: string) => {
       if (id === sessionIdRef.current) return;
+      resetThreadContext();
       setSessionId(id);
       sessionIdRef.current = id;
       try {
@@ -3207,7 +3219,7 @@ function App() {
       }
       await hydrateChatMessagesForSession(id);
     },
-    [hydrateChatMessagesForSession],
+    [hydrateChatMessagesForSession, resetThreadContext],
   );
 
   const deleteChatThread = useCallback(
@@ -3218,6 +3230,7 @@ function App() {
       } catch (e) {
         console.error(e);
       }
+      removeDocument(id);
       let nextList: ChatThreadEntry[] = [];
       setChatThreads((prev) => {
         nextList = prev.filter((x) => x.id !== id);
@@ -3225,6 +3238,7 @@ function App() {
       });
       const active = sessionIdRef.current;
       if (id !== active) return;
+      resetThreadContext();
       const fallback = nextList[0]?.id ?? null;
       if (fallback) {
         setSessionId(fallback);
@@ -3251,7 +3265,7 @@ function App() {
         setMessages([]);
       }
     },
-    [t, hydrateChatMessagesForSession],
+    [t, hydrateChatMessagesForSession, removeDocument, resetThreadContext],
   );
 
   // Apply theme to document (for CSS variables)
@@ -5742,58 +5756,6 @@ function App() {
     invoke(openFolder ? "open_path_in_explorer" : "open_path", { path }).catch(() => {});
   }, []);
 
-  const handleVoiceMessageToggle = useCallback(async () => {
-    if (voiceRecording) {
-      const mr = voiceMediaRecorderRef.current;
-      if (mr && mr.state !== "inactive") {
-        mr.stop();
-      }
-      setVoiceRecording(false);
-      voiceMediaRecorderRef.current = null;
-      const chunks = voiceChunksRef.current;
-      voiceChunksRef.current = [];
-      if (chunks.length === 0) return;
-      const blob = new Blob(chunks, { type: "audio/webm;codecs=opus" });
-      try {
-        const dataUrl = await new Promise<string>((resolve, reject) => {
-          const r = new FileReader();
-          r.onload = () => resolve(r.result as string);
-          r.onerror = () => reject(new Error("Read failed"));
-          r.readAsDataURL(blob);
-        });
-        const result = await invoke<{ text?: string }>("voice_stt_transcribe", {
-          port: DAEMON_PORT,
-          payload: { data_url: dataUrl },
-        });
-        const text = (result?.text ?? "").trim();
-        if (text) {
-          setMessage(text);
-          handleSendRef.current(text, true);
-        }
-      } catch (err) {
-        setMessages((prev) => [...prev, { role: "assistant", text: `Erreur transcription : ${String(err)}`, error: true }]);
-      }
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "audio/webm";
-      const recorder = new MediaRecorder(stream, { mimeType });
-      voiceChunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) voiceChunksRef.current.push(e.data);
-      };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-      };
-      recorder.start(200);
-      voiceMediaRecorderRef.current = recorder;
-      setVoiceRecording(true);
-    } catch (err) {
-      setMessages((prev) => [...prev, { role: "assistant", text: `Micro inaccessible : ${String(err)}`, error: true }]);
-    }
-  }, [voiceRecording, sessionId]);
-
   const pollTaskDeps = useMemo(
     (): PollTaskUntilDoneDeps => ({
       daemonPort: DAEMON_PORT,
@@ -5803,7 +5765,6 @@ function App() {
       ackTextByTaskRef,
       chatMapByTaskIdRef,
       humanInputAutoOpenedRef,
-      replyWithTtsRef,
       selectedTaskIdForTodosRef,
       fetchTasksEventsRef,
       chatInputRef,
@@ -5823,20 +5784,18 @@ function App() {
       setHumanInputModalTaskId,
       setChatMapByTaskId,
       setMessages: setMessages as PollTaskUntilDoneDeps["setMessages"],
-      voiceTtsConfigured: !!voiceStatus?.tts_configured,
     }),
     [
       sessionId,
       applyChatStreamProgress,
       fetchTasksList,
       enrichUsageWithPricing,
-      voiceStatus?.tts_configured,
     ],
   );
 
   const trackTaskUntilDone = useCallback(
-    (taskId: string) => {
-      void pollTaskUntilDone(taskId, pollTaskDeps);
+    (taskId: string, playVoiceReply?: (text: string) => void) => {
+      void pollTaskUntilDone(taskId, { ...pollTaskDeps, playVoiceReply });
     },
     [pollTaskDeps],
   );
@@ -5886,13 +5845,13 @@ function App() {
     }
   }, [health?.ok, sessionId, tasksList, trackTaskUntilDone, fetchTasksList]);
 
-  const handleSend = async (overrideMessage?: string, fromVoice?: boolean, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
+  const handleSend = async (overrideMessage?: string, playReply?: (reply: string) => void, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
     const content = overrideMessage ?? message;
     const hasContent = content.trim() || attachments.length > 0;
     if (!hasContent || loading || historyLoading) return;
 
+    studio.setView("discussion");
     const versionAtSend = ++historyVersion.current;
-    if (fromVoice) replyWithTtsRef.current = true;
     const userMessage = content || "(Pièce(s) jointe(s))";
     const researchCtx = chatResearchContext;
     const noteCtx = chatNoteContext;
@@ -5929,6 +5888,7 @@ function App() {
     if (userMessage.startsWith("/")) {
       const cmdLower = userMessage.replace(/^\//, "").trim().toLowerCase().split(/\s+/)[0] ?? "";
       if (cmdLower === "newsession" || cmdLower === "nouvelle" || (cmdLower === "session" && userMessage.toLowerCase().includes("nouvelle"))) {
+        resetThreadContext();
         pendingNewSessionAfterSlashRef.current = true;
         setSessionId(null);
       }
@@ -6002,6 +5962,7 @@ function App() {
       }
       setLoading(false);
       if (current && ack?.session_id) {
+        if (!sessionId) adoptDocument(ack.session_id);
         setSessionId(ack.session_id);
         sessionIdRef.current = ack.session_id;
         try {
@@ -6069,7 +6030,7 @@ function App() {
         setCollapsedRootTasks((prev) => ({ ...prev, [ack.task_id]: false }));
         setSubAgentPanelCollapsed(false);
         void fetchTasksList({ silent: true });
-        trackTaskUntilDone(ack.task_id);
+        trackTaskUntilDone(ack.task_id, playReply);
       }
     } catch (err) {
       setLoading(false);
@@ -6081,14 +6042,84 @@ function App() {
     }
     if (versionAtSend === historyVersion.current) chatInputRef.current?.focus();
   };
-  handleSendRef.current = handleSend;
+
+  const en = locale === "en";
+  const activeThread = chatThreads.find(thread => thread.id === sessionId);
+  const inChat = tab === "chat" && !(isSimpleMode && consumerBuild && consumerHome);
+  const voice = useVoiceMessage({
+    sessionId, active: inChat, port: DAEMON_PORT, en,
+    send: (text, playReply) => {
+      if (loading || historyLoading) {
+        setMessage(prev => prev ? prev + "\n" + text : text);
+        return;
+      }
+      void handleSend(text, voiceStatus?.tts_configured ? playReply : undefined);
+    },
+  });
+  const voiceRecording = voice.phase === "recording";
+  const voiceBusy = voice.phase === "requesting" || voice.phase === "transcribing";
+  const lightTheme = theme === "light" || theme === "light_latte";
+  // Remember the user's preferred variant on each side of the quick switch.
+  const quickThemes = useRef<{ light: ThemeId; dark: ThemeId }>({ light: "light", dark: "dark_akasha" });
+  useEffect(() => {
+    quickThemes.current[lightTheme ? "light" : "dark"] = theme;
+  }, [lightTheme, theme]);
+  const quickThemeLabel = lightTheme
+    ? (en ? "Switch to dark theme" : "Passer au thème sombre")
+    : (en ? "Switch to light theme" : "Passer au thème clair");
+  const studioLabel = studio.open
+    ? (en ? "Hide the document" : "Masquer le document")
+    : (en ? "Open the studio" : "Ouvrir l’atelier");
+  const historyLabel = en ? "Search conversations" : "Rechercher les discussions";
+
+  const openHistory = useCallback(() => {
+    setTab("chat");
+    setConsumerHome(false);
+    setMobileSidebarOpen(false);
+    setTaskSidebarOpen(true);
+    requestAnimationFrame(() => historySearchRef.current?.focus());
+  }, [setTab, setMobileSidebarOpen, setTaskSidebarOpen]);
+
+  useEffect(() => {
+    const search = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k" ||
+          event.defaultPrevented || document.querySelector("dialog[open], [aria-modal=true]") ||
+          (event.target instanceof HTMLElement && event.target.isContentEditable)) return;
+      event.preventDefault();
+      openHistory();
+    };
+    window.addEventListener("keydown", search);
+    return () => window.removeEventListener("keydown", search);
+  }, [openHistory]);
+
+  const currentMission = useMemo(() => {
+    if (!sessionId) return undefined;
+    const map = loadTaskSessionMap();
+    const roots = tasksList.filter(task => !task.parent_task_id && (task.session_id || map[task.id]) === sessionId);
+    return roots.find(task => isTaskActiveStatus(task.status)) ?? roots[0];
+  }, [sessionId, tasksList]);
+
+  const loadMission = useCallback(async (id: string): Promise<MissionDetails> => {
+    const path = `/api/tasks/${encodeURIComponent(id)}`;
+    const [status, events] = await Promise.all([
+      E2E_WEB
+        ? e2eDaemonGetJson<{ todos?: MissionDetails["todos"] }>(path)
+        : invoke<string>("get_task_status", { taskId: id, port: DAEMON_PORT }).then(raw => JSON.parse(raw) as { todos?: MissionDetails["todos"] }),
+      isSimpleMode ? null : (E2E_WEB ? e2eDaemonGetJson(path + "/events")
+        : invoke("get_task_events", { taskId: id, port: DAEMON_PORT })).catch(() => null),
+    ]);
+    return {
+      todos: (status.todos ?? []).map(item => ({ ...item, title: item.title ?? "", status: normalizeTaskStatus(item.status) })),
+      events: normalizeTaskEventsInvokeResponse(events),
+    };
+  }, [isSimpleMode]);
 
   const sidebarToggleLabel = tab === "chat"
     ? t(rightSidebarOpen ? "sidebar.hide_threads" : "sidebar.show_threads")
     : t(rightSidebarOpen ? "sidebar.hide_tasks" : "sidebar.show_tasks");
 
   return (
-    <div className={`app ui-mode-${uiMode}${mobileSidebarOpen ? " app--sidebar-open" : ""}`}>
+    <div className={`app fusion ui-mode-${uiMode}${mobileSidebarOpen ? " app--sidebar-open" : ""}`}>
       <AppNotificationsSync
         routerError={routerError}
         docError={docError}
@@ -6163,13 +6194,40 @@ function App() {
             onClick={() => setMobileSidebarOpen(false)}
           />
         ) : null}
-        <aside id="primary-navigation" ref={sidebarRef} aria-hidden={narrowSidebar && !mobileSidebarOpen} className={`sidebar-left${mobileSidebarOpen ? " sidebar-left--open" : ""}${sidebarNavCollapsed ? " sidebar-left--collapsed" : ""}`} aria-label="Navigation principale">
+        <aside id="primary-navigation" ref={sidebarRef} aria-hidden={narrowSidebar && !mobileSidebarOpen} className={`sidebar-left${mobileSidebarOpen ? " sidebar-left--open" : ""}${sidebarNavCollapsed ? " sidebar-left--collapsed" : ""}`} aria-label={t("nav.main")}>
           <div className="sidebar-left-top">
-            <button type="button" className="sidebar-mobile-close btn-secondary" onClick={() => setMobileSidebarOpen(false)} aria-label={t("common.close")}>{t("common.close")}</button>
-            <h1 className="logo">Akasha</h1>
-            <p className="tagline">Local-first AI assistant</p>
+            <h1 className="logo" aria-label="Akasha"><FusionMark size={30} /><span className="fusion-nav-label">Akasha</span></h1>
+            <SidebarToggle collapsed={sidebarNavCollapsed}
+              label={sidebarNavCollapsed ? t("nav.open_sidebar") : t("nav.toggle_sidebar")}
+              onClick={() => setSidebarNavCollapsed(c => !c)} />
+            <button type="button" className="sidebar-mobile-close btn-secondary" onClick={() => setMobileSidebarOpen(false)} aria-label={t("common.close")}>
+              <FusionIcon name="close" />
+            </button>
           </div>
-          <AppNavigation tab={tab} setTab={(t) => { setTab(t); setMobileSidebarOpen(false); }} t={t} simple={isSimpleMode} collapsed={sidebarNavCollapsed} onToggleCollapse={() => setSidebarNavCollapsed((c) => !c)} />
+          <div className="fusion-nav-scroll">
+            <button type="button" className="fusion-new" title={t("chat.new_thread")} aria-label={t("chat.new_thread")}
+              onClick={() => {
+                setTab("chat");
+                setConsumerHome(false);
+                setMobileSidebarOpen(false);
+                createChatThread();
+                requestAnimationFrame(() => chatInputRef.current?.focus());
+              }}>
+              <FusionIcon name="new" /><span className="fusion-nav-label">{t("chat.new_thread")}</span>
+            </button>
+            <button type="button" className="fusion-search" title={historyLabel} aria-label={historyLabel}
+              aria-keyshortcuts="Control+k Meta+k" onClick={openHistory}>
+              <FusionIcon name="search" /><span className="fusion-nav-label">{en ? "Search" : "Rechercher"}</span><kbd>Ctrl K</kbd>
+            </button>
+            <AppNavigation tab={tab} setTab={(t) => { setTab(t); setMobileSidebarOpen(false); }} t={t} simple={isSimpleMode} collapsed={sidebarNavCollapsed} />
+            <FusionThreads threads={sortedChatThreads} activeId={sessionId ?? ""} locale={locale}
+              onSelect={id => {
+                setTab("chat");
+                setConsumerHome(false);
+                setMobileSidebarOpen(false);
+                void selectChatThread(id);
+              }} onHistory={openHistory} />
+          </div>
           <div className="sidebar-left-bottom">
             <div className="daemon-status" role="status" aria-live="polite">
               <span
@@ -6184,12 +6242,12 @@ function App() {
             </div>
             <button
               type="button"
-              className="btn-secondary sidebar-resume-btn"
+              className="btn-secondary sidebar-resume-btn" aria-label={en ? "Resume" : "Reprendre"}
               disabled={!health?.ok || resumeBriefBusy || !sessionId?.trim()}
               onClick={() => void handleResumeBrief()}
               title={locale === "en" ? "Fetch session resume brief from daemon" : "Charger le brief de reprise depuis le daemon"}
             >
-              {resumeBriefBusy ? "…" : locale === "en" ? "Resume" : "Reprendre"}
+              <FusionIcon name="history" /><span className="fusion-nav-label">{resumeBriefBusy ? "…" : en ? "Resume" : "Reprendre"}</span>
             </button>
             {Object.keys(pendingHumanInput).length > 0 && (
               <div ref={pendingNotifRef} className="header-pending-actions" role="region" aria-label={t("pending_actions.region_label")}>
@@ -6241,7 +6299,30 @@ function App() {
             <header className={tab === "chat" ? "view-header chat-header" : "view-header"}>
               <div className="view-header-main">
                 <h2 className="view-title">
-                  {t("tabs." + tab)}
+                  {inChat ? <>
+                    {activeThread?.folder && <span className="fusion-breadcrumb"><FusionIcon name="folder" /><span className="fusion-folder-name">{activeThread.folder}</span><span aria-hidden>›</span></span>}
+                    <select
+                      className="chat-thread-picker"
+                      aria-label={t("chat.threads_title")}
+                      value={sessionId ?? ""}
+                      onChange={(e) => void selectChatThread(e.target.value)}
+                    >
+                      {!sessionId && <option value="" disabled>{t("chat.thread_new")}</option>}
+                      {chatThreadOptions}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-tiny chat-thread-new"
+                      title={t("chat.new_thread")}
+                      aria-label={t("chat.new_thread")}
+                      onClick={() => {
+                        createChatThread();
+                        chatInputRef.current?.focus();
+                      }}
+                    >
+                      <span aria-hidden="true">+</span>
+                    </button>
+                  </> : t("tabs." + tab)}
                   <InfoTip label={t("tabs." + tab)} content={isSimpleMode ? t("settings.ui_mode_hint") : t("chat.follow_tasks")} />
                 </h2>
               </div>
@@ -6267,6 +6348,20 @@ function App() {
                 <Tooltip content={uiMode === "simple" ? t("settings.ui_mode_simple") : t("settings.ui_mode_expert")}>
                   <span className="view-mode-badge">{uiMode === "simple" ? t("settings.ui_mode_simple") : t("settings.ui_mode_expert")}</span>
                 </Tooltip>
+                <button type="button" className="fusion-icon-button" aria-label={quickThemeLabel}
+                  title={quickThemeLabel} onClick={() => setThemeAndSave(lightTheme ? quickThemes.current.dark : quickThemes.current.light)}>
+                  <FusionIcon name={lightTheme ? "moon" : "sun"} />
+                </button>
+                {inChat && (
+                  <button type="button" className="fusion-icon-button fusion-open" aria-pressed={studio.open}
+                    title={studioLabel} aria-label={studioLabel}
+                    onClick={() => studio.draft ? studio.toggle() : showDocument({
+                      title: activeThread?.title || (en ? "Untitled document" : "Document sans titre"),
+                      markdown: "", source: "blank",
+                    })}>
+                    <FusionIcon name="document" /><span>{en ? "Studio" : "Atelier"}</span>
+                  </button>
+                )}
                 <Tooltip content={health?.ok ? t("status.daemon_ok") : t("status.daemon_off")}>
                   <span
                     className={`daemon-status ${health?.ok ? "daemon-status-ok" : "daemon-status-off"}`}
@@ -6285,12 +6380,23 @@ function App() {
                       aria-expanded={rightSidebarOpen}
                       aria-label={sidebarToggleLabel}
                     >
-                      {tab === "chat" ? t("chat.threads_title") : rightSidebarOpen ? "▐" : "▌"}
+                      <FusionIcon name="history" />
                     </button>
                   </Tooltip>
                 )}
               </div>
             </header>
+      {studio.proposal && studio.draft && (
+        <FusionProposal current={studio.draft} proposal={studio.proposal} en={en} onApply={studio.apply} onCancel={studio.dismiss} />
+      )}
+      {savingDraft && (
+        <FusionSaveNote draft={savingDraft} en={en} port={DAEMON_PORT} onCancel={() => setSavingDraft(null)}
+          onSave={note => {
+            setSavedNote(note);
+            setSavingDraft(null);
+            notify({ level: "success", source: "chat", title: en ? "Copy saved in Notes" : "Copie enregistrée dans Notes" });
+          }} />
+      )}
       <main className="main" id="main-content" tabIndex={-1}>
         {/* Onboarding: first steps modal (dismissible, "Ne plus afficher" stored in localStorage) */}
         {showOnboarding && (
@@ -6320,9 +6426,8 @@ function App() {
           </div>
         )}
         {humanInputModalTaskId && pendingHumanInput[humanInputModalTaskId] && (
-          <div className="human-input-overlay" role="dialog" aria-labelledby="human-input-title" aria-modal="true">
-            <div className="human-input-modal">
-              <h2 id="human-input-title">{t("human_input.action_required")}</h2>
+          <FusionDialog key={humanInputModalTaskId} title={t("human_input.action_required")}
+            busy={humanReply.busy} closeLabel={t("common.close")} onCancel={() => setHumanInputModalTaskId(null)}>
               {humanReply.error && <p className="human-input-error" role="alert">{humanReply.error}</p>}
               <p className="human-input-question">{pendingHumanInput[humanInputModalTaskId].question}</p>
               {pendingHumanInput[humanInputModalTaskId].parent_task_id && (
@@ -6364,6 +6469,7 @@ function App() {
                 ) : null}
                 <textarea
                   id="human-input-free-textarea"
+                  aria-label={pendingHumanInput[humanInputModalTaskId].choices?.length ? undefined : t("human_input.placeholder")}
                   disabled={humanReply.busy}
                   rows={3}
                   value={humanInputFreeText}
@@ -6372,7 +6478,7 @@ function App() {
                 />
                 <button
                   id="human-input-submit-btn"
-                  disabled={humanReply.busy}
+                  disabled={humanReply.busy || !humanInputFreeText.trim()}
                   type="button"
                   onClick={async () => {
                     const text = humanInputFreeText.trim();
@@ -6384,11 +6490,7 @@ function App() {
                 </button>
               </div>
               )}
-              <button type="button" className="human-input-close" onClick={() => setHumanInputModalTaskId(null)} aria-label={t("common.close")}>
-                ×
-              </button>
-            </div>
-          </div>
+          </FusionDialog>
         )}
         {handoffDialogOpen && (
           <div className="human-input-overlay" role="dialog" aria-modal="true">
@@ -6619,144 +6721,123 @@ function App() {
         {tab==="chat"&&isSimpleMode&&consumerBuild&&!consumerHome?<button type="button" className="btn-secondary" onClick={()=>setConsumerHome(true)}>Revenir à mes usages</button>:null}
         {tab==="chat"&&isSimpleMode&&consumerBuild&&consumerHome?<ConsumerHome fetchEndpoint={fetchSystemEndpoint} daemonPort={DAEMON_PORT} locale={locale} onChat={()=>setConsumerHome(false)} onMemory={()=>setTab("memory")} t={t} readFileAsBase64={readFileAsBase64}/>:null}
         {tab === "chat" && !(isSimpleMode&&consumerBuild&&consumerHome) && (
-          <section
-            id="panel-chat"
-            role="tabpanel"
-            aria-labelledby="tab-chat"
-            className="panel chat-panel chat-panel-centered"
+          <FusionWorkspace studio={studio} sessionId={sessionId} folder={activeThread?.folder} locale={locale}
+            active={!!currentMission && isTaskActiveStatus(currentMission.status)}
+            onOpenSource={setTab} onSave={setSavingDraft}
+            onAttach={draft => {
+              setChatResearchContext(null);
+              setChatNoteContext({ noteId: "", title: draft.title, markdown: draft.markdown });
+              requestAnimationFrame(() => chatInputRef.current?.focus());
+            }}
+            dualPane={chatDualPane}
+            onToggleDual={() => {
+              const next = !chatDualPane;
+              setChatDualPane(next);
+              try {
+                localStorage.setItem(CHAT_DUAL_PANE_KEY, next ? "1" : "0");
+              } catch {
+                /* ignore */
+              }
+              if (next && !dualPaneSessionId) {
+                const other = filteredChatThreads.find((th) => th.id !== sessionId);
+                setDualPaneSessionId(other?.id ?? null);
+              }
+            }}
           >
+            {chatDualPane ? (
+              <select
+                className="settings-theme-select"
+                aria-label={locale === "en" ? "Second session" : "Seconde session"}
+                value={dualPaneSessionId ?? ""}
+                onChange={(e) => setDualPaneSessionId(e.target.value || null)}
+              >
+                <option value="">{locale === "en" ? "Select session…" : "Choisir une session…"}</option>
+                {filteredChatThreads
+                  .filter((th) => th.id !== sessionId)
+                  .map((th) => (
+                    <option key={th.id} value={th.id}>
+                      {chatThreadLabel(th)}
+                    </option>
+                  ))}
+              </select>
+            ) : null}
             {chatIncognito ? (
               <p className="chat-incognito-banner" role="status">
                 {locale === "en" ? "Incognito — memory promotion disabled for this session." : "Incognito — promotion mémoire désactivée pour cette session."}
               </p>
             ) : null}
-            <ActiveWorkDrawer
-              locale={locale}
-              tasks={activeWorkTasks}
-              simple={isSimpleMode}
-              onOpenTask={(taskId) => openChatTaskDetail(taskId)}
-              onOpenSession={(sid) => void selectChatThread(sid)}
-              onCancel={async (taskId) => {
-                try {
-                  if (E2E_WEB) {
-                    await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(taskId)}/cancel`), {
-                      method: "POST",
-                    });
-                  } else {
-                    await invoke("cancel_task", { taskId, port: DAEMON_PORT });
-                  }
-                  void fetchTasksList({ silent: true });
-                } catch (e) {
-                  console.error(e);
-                }
-              }}
-              onCancelChildren={async (parentTaskId) => {
-                const kids = activeWorkTasks.filter((t) => t.parent_task_id === parentTaskId);
-                for (const k of kids) {
+            <div className="fusion-work">
+              {studio.view === "mission" && (
+                <FusionMission key={currentMission?.id} locale={locale} task={currentMission} tasks={tasksList}
+                  simple={isSimpleMode} onLoad={loadMission} onDetail={openChatTaskDetail} onTasks={() => setTab("tasks")} />
+              )}
+              <ActiveWorkDrawer
+                locale={locale}
+                tasks={activeWorkTasks}
+                simple={isSimpleMode}
+                onOpenTask={(taskId) => openChatTaskDetail(taskId)}
+                onOpenSession={(sid) => void selectChatThread(sid)}
+                onCancel={async (taskId) => {
                   try {
                     if (E2E_WEB) {
-                      await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(k.id)}/cancel`), {
+                      await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(taskId)}/cancel`), {
                         method: "POST",
                       });
                     } else {
-                      await invoke("cancel_task", { taskId: k.id, port: DAEMON_PORT });
+                      await invoke("cancel_task", { taskId, port: DAEMON_PORT });
                     }
+                    void fetchTasksList({ silent: true });
                   } catch (e) {
                     console.error(e);
                   }
-                }
-                void fetchTasksList({ silent: true });
-              }}
-              onCancelTree={async (rootTaskId) => {
-                try {
-                  if (E2E_WEB) {
-                    await fetch(
-                      e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(rootTaskId)}/cancel-tree`),
-                      { method: "POST" },
-                    );
-                  } else {
-                    await invoke("cancel_task_tree", { taskId: rootTaskId, port: DAEMON_PORT });
-                  }
-                  void fetchTasksList({ silent: true });
-                } catch (e) {
-                  console.error(e);
-                }
-              }}
-              onPause={async (taskId) => {
-                try {
-                  if (E2E_WEB) {
-                    await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(taskId)}/pause`), {
-                      method: "POST",
-                    });
-                  } else {
-                    await invoke("pause_task", { taskId, port: DAEMON_PORT });
-                  }
-                  void fetchTasksList({ silent: true });
-                } catch (e) {
-                  console.error(e);
-                }
-              }}
-            />
-            <div className="chat-dual-pane-toolbar">
-              <select
-                className="chat-thread-picker"
-                aria-label={t("chat.threads_title")}
-                value={sessionId ?? ""}
-                onChange={(e) => void selectChatThread(e.target.value)}
-              >
-                {!sessionId && <option value="" disabled>{t("chat.thread_new")}</option>}
-                {chatThreadOptions}
-              </select>
-              <button
-                type="button"
-                className="btn-secondary btn-tiny chat-thread-new"
-                title={t("chat.new_thread")}
-                aria-label={t("chat.new_thread")}
-                onClick={() => {
-                  createChatThread();
-                  chatInputRef.current?.focus();
                 }}
-              >
-                <span aria-hidden="true">+</span>
-                <span className="chat-toolbar-long">{t("chat.new_thread")}</span>
-              </button>
-              <button
-                type="button"
-                className={`btn-secondary btn-tiny ${chatDualPane ? "active" : ""}`}
-                aria-pressed={chatDualPane}
-                onClick={() => {
-                  const next = !chatDualPane;
-                  setChatDualPane(next);
+                onCancelChildren={async (parentTaskId) => {
+                  const kids = activeWorkTasks.filter((t) => t.parent_task_id === parentTaskId);
+                  for (const k of kids) {
+                    try {
+                      if (E2E_WEB) {
+                        await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(k.id)}/cancel`), {
+                          method: "POST",
+                        });
+                      } else {
+                        await invoke("cancel_task", { taskId: k.id, port: DAEMON_PORT });
+                      }
+                    } catch (e) {
+                      console.error(e);
+                    }
+                  }
+                  void fetchTasksList({ silent: true });
+                }}
+                onCancelTree={async (rootTaskId) => {
                   try {
-                    localStorage.setItem(CHAT_DUAL_PANE_KEY, next ? "1" : "0");
-                  } catch {
-                    /* ignore */
-                  }
-                  if (next && !dualPaneSessionId) {
-                    const other = filteredChatThreads.find((th) => th.id !== sessionId);
-                    setDualPaneSessionId(other?.id ?? null);
+                    if (E2E_WEB) {
+                      await fetch(
+                        e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(rootTaskId)}/cancel-tree`),
+                        { method: "POST" },
+                      );
+                    } else {
+                      await invoke("cancel_task_tree", { taskId: rootTaskId, port: DAEMON_PORT });
+                    }
+                    void fetchTasksList({ silent: true });
+                  } catch (e) {
+                    console.error(e);
                   }
                 }}
-              >
-                {locale === "en" ? "Dual pane" : "Double panneau"}
-              </button>
-              {chatDualPane ? (
-                <select
-                  className="settings-theme-select"
-                  aria-label={locale === "en" ? "Second session" : "Seconde session"}
-                  value={dualPaneSessionId ?? ""}
-                  onChange={(e) => setDualPaneSessionId(e.target.value || null)}
-                >
-                  <option value="">{locale === "en" ? "Select session…" : "Choisir une session…"}</option>
-                  {filteredChatThreads
-                    .filter((th) => th.id !== sessionId)
-                    .map((th) => (
-                      <option key={th.id} value={th.id}>
-                        {chatThreadLabel(th)}
-                      </option>
-                    ))}
-                </select>
-              ) : null}
+                onPause={async (taskId) => {
+                  try {
+                    if (E2E_WEB) {
+                      await fetch(e2eDaemonHttpUrl(`/api/tasks/${encodeURIComponent(taskId)}/pause`), {
+                        method: "POST",
+                      });
+                    } else {
+                      await invoke("pause_task", { taskId, port: DAEMON_PORT });
+                    }
+                    void fetchTasksList({ silent: true });
+                  } catch (e) {
+                    console.error(e);
+                  }
+                }}
+              />
             </div>
             {(companionBubbleText || messages.length > 0 || Object.keys(runningTaskChips).length > 0) && (
               <div className="chat-panel-top">
@@ -6805,7 +6886,7 @@ function App() {
                     )}
                     {Object.keys(runningTaskChips).length > 0 && (
                       <button type="button" className="btn-secondary chat-toolbar-btn" onClick={() => setTab("tasks")}>
-                        {t("chat.active_tasks").replace("{{count}}", String(Object.keys(runningTaskChips).length))}
+                        {activeTasksLabel}
                       </button>
                     )}
                   </div>
@@ -6833,11 +6914,12 @@ function App() {
                 ) : null}
               </div>
             )}
-            <ChatViewport key={sessionId} jumpLabel={t("chat.jump_latest")}>
+            <ChatViewport key={sessionId} empty={messages.length === 0} jumpLabel={t("chat.jump_latest")}>
               {historyLoading && messages.length === 0 ? (
                 <p className="chat-placeholder" role="status">{t("chat.history_loading")}</p>
               ) : messages.length === 0 ? (
                 <div className="chat-placeholder">
+                  <FusionMark size={50} />
                   <h3>{t("chat.start_title")}</h3>
                   <p>{t("chat.start_hint")}</p>
                   <div className="chat-starters">
@@ -6852,6 +6934,11 @@ function App() {
                 </div>
               ) : (
                 <ChatRenderer
+                  documentOpen={!!studio.draft?.markdown.trim()}
+                  onOpenDocument={({ text }) => showDocument({
+                    title: activeThread ? chatThreadLabel(activeThread) : (en ? "Draft" : "Brouillon"),
+                    markdown: text, source: "chat",
+                  })}
                   messages={messages}
                   locale={locale}
                   parseAskUser={parseAskUserMessage}
@@ -6953,7 +7040,7 @@ function App() {
               )}
               {isSimpleMode && Object.keys(runningTaskChips).length > 0 && (
                 <div className="chat-task-summary-bar">
-                  <span>{t("chat.active_tasks").replace("{{count}}", String(Object.keys(runningTaskChips).length))}</span>
+                  <span>{activeTasksLabel}</span>
                   <button type="button" className="chat-task-summary-btn" onClick={() => setTab("tasks")}>{t("chat.open_tasks")}</button>
                   {Object.keys(pendingHumanInput).map(tid => <button key={tid} type="button" className="chat-task-summary-btn"
                     onClick={() => { setHumanInputModalTaskId(tid); setHumanInputFreeText(""); }}>
@@ -7160,7 +7247,11 @@ function App() {
               if (!pending || !pendingTaskId) return null;
               return (
                 <div ref={chatInlineReplyRef} className="chat-inline-human-reply" role="form" aria-labelledby="inline-reply-label">
-                  <h3 id="inline-reply-label" className="chat-inline-human-reply-title">Répondre à l&apos;agent</h3>
+                  <h3 id="inline-reply-label" className="chat-inline-human-reply-title">
+                    {pending.expires_at
+                      ? (en ? "Reply by " : "Répondre avant ") + new Date(pending.expires_at).toLocaleTimeString(locale)
+                      : (en ? "Reply to the agent" : "Répondre à l’agent")}
+                  </h3>
                   <p className="chat-inline-human-reply-question">{pending.question}</p>
                   {pending.context && <p className="chat-inline-human-reply-context">{pending.context}</p>}
                   {pending.choices?.length ? (
@@ -7340,51 +7431,11 @@ function App() {
                 </div>
               </Tooltip>
             )}
-            <ChatCompositionBar
-              locale={locale}
-              agentMode={chatAgentMode}
-              onAgentModeChange={(v) => {
-                setChatAgentMode(v);
-                try {
-                  localStorage.setItem(CHAT_AGENT_MODE_KEY, v ? "1" : "0");
-                } catch {
-                  /* ignore */
-                }
-              }}
-              composerMode={composerMode}
-              onComposerModeChange={(v) => {
-                setComposerMode(v);
-                try {
-                  localStorage.setItem(CHAT_COMPOSER_MODE_KEY, v);
-                } catch {
-                  /* ignore */
-                }
-              }}
-              webSearchEnabled={chatWebSearch}
-              onWebSearchChange={(v) => {
-                setChatWebSearch(v);
-                try {
-                  localStorage.setItem(CHAT_WEB_SEARCH_KEY, v ? "1" : "0");
-                } catch {
-                  /* ignore */
-                }
-              }}
-              incognito={chatIncognito}
-              onIncognitoChange={(v) => {
-                setChatIncognito(v);
-                try {
-                  localStorage.setItem(CHAT_INCOGNITO_KEY, v ? "1" : "0");
-                } catch {
-                  /* ignore */
-                }
-              }}
-              disabled={loading}
-            />
             </div>
-            <RemoteConsentPicker fetchEndpoint={fetchSystemEndpoint} value={remoteConsents} onChange={setRemoteConsents} disabled={loading} locale={locale} />
             <div className="input-area">
               <input
                 ref={fileInputRef}
+                tabIndex={-1}
                 type="file"
                 multiple
                 accept="image/*,.txt,.md,.pdf,.csv"
@@ -7393,6 +7444,29 @@ function App() {
                 aria-hidden
               />
               <div className="input-group" role="group" aria-label={locale === "en" ? "Compose message" : "Composer un message"}>
+                <label htmlFor="chat-input" className="sr-only">
+                  {locale === "en" ? "Your message" : "Votre message"}
+                </label>
+                <textarea
+                  ref={chatInputRef}
+                  id="chat-input"
+                  rows={2}
+                  className="input-group-field"
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
+                    e.preventDefault();
+                    if (historyLoading) return;
+                    const mode = e.altKey ? "follow_up"
+                      : Object.keys(runningTaskChips).length > 0 ? "steering" : "immediate";
+                    setChatDeliveryMode(mode);
+                    void handleSend(undefined, undefined, mode);
+                  }}
+                  placeholder={locale === "en" ? "Your message…" : "Votre message…"}
+                  disabled={loading}
+                  aria-describedby="send-hint"
+                />
                 <div className="input-group-prepend">
                   <button
                     type="button"
@@ -7414,73 +7488,134 @@ function App() {
                     <MonoIcon name="note" />
                     <span className="input-group-btn-label">{t("notes.insert_in_chat_short")}</span>
                   </button>
-                  {voiceStatus?.stt_configured ? (
+                  {voiceStatus?.stt_configured || voice.phase !== "idle" ? (
                     <button
                       type="button"
                       className={`input-group-btn btn-secondary chat-voice-btn ${voiceRecording ? "recording" : ""}`}
-                      onClick={handleVoiceMessageToggle}
-                      disabled={loading || (historyLoading && !voiceRecording)}
+                      onClick={() => void voice.toggle()}
+                      disabled={voiceBusy || (!voiceRecording && (loading || historyLoading))}
+                      aria-busy={voiceBusy}
+                      aria-describedby={voiceRecording ? "voice-notice" : undefined}
                       aria-label={
                         voiceRecording
                           ? locale === "en"
-                            ? "Stop recording and send"
-                            : "Arrêter l'enregistrement et envoyer"
+                            ? "Stop and send voice message"
+                            : "Arrêter et envoyer le message vocal"
                           : locale === "en"
                             ? "Voice message"
                             : "Message vocal"
                       }
                       title={voiceRecording ? (locale === "en" ? "Stop and send" : "Arrêter et envoyer") : locale === "en" ? "Voice message" : "Message vocal"}
                     >
-                      {voiceRecording ? (
-                        <span className="chat-voice-btn-inner">● {locale === "en" ? "Recording…" : "Enregistrement…"}</span>
+                      {voiceBusy ? (
+                        <span role="status">{voice.phase === "requesting"
+                          ? (en ? "Connecting…" : "Connexion…")
+                          : (en ? "Transcribing…" : "Transcription…")}</span>
+                      ) : voiceRecording ? (
+                        <span className="chat-voice-btn-inner">■ {en ? "Stop and send" : "Arrêter et envoyer"}</span>
                       ) : (
                         <MonoIcon name="mic" />
                       )}
                     </button>
                   ) : null}
+                  {voiceStatus?.stt_configured && voice.phase === "idle" && voice.inputs.length > 1 && (
+                    <select
+                      className="chat-voice-device"
+                      aria-label={en ? "Microphone input" : "Choisir le microphone"}
+                      title={voice.inputs.find(input => input.deviceId === voice.deviceId)?.label ??
+                        (en ? "Default microphone" : "Microphone par défaut")}
+                      value={voice.deviceId}
+                      onChange={event => voice.setDeviceId(event.target.value)}
+                    >
+                      <option value="">{en ? "Default microphone" : "Microphone par défaut"}</option>
+                      {voice.inputs.map(input => (
+                        <option key={input.deviceId} value={input.deviceId}>{input.label}</option>
+                      ))}
+                    </select>
+                  )}
+                  {voice.phase !== "idle" && (
+                    <button type="button" className="input-group-btn btn-secondary" onClick={voice.cancel}
+                      aria-label={en ? "Cancel voice message" : "Annuler le message vocal"}
+                      title={en ? "Cancel voice message" : "Annuler le message vocal"}>×</button>
+                  )}
                 </div>
-                <label htmlFor="chat-input" className="sr-only">
-                  {locale === "en" ? "Your message" : "Votre message"}
-                </label>
-                <textarea
-                  ref={chatInputRef}
-                  id="chat-input"
-                  rows={2}
-                  className="input-group-field"
-                  value={message}
-                  onChange={(e) => setMessage(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
-                    e.preventDefault();
-                    if (historyLoading) return;
-                    const mode = e.altKey ? "follow_up"
-                      : Object.keys(runningTaskChips).length > 0 ? "steering" : "immediate";
-                    setChatDeliveryMode(mode);
-                    void handleSend(undefined, false, mode);
-                  }}
-                  placeholder={locale === "en" ? "Your message…" : "Votre message…"}
-                  disabled={loading}
-                  aria-describedby="send-hint"
-                />
-                <div className="input-group-append">
-                  <button
-                    type="button"
-                    className="input-group-btn btn-primary"
-                    onClick={() => handleSend()}
-                    disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
-                    aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
-                  >
-                    {locale === "en" ? "Send" : "Envoyer"}
-                  </button>
+                <div className="fusion-composer-options">
+                  <ChatCompositionBar
+                    locale={locale}
+                    agentMode={chatAgentMode}
+                    onAgentModeChange={(v) => {
+                      setChatAgentMode(v);
+                      try {
+                        localStorage.setItem(CHAT_AGENT_MODE_KEY, v ? "1" : "0");
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                    composerMode={composerMode}
+                    onComposerModeChange={(v) => {
+                      setComposerMode(v);
+                      try {
+                        localStorage.setItem(CHAT_COMPOSER_MODE_KEY, v);
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                    webSearchEnabled={chatWebSearch}
+                    onWebSearchChange={(v) => {
+                      setChatWebSearch(v);
+                      try {
+                        localStorage.setItem(CHAT_WEB_SEARCH_KEY, v ? "1" : "0");
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                    incognito={chatIncognito}
+                    onIncognitoChange={(v) => {
+                      setChatIncognito(v);
+                      try {
+                        localStorage.setItem(CHAT_INCOGNITO_KEY, v ? "1" : "0");
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                    disabled={loading}
+                  />
+                  <div className="input-group-append">
+                    <button
+                      type="button"
+                      className="input-group-btn btn-primary"
+                      onClick={() => handleSend()}
+                      disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
+                      aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
+                      title={en ? "Send message" : "Envoyer le message"}
+                    >
+                      <FusionIcon name="arrow" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
+            {voiceRecording && (
+              <div className="chat-voice-notice">
+                <span id="voice-notice" role="status">{en
+                  ? "Sending shares the recording with the transcription service. Voice services may be external."
+                  : "L’envoi transmet l’audio au service de transcription. Les services vocaux peuvent être externes."}</span>
+                {voiceStatus?.tts_configured && (
+                  <label>
+                    <input type="checkbox" checked={voice.readAloud} onChange={e => voice.setReadAloud(e.target.checked)} />
+                    {en ? "Send this reply to speech synthesis" : "Envoyer cette réponse au service de synthèse vocale"}
+                  </label>
+                )}
+              </div>
+            )}
+            <RemoteConsentPicker fetchEndpoint={fetchSystemEndpoint} value={remoteConsents} onChange={setRemoteConsents}
+              disabled={loading} locale={locale} hasVoice={voiceStatus?.stt_configured} />
             <p id="send-hint" className="hint chat-send-hint">
               {locale === "en"
                 ? "Enter to send · Shift+Enter for a new line · Alt+Enter to queue after the current task"
                 : "Entrée pour envoyer · Maj+Entrée pour une nouvelle ligne · Alt+Entrée pour envoyer après la tâche en cours"}
             </p>
-          </section>
+          </FusionWorkspace>
         )}
 
         {(tab === "compare" || visitedTabs.has("compare")) && (
@@ -7524,7 +7659,7 @@ function App() {
         {(tab === "notes" || visitedTabs.has("notes")) && (
           <section id="panel-notes" role="tabpanel" aria-labelledby="tab-notes" className="panel notes-panel-wrap" hidden={tab !== "notes"}>
             <ConsumerOrganizationPanel fetchEndpoint={fetchSystemEndpoint} locale={locale} />
-            <NotesPanel t={t} locale={locale} daemonPort={DAEMON_PORT} onDiscussNote={discussNote} />
+            <NotesPanel createdNote={savedNote} t={t} locale={locale} daemonPort={DAEMON_PORT} onDiscussNote={discussNote} />
           </section>
         )}
 
@@ -7834,7 +7969,7 @@ function App() {
             {!tasksLoading && tasksList.length === 0 && <div className="task-empty-intro">
               <h3>{locale === "en" ? "Start your first task" : "Commencez votre première tâche"}</h3>
               <p>{locale === "en" ? "Create a task here or describe what you need in Chat. Its progress and result will appear here." : "Créez une tâche ici ou décrivez votre besoin dans le Chat. Son avancement et son résultat apparaîtront ici."}</p>
-              <button type="button" className="btn-secondary" onClick={() => setTab("chat")}>{locale === "en" ? "Open Chat" : "Ouvrir le Chat"}</button>
+              <button type="button" className="btn-secondary" onClick={() => { setConsumerHome(false); resetView(); setTab("chat"); }}>{locale === "en" ? "Open Chat" : "Ouvrir le Chat"}</button>
             </div>}
             {!tasksLoading && tasksList.length > 0 && isSimpleMode && (
               <div className="task-simple-details">
@@ -7843,6 +7978,8 @@ function App() {
                 <button type="button" className="btn-secondary" onClick={() => {
                   const sid = selectedTask?.session_id ?? loadTaskSessionMap()[selectedTask?.id ?? ""];
                   if (sid) void selectChatThread(sid);
+                  setConsumerHome(false);
+                  resetView();
                   setTab("chat");
                 }}>
                   {locale === "en" ? "Open Chat" : "Ouvrir le Chat"}
@@ -11321,7 +11458,7 @@ function App() {
         </div>
 
         {rightSidebarOpen && !(tab==="chat"&&isSimpleMode&&consumerBuild&&consumerHome) && (
-          <aside className="sidebar-right" aria-label={tab === "chat" ? t("sidebar.threads_panel") : t("sidebar.tasks_panel")}>
+          <aside ref={historyPanelRef} className="sidebar-right" aria-label={tab === "chat" ? t("sidebar.threads_panel") : t("sidebar.tasks_panel")}>
             <div className="sidebar-right-header">
               <h3 className="sidebar-right-title">{tab === "chat" ? t("chat.threads_title") : t("tabs.tasks")}</h3>
               <button
@@ -11336,12 +11473,20 @@ function App() {
             <div className="sidebar-right-content">
               {tab === "chat" ? (
                 <>
-                  <button type="button" className="refresh-btn sidebar-right-refresh" onClick={createChatThread}>
+                  <button type="button" className="refresh-btn sidebar-right-refresh" onClick={() => { createChatThread(); closeDrawer(); }}>
                     {t("chat.new_thread")}
                   </button>
                   <div className="sidebar-right-search-wrap">
                     <input
                       type="search"
+                      ref={historySearchRef}
+                      data-initial-focus
+                      onKeyDown={event => {
+                        if (event.key === "Escape" && !chatThreadSearch) {
+                          setTaskSidebarOpen(false);
+                          chatInputRef.current?.focus();
+                        }
+                      }}
                       className="sidebar-right-search"
                       placeholder={locale === "en" ? "Search sessions..." : "Rechercher une session..."}
                       value={chatThreadSearch}
@@ -11397,11 +11542,12 @@ function App() {
                                 className="sidebar-right-task-card-inner"
                                 role="button"
                                 tabIndex={0}
-                                onClick={() => void selectChatThread(th.id)}
+                                onClick={() => { void selectChatThread(th.id); closeDrawer(); }}
                                 onKeyDown={(e) => {
                                   if (e.key === "Enter" || e.key === " ") {
                                     e.preventDefault();
                                     void selectChatThread(th.id);
+                                    closeDrawer();
                                   }
                                 }}
                               >
@@ -11460,9 +11606,10 @@ function App() {
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void forkChatThread(th.id);
+                                    closeDrawer();
                                   }}
                                 >
-                                  {locale === "en" ? "Fork" : "Fork"}
+                                  {en ? "Fork" : "Dupliquer"}
                                 </button>
                                 <button
                                   type="button"
@@ -11589,11 +11736,11 @@ function App() {
                           className={"sidebar-right-task-card-inner task-tree-row" + (row.depth > 0 ? " task-tree-row-child" : " task-tree-row-root")}
                           role="button"
                           tabIndex={0}
-                          onClick={() => { setTasksSelected(tasksList.findIndex((x) => x.id === task.id)); setTab("tasks"); }}
+                          onClick={() => { closeDrawer(); setTasksSelected(tasksList.findIndex((x) => x.id === task.id)); setTab("tasks"); }}
                           onKeyDown={(e) => {
                             if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
-                              setTasksSelected(tasksList.findIndex((x) => x.id === task.id));
+                              closeDrawer(); setTasksSelected(tasksList.findIndex((x) => x.id === task.id));
                               setTab("tasks");
                             }
                             if (e.key === "ArrowRight" && row.hasChildren && row.isCollapsed) {
@@ -11661,7 +11808,7 @@ function App() {
                           <button
                             type="button"
                             className="sidebar-right-task-view-btn"
-                            onClick={(e) => { e.stopPropagation(); setTasksSelected(tasksList.findIndex((x) => x.id === task.id)); setTab("tasks"); }}
+                            onClick={(e) => { e.stopPropagation(); closeDrawer(); setTasksSelected(tasksList.findIndex((x) => x.id === task.id)); setTab("tasks"); }}
                           >
                             {isSimpleMode ? t("tasks.open") : t("tasks.view_task")}
                           </button>

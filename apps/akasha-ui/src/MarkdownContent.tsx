@@ -198,7 +198,13 @@ function MarkdownDataImage({ src, alt }: { src: string; alt: string }) {
   );
 }
 
-type MarkdownContentProps = { allowEmbeddedMedia?: boolean; children?: string; className?: string; onPathClick?: (path: string, openFolder?: boolean) => void };
+type MarkdownContentProps = {
+  chapterTimes?: boolean;
+  allowEmbeddedMedia?: boolean;
+  children?: string;
+  className?: string;
+  onPathClick?: (path: string, openFolder?: boolean) => void;
+};
 
 /** Server-side HTML for research export / preview windows (same pipeline as chat markdown). */
 export function renderMarkdownStaticHtml(children: string): string {
@@ -230,7 +236,7 @@ export function renderMarkdownStaticHtml(children: string): string {
 }
 
 /** Lazy-loaded markdown renderer to reduce initial bundle (react-markdown + remark-gfm in separate chunk). */
-export default function MarkdownContent({ children = "", className, onPathClick, allowEmbeddedMedia = true }: MarkdownContentProps) {
+export default function MarkdownContent({ children = "", className, onPathClick, allowEmbeddedMedia = true, chapterTimes }: MarkdownContentProps) {
   const { t } = useI18n();
   const processed = preprocessDataUrlAudio(preprocessDataUrlImages(children));
   const pretty = autoFormatLongUnstructuredPlainText(processed);
@@ -241,6 +247,12 @@ export default function MarkdownContent({ children = "", className, onPathClick,
         rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
         urlTransform={markdownUrlTransform}
         components={{
+          h2: chapterTimes ? ({ children: heading }) => {
+            const match = typeof heading === "string" && /^(\d{1,3}:[0-5]\d(?::[0-5]\d)?)\s+[·•—–-]\s+(.+)$/.exec(heading);
+            return match
+              ? <h2 className="chapter-heading"><span>{match[1]}</span>{" "}{match[2]}</h2>
+              : <h2>{heading}</h2>;
+          } : "h2",
           img: ({ src, alt, ...props }) => {
             if (!allowEmbeddedMedia) return alt ?? null;
             if (!src || src.trim() === "") return null;

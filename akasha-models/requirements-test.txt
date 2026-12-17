@@ -1,0 +1,3 @@
+-r stt/requirements.txt
+-r tts/requirements.txt
+httpx>=0.24

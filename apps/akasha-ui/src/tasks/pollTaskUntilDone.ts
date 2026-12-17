@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { resolveTaskUsage, type ModelUsageStats } from "../modelUsage";
 import { isTaskTerminalStatus, mergeTaskEvents, normalizeTaskStatus, type TaskEventRow } from "../taskEvents";
+import type { PendingQuestion } from "./useHumanReply";
 
 type TaskChip = { pct?: number; message?: string };
 
@@ -33,7 +34,6 @@ export type PollTaskUntilDoneDeps = {
   ackTextByTaskRef: MutableRefObject<Record<string, string>>;
   chatMapByTaskIdRef: MutableRefObject<Record<string, ChatMapVisual>>;
   humanInputAutoOpenedRef: MutableRefObject<Set<string>>;
-  replyWithTtsRef: MutableRefObject<boolean>;
   selectedTaskIdForTodosRef: MutableRefObject<string | null>;
   fetchTasksEventsRef: MutableRefObject<(taskId: string) => Promise<void>>;
   chatInputRef: MutableRefObject<HTMLTextAreaElement | null>;
@@ -54,13 +54,11 @@ export type PollTaskUntilDoneDeps = {
   setRunningTaskChips: Dispatch<SetStateAction<Record<string, TaskChip>>>;
   setRunningTaskEvents: Dispatch<SetStateAction<Record<string, TaskEventRow[]>>>;
   setTasksEvents: Dispatch<SetStateAction<TaskEventRow[]>>;
-  setPendingHumanInput: Dispatch<
-    SetStateAction<Record<string, { question: string; context: string; choices?: string[]; request_id?: string }>>
-  >;
+  setPendingHumanInput: Dispatch<SetStateAction<Record<string, PendingQuestion>>>;
   setHumanInputModalTaskId: Dispatch<SetStateAction<string | null>>;
   setChatMapByTaskId: Dispatch<SetStateAction<Record<string, ChatMapVisual>>>;
   setMessages: Dispatch<SetStateAction<ChatMessageRow[]>>;
-  voiceTtsConfigured: boolean;
+  playVoiceReply?: (text: string) => void;
 };
 
 /** Progress messages emitted before real LLM/tool output — not shown as the final chat reply. */
@@ -94,7 +92,7 @@ export async function pollTaskUntilDone(taskId: string, deps: PollTaskUntilDoneD
       const [raw, eventsPayloadRaw, humanInputData] = await Promise.all([
         invoke<string>("get_task_status", { taskId, port: deps.daemonPort }),
         invoke<unknown>("get_task_events", { taskId, port: deps.daemonPort }).catch(() => null),
-        invoke<{ question?: string; context?: string; choices?: string[]; request_id?: string }>("get_task_human_input", {
+        invoke<Partial<PendingQuestion>>("get_task_human_input", {
           taskId,
           port: deps.daemonPort,
         }).catch(() => null),
@@ -188,6 +186,8 @@ export async function pollTaskUntilDone(taskId: string, deps: PollTaskUntilDoneD
             context: humanInputData.context ?? "",
             choices: humanInputData.choices,
             request_id: humanInputData.request_id,
+            parent_task_id: humanInputData.parent_task_id,
+            expires_at: humanInputData.expires_at,
           },
         }));
         if (!deps.humanInputAutoOpenedRef.current.has(taskId)) {
@@ -286,18 +286,7 @@ export async function pollTaskUntilDone(taskId: string, deps: PollTaskUntilDoneD
           }
           delete deps.ackTextByTaskRef.current[taskId];
         }
-        if (deps.replyWithTtsRef.current && deps.voiceTtsConfigured && finalMsg?.trim()) {
-          deps.replyWithTtsRef.current = false;
-          invoke<{ data_url?: string }>("voice_tts", { text: finalMsg, port: deps.daemonPort })
-            .then((r) => {
-              const url = r?.data_url;
-              if (url) {
-                const audio = new Audio(url);
-                audio.play().catch(() => {});
-              }
-            })
-            .catch(() => {});
-        }
+        if (taskForActiveChat && finalMsg.trim()) deps.playVoiceReply?.(finalMsg);
         if (deps.selectedTaskIdForTodosRef.current === taskId) {
           void deps.fetchTasksEventsRef.current(taskId);
         }
@@ -324,7 +313,6 @@ export async function pollTaskUntilDone(taskId: string, deps: PollTaskUntilDoneD
         });
         deps.humanInputAutoOpenedRef.current.delete(taskId);
         deps.setHumanInputModalTaskId((c) => (c === taskId ? null : c));
-        deps.replyWithTtsRef.current = false;
         if (taskForActiveChat) {
           const turnUsage = deps.enrichUsageWithPricing(resolveTaskUsage(status, events));
           deps.setMessages((prev) => {
