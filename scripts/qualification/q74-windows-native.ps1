@@ -77,11 +77,16 @@ try {
     $listener.Start()
     try { $port = $listener.LocalEndpoint.Port } finally { $listener.Stop() }
     $env:Q74_CDP_PORT = "$port"
-    # Add only a temporary loopback automation port, not a runtime or profile override.
+    # Use a unique synthetic browser-data folder so a prior WebView process cannot
+    # retain a different set of options. Runtime executable and channel stay stock.
+    $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $work 'isolated-webview'
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=$port"
     try {
         $ui = Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) -PassThru -WindowStyle Normal
-    } finally { Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS }
+    } finally {
+        Remove-Item Env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS
+        Remove-Item Env:WEBVIEW2_USER_DATA_FOLDER
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(55)
     $cdpReady = $false
     do {
@@ -95,6 +100,16 @@ try {
         }
         if (!$cdpReady) { Start-Sleep -Milliseconds 250 }
     } until ($cdpReady -or [DateTime]::UtcNow -gt $deadline)
+    $ui.Refresh()
+    $proc = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue)
+    [pscustomobject]@{
+        uiPid = $ui.Id; uiSession = $ui.SessionId; uiWindow = $ui.MainWindowHandle.ToInt64()
+        browserSession = @($proc | Where-Object { $_.SessionId -eq $ui.SessionId }).Count
+        syntheticBrowser = @($proc | Where-Object { $_.CommandLine -like '*isolated-webview*' }).Count
+        browserWithPort = @($proc | Where-Object { $_.CommandLine -like "*--remote-debugging-port=$port*" }).Count
+        browserDataCreated = (Test-Path -LiteralPath (Join-Path $work 'isolated-webview'))
+        cdpReady = $cdpReady
+    } | ConvertTo-Json | Tee-Object -FilePath (Join-Path $evidence 'launch-diagnostic.json')
     if (!$cdpReady) { throw 'No local installed WebView DevTools connection' }
 
     $driver = Join-Path $PSScriptRoot 'q74-webview.mjs'
