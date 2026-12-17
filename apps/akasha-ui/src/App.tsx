@@ -6229,7 +6229,12 @@ function App() {
               }} onHistory={openHistory} />
           </div>
           <div className="sidebar-left-bottom">
-            <div className="daemon-status" role="status" aria-live="polite">
+            <div
+              className={`daemon-status ${health?.ok ? "daemon-status-ok" : "daemon-status-off"}`}
+              role="status"
+              aria-live="polite"
+              aria-label={sidebarNavCollapsed ? t(health?.ok ? "status.daemon_ok" : "status.daemon_off") : undefined}
+            >
               <span
                 className={`status-dot ${health?.ok ? "connected" : "disconnected"}`}
                 aria-hidden
@@ -6362,15 +6367,6 @@ function App() {
                     <FusionIcon name="document" /><span>{en ? "Studio" : "Atelier"}</span>
                   </button>
                 )}
-                <Tooltip content={health?.ok ? t("status.daemon_ok") : t("status.daemon_off")}>
-                  <span
-                    className={`daemon-status ${health?.ok ? "daemon-status-ok" : "daemon-status-off"}`}
-                    role="status"
-                    aria-live="polite"
-                  >
-                    {health?.ok ? t("status.daemon_ok") : t("status.daemon_off")}
-                  </span>
-                </Tooltip>
                 {tab !== "tasks" && !(tab==="chat"&&isSimpleMode&&consumerBuild&&consumerHome) && (
                   <Tooltip content={sidebarToggleLabel}>
                     <button

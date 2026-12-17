@@ -425,25 +425,30 @@ test("Fusion navigation on a small screen preserves the composer and desktop pre
 });
 
 test("Fusion keeps Markdown headings intact and follows only the selected session's mission", async ({ page }) => {
-  await page.addInitScript(() => {
+  const tasks = [
+    { id: "other", session_id: "three", status: "completed", label: "Autre projet" },
+    { id: "root", session_id: "one", status: "completed", label: "Finaliser le plan" },
+  ];
+  const detail = { status: "completed", todos: [
+    { title: "Relire les notes", status: "done" }, { title: "Vérifier la durée", status: "completed" },
+  ] };
+  // The E2E build reads missions over HTTP, the desktop build uses Tauri IPC.
+  await page.route("**/__e2e_daemon/api/tasks", route => route.fulfill({ json: { tasks } }));
+  await page.route("**/__e2e_daemon/api/tasks/root", route => route.fulfill({ json: detail }));
+  await page.addInitScript(({ tasks, detail }) => {
     const bridge = (window as unknown as {
       __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> }
     }).__TAURI_INTERNALS__;
     const invoke = bridge.invoke;
     bridge.invoke = async (cmd, args) => {
-      if (cmd === "get_tasks") return { tasks: [
-        { id: "other", session_id: "three", status: "completed", label: "Autre projet" },
-        { id: "root", session_id: "one", status: "completed", label: "Finaliser le plan" },
-      ] };
-      if (cmd === "get_task_status") return JSON.stringify({ status: "completed", todos: [
-        { title: "Relire les notes", status: "done" }, { title: "Vérifier la durée", status: "completed" },
-      ] });
+      if (cmd === "get_tasks") return { tasks };
+      if (cmd === "get_task_status" && args.taskId === "root") return JSON.stringify(detail);
       if (cmd === "get_memory_short_term") return { session_id: args.sessionId, turns: [
         { role: "assistant", content: "## 05:00 · Entretien\n\nUne question" },
       ] };
       return invoke(cmd, args);
     };
-  });
+  }, { tasks, detail });
   await page.reload();
   await expect(page.locator(".message h2")).toHaveText("05:00 · Entretien");
   await page.locator(".chat-message-document-btn").click();
