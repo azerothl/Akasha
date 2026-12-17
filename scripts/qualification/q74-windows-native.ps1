@@ -201,11 +201,21 @@ function Assert-QualificationService([Diagnostics.Process]$process,[string]$vers
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
         if ($process.HasExited) { throw "Daemon $version exited before it became ready" }
-        $status = $null
-        try { $status = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 2 } catch {}
-        if ($status) {
-            if ($status.pid -ne $process.Id -or $status.version -cne $version) { throw 'Wrong migration service instance' }
-            if ($status.healthy -and !$status.degraded) { return }
+        $listeners = @(Get-NetTCPConnection -LocalPort $migrationPort -State Listen -ErrorAction SilentlyContinue)
+        if ($listeners.Count) {
+            if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -cne '127.0.0.1' -or
+                $listeners[0].OwningProcess -ne $process.Id) { throw 'Wrong or non-loopback migration listener' }
+            $status = $null
+            try { $status = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 2 } catch {}
+            if ($status) {
+                if ($version -ceq '0.12.1') {
+                    # This pinned historical release exposes only {"status":"ok"}.
+                    if ($status.status -ceq 'ok') { return }
+                } else {
+                    if ($status.pid -ne $process.Id -or $status.version -cne $version) { throw 'Wrong migration service instance' }
+                    if ($status.healthy -and !$status.degraded) { return }
+                }
+            }
         }
         Start-Sleep -Milliseconds 250
     } until ([DateTime]::UtcNow -gt $deadline)
