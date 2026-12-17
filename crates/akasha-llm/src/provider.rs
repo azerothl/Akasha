@@ -1216,7 +1216,7 @@ enum OllamaConversationTemplate {
 pub struct OllamaProvider {
     base_url: String,
     chat_templates: std::sync::Mutex<std::collections::HashMap<String, OllamaConversationTemplate>>,
-    context_limits: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, crate::ollama_context::OllamaContextLimits)>>,
+    context_limits: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, crate::ollama_context::ModelPlan)>>,
 }
 
 fn uses_ollama_conversation(request: &CompletionRequest) -> bool {
@@ -1337,20 +1337,20 @@ impl OllamaProvider {
         let started = std::time::Instant::now();
         let cached = self.context_limits.lock().map_err(|_| ProviderError::Unavailable)?
             .get(model).filter(|(time, _)| time.elapsed() < Duration::from_secs(30)).map(|(_, limits)| limits.clone());
-        let limits = match cached {
-            Some(limits) => limits,
+        let plan = match cached {
+            Some(plan) => plan,
             None => {
-                let limits = crate::ollama_context::discover(&self.base_url, model, timeout).await;
+                let automatic = request.num_ctx.is_none() && request.num_gpu != Some(0);
+                let plan = crate::ollama_context::plan(&self.base_url, model, timeout, automatic).await;
                 let mut cache = self.context_limits.lock().map_err(|_| ProviderError::Unavailable)?;
                 if cache.len() >= 128 { cache.clear(); }
-                cache.insert(model.to_owned(), (std::time::Instant::now(), limits.clone()));
-                limits
+                cache.insert(model.to_owned(), (std::time::Instant::now(), plan.clone()));
+                plan
             }
         };
-        let (effective, source) = limits.effective(request.num_ctx);
-        tracing::debug!(model, native_max=?limits.native_max, allocated=?limits.running_context, effective, source, "Resolved Ollama context capacity");
         let mut prepared = request.clone();
-        prepared.num_ctx = Some(effective);
+        let (effective, source) = plan.select(&mut prepared);
+        tracing::debug!(model, native_max=?plan.limits.native_max, allocated=?plan.limits.running_context, effective, source, "Resolved Ollama context capacity");
         let remaining = timeout.checked_sub(started.elapsed()).filter(|left| !left.is_zero()).ok_or(ProviderError::Timeout)?;
         crate::context_compaction::prepare(&prepared, remaining, |summary, remaining| async move {
             self.complete_prepared_async(&summary, model, remaining).await

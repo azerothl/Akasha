@@ -3,6 +3,10 @@ use akasha_tools::ToolsPolicy;
 use serde_json::Value;
 
 pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value>> {
+    chat_tools(policy, role, false)
+}
+
+pub(crate) fn chat_tools(policy: &ToolsPolicy, role: &str, concise: bool) -> Option<Vec<Value>> {
     let names: Vec<String> = [
         "read_file",
         "write_file",
@@ -45,7 +49,22 @@ pub(crate) fn native_tools(policy: &ToolsPolicy, role: &str) -> Option<Vec<Value
         } else {
             let usage = crate::api::AVAILABLE_TOOLS.iter().find(|(tool, _)| *tool == name)
                 .map(|(_, description)| *description).unwrap_or(name.as_str());
-            format!("{usage}. Wait for the actual result before answering.")
+            if concise {
+                // Keep all argument constraints and positional usage. The call
+                // protocol and wait-for-result instruction are shared once.
+                match name.as_str() {
+                    "read_file" => "Read a file or line range.".into(),
+                    "write_file" => "Write exact contents to the specified file.".into(),
+                    "run_command" => "Run a permitted command with its arguments.".into(),
+                    "web_search" => "Search the web.".into(),
+                    "web_fetch" => "Fetch an HTTP(S) page.".into(),
+                    "read_skill" => "Read a registered skill or its resource.".into(),
+                    "list_skills" => "Find available skills.".into(),
+                    _ => usage.into(),
+                }
+            } else {
+                format!("{usage}. Wait for the actual result before answering.")
+            }
         };
         serde_json::json!({"type":"function","function":{"description":description,"name":name,"parameters":schema}})
     }).collect())

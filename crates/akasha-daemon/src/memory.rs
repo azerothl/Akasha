@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 
+mod history;
+
 /// Validate that `session_id` is safe to use as a filename component.
 /// Allows only alphanumeric characters, `-` and `_` to prevent path traversal.
 pub fn is_safe_session_id(session_id: &str) -> bool {
@@ -22,6 +24,39 @@ pub struct ConversationTurn {
 }
 
 impl ConversationTurn {
+    /// Old sessions can still contain the original note or upload envelope.
+    /// Leave the persisted conversation intact, but only recall the user's part.
+    pub(crate) fn context_text(&self) -> &str {
+        if self.role != "user" {
+            return &self.content;
+        }
+        let text = crate::consumer_workflow::user_text(&self.content);
+        // Before message_bytes was added, only the first delimiter was reliable.
+        if text.starts_with("[Pièce(s) jointe(s) à ce message :") {
+            return text
+                .split_once("]\n\nMessage : ")
+                .and_then(|(_, rest)| rest.split_once("\n\n--- Document(s) joint(s) ---\n"))
+                .map_or("", |(request, _)| request);
+        }
+        let input = crate::api_llm_loop::chat_context::split_input(text, true);
+        // A malformed or ambiguous envelope must not turn its source into
+        // statements attributed to the user on a later turn.
+        if input.source.is_none()
+            && [
+                "[Pièce(s) jointe(s) à ce message",
+                "[Note utilisateur — contexte de discussion]\n",
+                "[User note — discussion context]\n",
+                "[Rapport Deep Research — contexte de discussion]\n",
+                "[Deep Research report — discussion context]\n",
+            ]
+            .iter()
+            .any(|header| text.starts_with(header))
+        {
+            return "";
+        }
+        input.request
+    }
+
     fn context_prefix(&self) -> &'static str {
         match self.role.as_str() {
             "user" => "User:\n",
@@ -38,17 +73,18 @@ impl ConversationTurn {
 
     fn write_context(&self, out: &mut String, content_chars: usize) {
         out.push_str(self.context_prefix());
-        if self.content.len() <= content_chars || self.content.chars().count() <= content_chars {
-            out.push_str(&self.content);
+        let content = self.context_text();
+        if content.len() <= content_chars || content.chars().count() <= content_chars {
+            out.push_str(content);
         } else if content_chars > 0 {
             // Preserve the opening subject and any corrections at the end.
             let head = content_chars / 2;
             let tail = content_chars - head - 1;
-            out.extend(self.content.chars().take(head));
+            out.extend(content.chars().take(head));
             out.push('…');
             if tail > 0 {
-                if let Some((start, _)) = self.content.char_indices().rev().nth(tail - 1) {
-                    out.push_str(&self.content[start..]);
+                if let Some((start, _)) = content.char_indices().rev().nth(tail - 1) {
+                    out.push_str(&content[start..]);
                 }
             }
         }
@@ -154,12 +190,14 @@ impl ShortTermStore {
         (c / div).ceil() as usize
     }
 
-    pub async fn get_turns(&self, session_id: &str) -> Vec<ConversationTurn> {
-        if !self.sessions.read().await.contains_key(session_id) {
-            if self.persistence_dir.is_some() {
-                self.load_session_from_disk(session_id).await;
-            }
+    async fn ensure_loaded(&self, session_id: &str) {
+        if self.persistence_dir.is_some() && !self.sessions.read().await.contains_key(session_id) {
+            self.load_session_from_disk(session_id).await;
         }
+    }
+
+    pub async fn get_turns(&self, session_id: &str) -> Vec<ConversationTurn> {
+        self.ensure_loaded(session_id).await;
         let g = self.sessions.read().await;
         g.get(session_id)
             .cloned()
@@ -169,6 +207,8 @@ impl ShortTermStore {
     /// Append a turn and trim if over max_turns_per_session.
     /// When persistence_dir is set, the session is persisted to disk.
     pub async fn append(&self, session_id: &str, role: &str, content: String) {
+        // A local answer may be the first operation after restarting the daemon.
+        self.ensure_loaded(session_id).await;
         let to_persist = {
             let mut g = self.sessions.write().await;
             let turns = g.entry(session_id.to_string()).or_default();
@@ -244,7 +284,7 @@ impl ShortTermStore {
 
     /// Total estimated tokens for a list of turns.
     pub fn turns_tokens(turns: &[ConversationTurn]) -> usize {
-        turns.iter().map(|t| Self::estimate_tokens(&t.content)).sum()
+        turns.iter().map(|t| Self::estimate_tokens(t.context_text())).sum()
     }
 
     /// Total estimated tokens with provider/model calibration (used for compaction triggers).
@@ -252,7 +292,7 @@ impl ShortTermStore {
         let chars_per_token_hint = Self::chars_per_token_hint(provider, model).max(1.0);
         turns
             .iter()
-            .map(|t| ((t.content.chars().count().max(1) as f64) / chars_per_token_hint).ceil() as usize)
+            .map(|t| ((t.context_text().chars().count().max(1) as f64) / chars_per_token_hint).ceil() as usize)
             .sum()
     }
 
@@ -268,10 +308,15 @@ impl ShortTermStore {
     /// Pack complete exchanges newest first, then render in chronological order.
     /// Only historical turns are passed here. A zero cap retains the uncapped format.
     pub fn turns_to_recent_context(turns: &[ConversationTurn], max_chars: usize) -> String {
+        Self::recent_window(turns, max_chars).1
+    }
+
+    /// Return the index of the first included turn along with the rendered text.
+    fn recent_window(turns: &[ConversationTurn], max_chars: usize) -> (usize, String) {
         // A clipped preview needs one character on either side of the ellipsis.
         const MIN_PREVIEW: usize = 3;
         if max_chars == 0 {
-            return Self::turns_to_context(turns);
+            return (0, Self::turns_to_context(turns));
         }
         let mut start = turns.len();
         let mut remaining = max_chars;
@@ -283,7 +328,7 @@ impl ShortTermStore {
             let first = end - if paired { 2 } else { 1 };
             let exchange = &turns[first..end];
             let overhead: usize = exchange.iter().map(ConversationTurn::context_overhead).sum();
-            let contents: usize = exchange.iter().map(|t| t.content.chars().count()).sum();
+            let contents: usize = exchange.iter().map(|t| t.context_text().chars().count()).sum();
             if overhead + contents > remaining {
                 if end != turns.len() {
                     break;
@@ -292,20 +337,20 @@ impl ShortTermStore {
                 let mut out = String::new();
                 let budget = remaining.saturating_sub(overhead);
                 if paired && budget >= 2 * MIN_PREVIEW {
-                    let user_chars = exchange[0].content.chars().count();
-                    let reply_chars = exchange[1].content.chars().count();
+                    let user_chars = exchange[0].context_text().chars().count();
+                    let reply_chars = exchange[1].context_text().chars().count();
                     let user_budget = user_chars.min(budget - reply_chars.min(budget / 2));
                     exchange[0].write_context(&mut out, user_budget);
                     exchange[1].write_context(&mut out, budget - user_budget);
                 } else if remaining >= exchange[0].context_overhead() + MIN_PREVIEW {
                     exchange[0].write_context(&mut out, remaining - exchange[0].context_overhead());
                 }
-                return out;
+                return (first, out);
             }
             start = first;
             remaining -= overhead + contents;
         }
-        Self::turns_to_context(&turns[start..])
+        (start, Self::turns_to_context(&turns[start..]))
     }
 
     /// Load a session from disk ({session_id}.json). Used on demand in get_turns for any session; day-* can also be loaded at startup via load_day_from_disk.
@@ -329,7 +374,8 @@ impl ShortTermStore {
             return;
         }
         let mut g = self.sessions.write().await;
-        g.insert(session_id.to_string(), turns);
+        // A concurrent first append may already have populated this session.
+        g.entry(session_id.to_string()).or_insert(turns);
     }
 
     /// Load a day session from disk (day-YYYY-MM-DD.json). Called at daemon startup to restore today's conversation.

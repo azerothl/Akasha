@@ -892,7 +892,8 @@ impl Daemon {
                 llm_router.clone(),
                 studio_disk_registry.clone(),
             )
-                .with_direct_conversation_tx(conv_tx.clone());
+                .with_direct_conversation_tx(conv_tx.clone())
+                .with_short_term(short_term.clone());
             crate::studio_kanban_dispatch::spawn(
                 self.data_dir.clone(),
                 db_path.clone(),

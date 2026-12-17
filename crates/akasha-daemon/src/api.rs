@@ -1942,18 +1942,26 @@ pub(crate) fn detect_session_recall_intent(message: &str) -> Option<SessionRecal
     if lower.is_empty() {
         return None;
     }
+    // A reminder about one choice needs the model and the relevant history.
+    // Reserve the fixed activity recap for questions about the session as a whole.
+    let french_reminder = french_session_recall_word_tokens(&lower);
     let asks_recall = [
         "ce qu'on a fait",
         "ce qu on a fait",
-        "on a fait",
+        "ce que nous avons fait",
+        "qu'a-t-on fait",
+        "qu'est-ce qu'on a fait",
+        "on a fait quoi",
         "what we did",
-        "remind me",
-        "recap what we did",
+        "what we've done",
+        "what we have done",
         "what did we do",
     ]
     .iter()
     .any(|k| lower.contains(k))
-        || french_session_recall_word_tokens(&lower)
+        || (french_reminder && ["nos échanges", "les grandes lignes de notre discussion"]
+            .iter().any(|phrase| lower.contains(phrase)))
+        || lower.contains("remind me of our conversation")
         || english_session_recap_word(&lower);
     if !asks_recall {
         return None;
@@ -1966,8 +1974,8 @@ pub(crate) fn detect_session_recall_intent(message: &str) -> Option<SessionRecal
     } else {
         SessionRecallRange::CurrentDay
     };
-    let language = if [
-        "bonjour", "salut", "merci", "hier", "rappeler", "qu'on", "quoi",
+    let language = if french_reminder || [
+        "bonjour", "salut", "merci", "hier", "qu'on", "quoi", "qu on", "nous avons", "a-t-on",
     ]
     .iter()
     .any(|k| lower.contains(k))
@@ -1985,7 +1993,7 @@ pub(crate) fn build_session_recap_reply(
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
     for t in turns {
-        let c = t.content.trim();
+        let c = t.context_text().trim();
         if c.is_empty() {
             continue;
         }
@@ -5639,6 +5647,21 @@ mod tests {
             "TOOL: write_file c:/tmp/x.txt\nJe vais d'abord modifier tools_policy.yaml"
         ));
         assert!(!response_looks_off_topic_for_small_talk("Salut ! 👋"));
+    }
+
+    #[test]
+    fn session_recap_does_not_swallow_a_specific_question_or_a_reminder_task() {
+        for question in [
+            "Rappelle-moi la couleur retenue pour la maquette.",
+            "Tu peux me rappeler le nom choisi hier ?",
+            "Crée un rappel pour demain.",
+            "Remind me of the project name.",
+        ] {
+            assert!(detect_session_recall_intent(question).is_none(), "{question}");
+        }
+        let recap = detect_session_recall_intent("Rappelle-moi ce que nous avons fait.").unwrap();
+        assert_eq!(recap.language, SmallTalkLanguage::French);
+        assert_eq!(recap.range, SessionRecallRange::CurrentDay);
     }
 
     #[test]

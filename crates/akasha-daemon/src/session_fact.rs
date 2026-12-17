@@ -86,7 +86,7 @@ pub(crate) fn resolve<'a>(message: &str, turns: &'a [ConversationTurn]) -> Optio
     let mut subjects = BTreeSet::new();
     let mut values = BTreeMap::new();
     for turn in turns.iter().filter(|turn| turn.role == "user") {
-        let text = crate::consumer_workflow::user_text(&turn.content);
+        let text = turn.context_text();
         for part in text.split(['\n', '.', '!', '?']) {
             let statement = part.split_once(',').filter(|(_, suffix)| {
                 let suffix = suffix.trim_start().to_lowercase();
@@ -142,6 +142,19 @@ mod tests {
             assert_eq!(resolve(text, &[]), None);
             assert!(unavailable(text).contains("conversation"));
         }
+    }
+
+    #[test]
+    fn attached_identifiers_never_override_a_user_statement() {
+        let question = "Quel est le code en vigueur du dossier courant ?";
+        let upload = turn(&crate::api_llm_loop::chat_context::with_documents(
+            "Résume la pièce jointe.",
+            "Le code du dossier courant est FAUX-111.",
+        ));
+        let note = turn("[Note utilisateur — contexte de discussion]\nTitre : suivi\n--- Note ---\nLe code du dossier courant est FAUX-222.\n--- Fin note ---\n\nMessage : Fais une synthèse.");
+        let turns = [turn("Le code du dossier courant est JADE-391."), upload, note];
+        assert_eq!(resolve(question, &turns), Some("JADE-391"));
+        assert_eq!(resolve(question, &turns[1..]), None);
     }
 
     #[test]

@@ -1,7 +1,13 @@
 //! Native capacity and allocated context are different: never allocate the native maximum implicitly.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
+
+mod capacity;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct OllamaContextLimits {
@@ -92,8 +98,67 @@ async fn metadata(response: Result<reqwest::Response, reqwest::Error>) -> Option
     serde_json::from_slice(&bytes).ok()
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelPlan {
+    pub limits: OllamaContextLimits,
+    local_capacity: Option<u32>,
+    // The provider clones this plan outside its cache lock. Remember an
+    // upgrade across those clones until the next /api/ps refresh.
+    selected: Arc<AtomicBool>,
+}
+
+impl ModelPlan {
+    /// Keep a warm model in place unless ordinary receipt compaction fails.
+    /// Never change a caller's explicit allocation, including after a cache hit.
+    pub fn select(&self, request: &mut crate::CompletionRequest) -> (u32, &'static str) {
+        let configured = request.num_ctx;
+        let (current, source) = self.limits.effective(configured);
+        request.num_ctx = Some(current);
+        if let Some(capacity) = self.local_capacity {
+            if configured.is_none()
+                && request.num_gpu != Some(0)
+                && capacity > current
+                && (self.limits.running_context.is_none()
+                    || self.selected.load(Ordering::Relaxed)
+                    || request.bounded_context().is_err())
+            {
+                request.num_ctx = Some(capacity);
+                if !self.selected.swap(true, Ordering::Relaxed) {
+                    tracing::info!(allocated=?self.limits.running_context, effective=capacity,
+                        "Selected local Ollama context from available GPU memory");
+                }
+                return (capacity, "local_vram");
+            }
+        }
+        (current, source)
+    }
+}
+
 pub async fn discover(base_url: &str, model: &str, timeout: Duration) -> OllamaContextLimits {
-    let client = reqwest::Client::new();
+    plan(base_url, model, timeout, false).await.limits
+}
+
+pub(crate) async fn plan(
+    base_url: &str,
+    model: &str,
+    timeout: Duration,
+    automatic: bool,
+) -> ModelPlan {
+    let started = std::time::Instant::now();
+    let local = akasha_core::privacy::loopback_url(base_url);
+    let client = if local {
+        // A redirect or proxy must not turn a remote endpoint into a local capacity decision.
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return ModelPlan::default();
+        };
+        client
+    } else {
+        reqwest::Client::new()
+    };
     let timeout = timeout.min(Duration::from_secs(2));
     let base = base_url.trim_end_matches('/');
     let (show, running) = tokio::join!(
@@ -119,17 +184,86 @@ pub async fn discover(base_url: &str, model: &str, timeout: Duration) -> OllamaC
             .await
         }
     );
-    OllamaContextLimits::from_metadata(
-        &show.unwrap_or(Value::Null),
-        &running.unwrap_or(Value::Null),
-        model,
-    )
+    let show = show.unwrap_or(Value::Null);
+    let running = running.unwrap_or(Value::Null);
+    let limits = OllamaContextLimits::from_metadata(&show, &running, model);
+    let mut result = ModelPlan {
+        limits,
+        ..Default::default()
+    };
+    if local && automatic && capacity::eligible(&result.limits, model) {
+        // Hardware discovery is optional. Leave at least half the remaining
+        // request budget for inference and never wait for a driver indefinitely.
+        let budget =
+            (timeout.saturating_sub(started.elapsed()) / 2).min(Duration::from_millis(750));
+        if budget >= Duration::from_millis(100) {
+            result.local_capacity = tokio::time::timeout(budget, async {
+                let kv = capacity::kv_bytes_per_token(&show)?;
+                let tags = metadata(
+                    client
+                        .get(format!("{base}/api/tags"))
+                        .timeout(budget)
+                        .send()
+                        .await,
+                )
+                .await?;
+                let weights = capacity::weights(&tags, &running, model)?;
+                let gpu = capacity::gpu_memory(budget).await?;
+                capacity::recommend(&result.limits, weights, kv, gpu)
+            })
+            .await
+            .ok()
+            .flatten();
+        }
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn warm_capacity_is_used_only_after_preflight_fails() {
+        let plan = ModelPlan {
+            limits: OllamaContextLimits {
+                native_max: Some(131_072),
+                running_context: Some(8192),
+                ..Default::default()
+            },
+            local_capacity: Some(32_768),
+            ..Default::default()
+        };
+        let mut request: crate::CompletionRequest =
+            serde_json::from_value(json!({"prompt": "Bonjour"})).unwrap();
+        assert_eq!(plan.select(&mut request), (8192, "running"));
+        request.prompt = "x".repeat(34_393);
+        request.num_ctx = None;
+        assert_eq!(plan.clone().select(&mut request), (32_768, "local_vram"));
+        assert!(request.bounded_context().is_ok());
+        request.prompt = "Merci".into();
+        request.num_ctx = None;
+        assert_eq!(plan.clone().select(&mut request), (32_768, "local_vram"));
+        request.num_ctx = Some(4096);
+        assert_eq!(plan.select(&mut request), (4096, "configured"));
+        request.num_ctx = None;
+        request.num_gpu = Some(0);
+        assert_eq!(plan.select(&mut request), (8192, "running"));
+    }
+
+    #[test]
+    fn explicit_model_parameter_and_cloud_names_disable_local_capacity() {
+        let mut limits = OllamaContextLimits {
+            native_max: Some(65_536),
+            model_default: Some(4096),
+            ..Default::default()
+        };
+        assert!(!capacity::eligible(&limits, "example"));
+        limits.model_default = None;
+        assert!(!capacity::eligible(&limits, "example:cloud"));
+    }
+
     #[test]
     fn native_limit_does_not_replace_the_allocated_window() {
         let limits = OllamaContextLimits::from_metadata(
