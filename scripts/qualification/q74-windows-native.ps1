@@ -82,9 +82,9 @@ try {
         $ui.Refresh()
         if ($ui.HasExited) { throw 'Installed UI exited before rendering' }
         $window = $ui.MainWindowHandle
-        if (!$window) { Start-Sleep -Milliseconds 250 }
-    } until ($window -or [DateTime]::UtcNow -gt $uiDeadline)
-    if (!$window) { throw 'Installed UI did not create its native window' }
+        if ($window.ToInt64() -eq 0) { Start-Sleep -Milliseconds 250 }
+    } until ($window.ToInt64() -ne 0 -or [DateTime]::UtcNow -gt $uiDeadline)
+    if ($window.ToInt64() -eq 0) { throw 'Installed UI did not create its native window' }
     $root = [Windows.Automation.AutomationElement]::FromHandle($window)
     if ($root.Current.ProcessId -ne $ui.Id) { throw 'Unexpected UI automation root' }
     function Read-NativeElements {
