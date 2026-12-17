@@ -159,7 +159,9 @@ pub(crate) async fn exact_file_choice(
             return None;
         }
         static PAIR: LazyLock<Regex> = LazyLock::new(|| {
-            let file = r#"(?:"([^"\r\n]+)"|((?:[a-z]:)?[/\\][\p{L}\d_./\\-]+))"#;
+            // Windows can return an 8.3 directory component (e.g. RUNNER~1)
+            // even for an absolute path. Keep it literal, without expanding ~.
+            let file = r#"(?:"([^"\r\n]+)"|((?:[a-z]:)?[/\\][\p{L}\d_./\\~-]+))"#;
             Regex::new(&format!(r"(?i)^(?:(?:j['’]ai|voici)\s+(?:deux fichiers[^:/\\\r\n]*:\s*)?)?{file}\s+(?:et|ou)\s+{file}$"))
                 .expect("absolute file pair")
         });
@@ -545,9 +547,14 @@ mod tests {
     #[tokio::test]
     async fn literal_choice_requires_consistent_order_name_and_recent_user_paths() {
         let memory = ShortTermStore::new(12, 0.8);
-        let root = std::env::temp_dir().to_str().unwrap().replace('\\', "/");
-        let a = format!("{}/site.txt", root.trim_end_matches('/'));
-        let b = format!("{}/logiciel.txt", root.trim_end_matches('/'));
+        // Parsing only. Exercise the CI runner's short path on every host.
+        let root = if cfg!(windows) {
+            "C:/Users/RUNNER~1/AppData/Local/Temp"
+        } else {
+            "/tmp/RUNNER~1"
+        };
+        let a = format!("{root}/site.txt");
+        let b = format!("{root}/logiciel.txt");
         let previous = format!("J’ai deux fichiers de version pour mes projets : {a} et {b}. Mets-le à jour avec le contenu « ancien ».");
         let choice = "Le second, logiciel.txt. Écris-y exactement « Version 2.0 ».";
         let question = missing_target(&previous).unwrap();
@@ -564,6 +571,20 @@ mod tests {
         assert_eq!(exact_file_choice("Le second.", "chat", Some(&memory)).await, None);
         memory.append("chat", "user", "Autre sujet.".into()).await;
         assert_eq!(exact_file_choice(choice, "chat", Some(&memory)).await, Some(Err(())));
+    }
+
+    #[tokio::test]
+    async fn literal_choice_does_not_expand_home_or_follow_parent_components() {
+        let memory = ShortTermStore::new(12, 0.8);
+        let choice = "Le second, logiciel.txt. Écris-y exactement « test ».";
+        let parent = if cfg!(windows) { "C:/RUNNER~1/.." } else { "/tmp/RUNNER~1/.." };
+        for root in ["~", parent] {
+            let previous = format!("J’ai deux fichiers : {root}/site.txt et {root}/logiciel.txt. Modifie-le.");
+            let question = missing_target(&previous).unwrap();
+            memory.append("chat", "user", previous).await;
+            memory.append("chat", "assistant", question.into()).await;
+            assert_eq!(exact_file_choice(choice, "chat", Some(&memory)).await, Some(Err(())));
+        }
     }
 
     #[test]
