@@ -2585,6 +2585,11 @@ pub(crate) async fn run_message_via_llm(
         let mut dynamic_page = None;
         let scroll_query = (browser_available && scrolling && !durable_tool_task)
             .then(|| super::chat_context::scroll_site_query(user_request)).flatten();
+        let named_feed = allow_recovery && scroll_query.is_some() && !user_request.contains("://")
+            && !user_request.contains("site:") && !user_request.contains('"');
+        let mut feed_open = false;
+        let mut feed_step = scroll_query.as_ref().filter(|_| named_feed)
+            .map(|q| ("web_search".to_string(), vec![q.clone(), "10".to_string()]));
         let mut chat_literal_rejections = 0u32;
         let mut studio_pm_mandatory_delegate_nags = 0u32;
         let mut physical_completion_retries=0u32;
@@ -3052,8 +3057,14 @@ pub(crate) async fn run_message_via_llm(
                 recovery.take(max_tool_rounds.saturating_sub(round))
             } else { None };
             let automatic_read = recovery_call.is_some();
-            let response = if let Some((name, args)) = &recovery_call {
-                insert_task_tracking_event(&store_path, task_id, "alternative_source_step",
+            let scheduled_read = recovery_call.or_else(|| {
+                if scope_unchanged && literal_file_call.is_none() && round < max_tool_rounds {
+                    feed_step.take()
+                } else { None }
+            });
+            let response = if let Some((name, args)) = &scheduled_read {
+                let event = if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
+                insert_task_tracking_event(&store_path, task_id, event,
                     serde_json::json!({"tool": name, "round": round}));
                 format!("TOOL_JSON: {}", serde_json::json!({"schema_version":1,"tool":name,"arguments":{"argv":args}}))
             } else if literal_file_call.is_some() {
@@ -3580,7 +3591,7 @@ pub(crate) async fn run_message_via_llm(
 
             let requested_tool_example = !code_studio_disk_task && crate::chat_contract::requested_tool_example(clean_message, &response);
             let literal_file_turn = literal_file_call.is_some();
-            let mut parsed_tool_calls = literal_file_call.or(recovery_call).map(|call| vec![call]).or_else(|| tools_executor_snapshot.as_ref().filter(|_| !requested_tool_example).and_then(|_| {
+            let mut parsed_tool_calls = literal_file_call.or(scheduled_read).map(|call| vec![call]).or_else(|| tools_executor_snapshot.as_ref().filter(|_| !requested_tool_example).and_then(|_| {
                 let calls = if code_studio_disk_task {super::studio_conversation::parse_calls_for_turn(&response,turn_tool_names.as_deref())}
                     else if let Some(name)=direct_tool {super::studio_conversation::parse_calls_for_turn(&response,Some(&[name.to_owned(),"ask_user".into()]))}
                     else if is_subagent && orch_disk_deliverables {
@@ -5419,7 +5430,7 @@ pub(crate) async fn run_message_via_llm(
                                         (line.contains(" [https://") || line.contains(" [http://"))).take(30).map(str::to_owned));
                                 }
                                 chat_source_fetched = true;
-                                scroll_observed |= actual_tool == "browser"
+                                scroll_observed |= !named_feed && actual_tool == "browser"
                                     && tool_args.get(1).is_some_and(|arg| arg == "--scroll");
                             }
                             let readback_request = if guarded_stage.is_some() {
@@ -5717,6 +5728,9 @@ pub(crate) async fn run_message_via_llm(
                         }
                         if let Some(page) = requested_page {
                             last_public_page = Some(page.to_owned());
+                            if named_feed {
+                                feed_open = success && super::chat_context::feed_matches(&res, dynamic_page.as_ref());
+                            }
                         }
                         if allow_recovery && scope_unchanged {
                             recovery.observe(automatic_read, &actual_tool, tool_args, success, &res);
@@ -5732,6 +5746,9 @@ pub(crate) async fn run_message_via_llm(
                         let scroll_match = actual_tool == "browser" && success && scrolling
                             && tool_args.get(1).is_some_and(|s| s == "--scroll")
                             && res.lines().nth(1).is_some_and(|line| line.starts_with("Match after "));
+                        if named_feed && feed_open && scroll_match {
+                            scroll_observed = true;
+                        }
                         tool_results.push(res);
                         if automatic_read && recovery.source.is_some() {
                             tool_results.push("The original site denied access. Answer from this alternative page and cite its actual URL. For releases use the highest stable version with a matching installer. Do not retry the denied site.".into());
@@ -5754,6 +5771,9 @@ pub(crate) async fn run_message_via_llm(
                                 dynamic_page = scroll_query.as_deref().and_then(|query|
                                     super::chat_context::dynamic_page(tool_results.last()?, query));
                                 if let Some(page) = &dynamic_page {
+                                    if named_feed && !scroll_observed && !automatic_read {
+                                        feed_step = Some(("browser".into(), vec!["navigate".into(), page.to_string()]));
+                                    }
                                     tool_results.push(format!("Use the observed infinite scroll page URL exactly: {page}"));
                                 }
                                 tool_results.push("Open the matching dynamic page now using browser navigate. The target text will only appear after scrolling, so do not search for it in the index.".into());
@@ -5762,6 +5782,8 @@ pub(crate) async fn run_message_via_llm(
                                         tool_results.push(format!("If the page is absent, repeat web_search with just this query: {query}"));
                                     }
                                 }
+                            } else if named_feed && !feed_open && !scroll_observed {
+                                tool_results.push("This is not the requested infinite list. A biography or homepage cannot establish a match. Locate the list before searching for the text.".into());
                             } else if scroll_match {
                                 tool_results.push("The requested text was found. Answer now using the matching passage and the actual page URL if they satisfy the question. Do not repeat the same snapshot.".into());
                             } else if actual_tool == "browser" && tool_args.first().is_some_and(|s| s == "navigate") {
@@ -6369,7 +6391,7 @@ pub(crate) async fn run_message_via_llm(
                 }
             }
             let missing_scroll = browser_available && scrolling && scope_unchanged
-                && !scroll_observed && run_outcome.failed_tool_calls == 0;
+                && !scroll_observed && (named_feed || run_outcome.failed_tool_calls == 0);
             let missing_source = !code_studio_disk_task && (crate::chat_contract::requires_source_fetch(clean_message)
                 || (site_read && scope_unchanged && run_outcome.failed_tool_calls == 0))
                 && chat_search_succeeded && !chat_source_fetched;

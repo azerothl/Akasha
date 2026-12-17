@@ -222,13 +222,27 @@ pub(super) fn discovery_args(query: &str, args: &[String]) -> Option<Vec<String>
 pub(super) fn dynamic_page(result: &str, query: &str) -> Option<url::Url> {
     let site = query.strip_suffix(" infinite scroll")?;
     result.lines().find_map(|line| {
-        let mut columns = line.split(" | ");
-        if !columns.next()?.to_lowercase().contains(site) { return None; }
-        let link = url::Url::parse(columns.next()?.trim()).ok()?;
+        let (title, tail) = line.split_once(" | https://")?;
+        if !title.to_lowercase().contains(site) || title.contains(" | http://") { return None; }
+        let link = url::Url::parse(&format!("https://{}", tail.split(" | ").next()?.trim())).ok()?;
         (link.scheme() == "https" && link.username().is_empty() && link.password().is_none()
             && link.query().is_none() && link.fragment().is_none()
-            && link.path_segments().is_some_and(|mut parts| parts.any(|s| matches!(s, "scroll" | "infinite-scroll" | "infinite_scroll"))))
+            && is_feed(&link))
             .then_some(link)
+    })
+}
+
+fn is_feed(link: &url::Url) -> bool {
+    matches!(link.path().trim_end_matches('/').rsplit('/').next(),
+        Some("scroll" | "infinite-scroll" | "infinite_scroll"))
+}
+
+pub(super) fn feed_matches(landed: &str, expected: Option<&url::Url>) -> bool {
+    let Some(address) = landed.strip_prefix("[browser] Navigated to ")
+        .and_then(|s| s.split_whitespace().next()) else { return false };
+    let Ok(url) = url::Url::parse(address.trim_end_matches('.')) else { return false };
+    is_feed(&url) && expected.is_none_or(|page| {
+        url.origin() == page.origin() && url.path().trim_end_matches('/') == page.path().trim_end_matches('/')
     })
 }
 
@@ -537,6 +551,18 @@ mod tests {
         let mut ambiguous = sources;
         ambiguous.push("Another [https://example.org/items/article_42/index.html]".into());
         assert_eq!(restore_catalogue_links(guessed, &ambiguous), guessed);
+    }
+
+    #[test]
+    fn feed_rejects_biography_and_redirect_even_with_matching_name() {
+        let query = "book list infinite scroll";
+        let results = "1. Book List | https://example.org/scroll/author/person | Name\n2. Books | Book List | https://example.org/scroll | Feed";
+        let feed = dynamic_page(results, query).unwrap();
+        assert_eq!(feed.path(), "/scroll");
+        assert!(feed_matches("[browser] Navigated to https://example.org/scroll/ (title: Books).", Some(&feed)));
+        assert!(!feed_matches("[browser] Navigated to https://example.org/author/person (title: Name).", Some(&feed)));
+        assert!(!feed_matches("[browser] Navigated to https://other.example/scroll.", Some(&feed)));
+        assert!(!feed_matches("[browser] Navigated to https://example.org/.", None));
     }
 
     #[test]
