@@ -271,7 +271,19 @@ pub(crate) fn reply(
             args.insert(key.into(), value);
             body = tail.trim_start();
         }
+        // Some Qwen exports repeat the final parameter terminator. Accept one
+        // redundant delimiter only for a complete, unambiguous web read.
         let body = body.trim_start();
+        let body = match name {
+            "web_fetch" if args.len() == 1 && args.get("url").and_then(Value::as_str)
+                .is_some_and(|url| (url.starts_with("https://") || url.starts_with("http://"))
+                    && !url.contains(['<', '>']) && !url.contains(char::is_whitespace)) =>
+                body.strip_prefix("</parameter>").unwrap_or(body).trim_start(),
+            "web_search" if args.get("query").and_then(Value::as_str)
+                .is_some_and(|q| !q.trim().is_empty() && !q.contains(['<', '>'])) =>
+                body.strip_prefix("</parameter>").unwrap_or(body).trim_start(),
+            _ => body,
+        };
         let named_closing = format!("</{name}>");
         let tail=body.strip_prefix("</function>").or_else(||body.strip_prefix(&named_closing)).ok_or_else(||
             format!("Malformed Qwen function suffix: expected </function> or {named_closing}, got {:?}; nothing executed", body.chars().take(160).collect::<String>()))?;
@@ -355,6 +367,21 @@ mod tests {
             serde_json::from_str(decoded.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
         assert_eq!(value["arguments"]["content"], content);
     }
+    #[test]
+    fn repeated_web_terminator_does_not_repair_ambiguous_or_write_calls() {
+        let req: CompletionRequest = serde_json::from_value(json!({"prompt":"read","conversation":[],
+            "tools":[{"function":{"name":"web_fetch","parameters":{"type":"object",
+            "properties":{"url":{"type":"string"}}}}}]})).unwrap();
+        let call = "<tool_call><function=web_fetch><parameter=url>https://example.org/a?x=5</parameter></parameter>\n</function>\n</tool_call>";
+        let actual = reply(&req, call, true).unwrap();
+        assert_eq!(actual, reply(&req, &call.replacen("</parameter>", "", 1), true).unwrap());
+        for bad in ["</parameter></parameter></parameter>", "</parameter>text</parameter>",
+            "</parameter><parameter=url>https://example.org/b</parameter>"] {
+            assert!(reply(&req, &call.replace("</parameter></parameter>", bad), true).is_err());
+        }
+        assert!(reply(&request(), &call.replace("web_fetch","write_file").replace("=url","=path"), true).is_err());
+    }
+
     #[test]
     fn named_xml_parameters_are_lossless_and_schema_checked() {
         let req = request();

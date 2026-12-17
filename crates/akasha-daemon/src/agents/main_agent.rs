@@ -589,6 +589,11 @@ User message:\n{}",
             .flatten();
         let guarded_file_workflow = file_workflow_allowed
             && !crate::orchestration_acceptance::recognized_outputs(message).is_empty();
+        // Keep simple public lookups in the chat worker with the live browser session.
+        let direct_web = file_workflow_allowed && !guarded_file_workflow
+            && !explicit_file_json && logistics_request.is_none() && resolved_write.is_none()
+            && !is_session_recall_message(short_request)
+            && crate::api_llm_loop::chat_context::direct_web_read(short_request);
         let execution_mode = if guarded_file_workflow {
             Some(ExecutionMode::Orchestrated)
         } else if forward_to_orchestrator {
@@ -742,13 +747,13 @@ User message:\n{}",
                     timed_out: false,
                     elapsed_ms: 0,
                 }
-            } else if chat_source {
+            } else if chat_source || direct_web {
                 SelectorRunResult {
                     decision: Some(SelectorDecision {
                         answer_mode: SelectorAnswerMode::Direct,
                         task_type: Some("conversation".into()),
                         target_agent: None,
-                        reason: Some("chat_source_context".into()),
+                        reason: Some(if chat_source { "chat_source_context" } else { "public_web_read" }.into()),
                     }),
                     enabled: false,
                     timed_out: false,
@@ -1011,7 +1016,26 @@ User message:\n{}",
             anyhow::bail!("document_reindex_required: cet import doit être relancé depuis Documents avec Réindexer ; une reprise de conversation ne peut pas lire le document");
         }
         let studio=store.lineage_root_studio_project_id(task_id)?.is_some();
-        let resumable = matches!(
+        // A denied page read can be retried under the same task-scoped grant.
+        // Do not reopen unrelated failures or replay a workflow with side effects.
+        let blocked_web_read = !studio && task.status == TaskStatus::Failed
+            && task.parent_task_id.is_none()
+            && matches!(task.assigned_agent.as_str(), "ask" | "conversation")
+            && store.get_outcome(task_id)?.is_some_and(|o| o["termination_reason"] == "tool_error")
+            && {
+                let mut denied = false;
+                let reads_only = store.get_events(task_id)?.iter()
+                    .filter(|e| e.event_type == "tool_invoked")
+                    .all(|e| {
+                        let Some(p) = e.payload.as_ref() else { return false };
+                        denied = p["tool"] == "web_fetch" && p["success"] == false
+                            && p["result_preview"].as_str().is_some_and(|s| s.starts_with("[web_fetch] failed: remote_consent_required"));
+                        matches!(p["tool"].as_str(), Some("web_search" | "web_fetch"))
+                            || (p["tool"] == "browser" && matches!(p["args"][0].as_str(), Some("navigate" | "snapshot")))
+                    });
+                reads_only && denied
+            };
+        let resumable = blocked_web_read || matches!(
             task.status,
             TaskStatus::Paused | TaskStatus::Interrupted
         ) || (studio && task.status==TaskStatus::Failed);
@@ -1056,7 +1080,9 @@ User message:\n{}",
         };
         // Session and execution mode are not persisted in the task store; use a
         // day-scoped session id and direct conversation mode when resuming.
-        let session_id = checkpoint.as_ref().map(|checkpoint|checkpoint.session_id.clone()).unwrap_or_else(||format!("day-{}", chrono::Utc::now().format("%Y-%m-%d")));
+        let session_id = if blocked_web_read { format!("web-resume-{task_id}") } else {
+            checkpoint.as_ref().map(|checkpoint|checkpoint.session_id.clone()).unwrap_or_else(||format!("day-{}", chrono::Utc::now().format("%Y-%m-%d")))
+        };
         let execution_mode = None;
         let tx = self
             .direct_conversation_tx
@@ -1069,7 +1095,7 @@ User message:\n{}",
             image_data_urls: None,
             execution_mode,
             preferred_task_type: checkpoint.as_ref().and_then(|checkpoint|checkpoint.preferred_task_type.clone()),
-            incognito: logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            incognito: blocked_web_read || logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
         };
         // Update status to Queued BEFORE enqueuing so the conversation worker won't
         // see a Paused/Interrupted status and silently drop the task.

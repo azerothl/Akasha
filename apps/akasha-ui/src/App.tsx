@@ -20,7 +20,7 @@ import { AppNavigation, SidebarToggle } from "./components/AppNavigation";
 import "./components/consumerFlows.css";
 import {MemoryEntryActions} from "./components/MemoryEntryActions";
 import {useConsumerProfile} from "./components/useConsumerProfile";
-import { RemoteConsentPicker, type RemoteConsent } from "./components/RemotePrivacy";
+import { RemoteConsentPicker, ResumeTask, type RemoteConsent } from "./components/RemotePrivacy";
 import { PermissionsBell } from "./components/PermissionsBell";
 import { SteeringQueueBell } from "./components/SteeringQueueBell";
 import { OnboardingWizard, readSetupWizardPending } from "./components/OnboardingWizard";
@@ -2086,10 +2086,6 @@ function App() {
   const fetchTasksEventsRef = useRef<(taskId: string) => Promise<void>>(async () => {});
   const trackTaskUntilDoneRef = useRef<(taskId: string) => void>(() => {});
   const [runningTaskChips, setRunningTaskChips] = useState<Record<string, { pct?: number; message?: string }>>({});
-  const activeSteeringTaskId = useMemo(() => {
-    const ids = Object.keys(runningTaskChips);
-    return ids.length > 0 ? ids[ids.length - 1]! : null;
-  }, [runningTaskChips]);
   /** Events (sub_agent_spawned, progress_update, etc.) per running task for collapsible sub-agent panel. Each event may have task_id (root or child). */
   const [runningTaskEvents, setRunningTaskEvents] = useState<Record<string, Array<{ event_type: string; payload?: unknown; at: string; task_id?: string }>>>({});
   const chatToolBatchSummary = useMemo(() => {
@@ -2131,6 +2127,10 @@ function App() {
   const sessionIdRef = useRef<string | null>(null);
   /** task_id → session_id at send time (multi-thread). */
   const taskIdToSessionIdRef = useRef<Record<string, string>>({});
+  // The progress panel spans conversations. Delivery must stay in this one.
+  const activeSteeringTaskId = sessionId
+    ? Object.keys(runningTaskChips).reverse().find(id => taskIdToSessionIdRef.current[id] === sessionId) ?? null
+    : null;
   /** After /newsession, next POST uses new_session: true. */
   const pendingNewSessionAfterSlashRef = useRef(false);
   const chatMapByTaskIdRef = useRef<Record<string, ChatMapVisual>>({});
@@ -5923,10 +5923,9 @@ function App() {
       const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
       pendingNewSessionAfterSlashRef.current = false;
       const sessionAtSend = sessionId;
-      const runningIds = Object.keys(runningTaskChips);
       const deliveryMode = deliveryOverride ?? chatDeliveryMode;
       const steerTarget =
-        deliveryMode !== "immediate" && runningIds.length > 0 ? runningIds[0] : undefined;
+        deliveryMode !== "immediate" && activeSteeringTaskId ? activeSteeringTaskId : undefined;
       const ack = await invoke<{
         task_id: string;
         session_id: string;
@@ -7398,7 +7397,7 @@ function App() {
               </div>
             )}
             <div className="chat-footer-tools">
-            {Object.keys(runningTaskChips).length > 0 && (
+            {activeSteeringTaskId && (
               <Tooltip
                 content={
                   locale === "en"
@@ -7455,7 +7454,7 @@ function App() {
                     e.preventDefault();
                     if (historyLoading) return;
                     const mode = e.altKey ? "follow_up"
-                      : Object.keys(runningTaskChips).length > 0 ? "steering" : "immediate";
+                      : activeSteeringTaskId ? "steering" : "immediate";
                     setChatDeliveryMode(mode);
                     void handleSend(undefined, undefined, mode);
                   }}
@@ -8151,6 +8150,11 @@ function App() {
                               Annuler
                             </button>
                           )}
+                          {canRetry && sel.id && tasksEvents.some(event => event.event_type === "tool_invoked"
+                            && (!event.task_id || event.task_id === sel.id)
+                            && String((event.payload as { result_preview?: string } | null)?.result_preview ?? "").startsWith("[web_fetch] failed: remote_consent_required"))
+                            && <ResumeTask key={sel.id} id={sel.id} fetchEndpoint={fetchSystemEndpoint}
+                            en={locale === "en"} onResume={() => void fetchTasksList({ silent: true })} />}
                           {canRetry && (
                             <button
                               type="button"

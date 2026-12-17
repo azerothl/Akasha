@@ -1413,7 +1413,7 @@ pub const AVAILABLE_TOOLS: &[(&str, &str)] = &[
     ("calendar_delete", "calendar_delete <event_id> — supprimer (soft-delete) un événement externe."),
     ("budget_status", "budget_status [session_id] — état budget (usage tokens/coût, seuil, auto-concise)."),
     ("message", "message send <channel> <text> — envoyer un message vers un canal (webhook configuré via AKASHA_MESSAGE_WEBHOOK_URL)"),
-    ("browser", "browser navigate <url> | snapshot | screenshot | click <css> | fill <css> <texte> | wait <css|ms> | viewport <largeur> <hauteur> | console | network — Playwright, domaines filtrés y compris ressources et WebSocket. Captures et journaux archivés par tâche. Studio exige Node/Playwright/Chromium déjà installés."),
+    ("browser", "browser navigate <url> | snapshot [--scroll <phrase>] | screenshot | click <css> | fill <css> <texte> | wait <css|ms> | viewport <largeur> <hauteur> | console | network — Playwright, domaines filtrés y compris ressources et WebSocket. Captures et journaux archivés par tâche. Studio exige Node/Playwright/Chromium déjà installés."),
     ("install_playwright", "install_playwright — run npm install and npx playwright install chromium in the Playwright runner directory (scripts/playwright-runner or AKASHA_PLAYWRIGHT_RUNNER). Requires browser_enabled. Use after ask_user consent if you need explicit approval before download; optional require_approval in tools_policy."),
     ("image", "image <path|url> [prompt] — vision: joindre l'image en pièce jointe au chat (modèle vision dans llm_router)"),
     ("pdf", "pdf <path> — extraire le texte d'un PDF (path dans allowed_read_paths)"),
@@ -3111,10 +3111,10 @@ pub(crate) async fn do_uninstall_skill(
 
 pub(crate) const WRITE_FILE_REMINDER: &str = "\n[Reminder: the user is asking to save a file. You MUST reply ONLY with a header line TOOL: write_file <full_path>, then the file content on the following lines. Do not put the full file content on the same TOOL line. Never say you cannot write to disk.]\n\n";
 
-pub(crate) const WEB_SEARCH_REMINDER: &str = "\n[Reminder: the user is asking for external information (weather/météo, news, etc.). You MUST use TOOL: web_search <query> first — do NOT use bankr or portfolio for weather. If search snippets do not contain the precise facts (temperatures, sky state, rain risk, figures, tables), you MUST follow up with TOOL: web_fetch <url> on a relevant result URL, or TOOL: browser navigate <url> then TOOL: browser snapshot for JS-heavy or dynamic pages (e.g. many weather portals). Do not end by telling the user to visit links yourself if web_fetch or browser snapshot is available in your tool list and policy allows those domains — fetch and summarize. Do not suggest visiting a site without having used web_search first.]\n\n";
+pub(crate) const WEB_SEARCH_REMINDER: &str = "\n[Reminder: the user is asking for external information (weather/météo, news, etc.). Read a supplied URL directly. Otherwise use TOOL: web_search <query> first — do NOT use bankr or portfolio for weather. If search snippets do not contain the precise facts (temperatures, sky state, rain risk, figures, tables), you MUST follow up with TOOL: web_fetch <url> on a relevant result URL, or TOOL: browser navigate <url> then TOOL: browser snapshot for JS-heavy or dynamic pages (e.g. many weather portals). Do not end by telling the user to visit links yourself if web_fetch or browser snapshot is available in your tool list and policy allows those domains — fetch and summarize. Do not suggest visiting a site without having used web_search first.]\n\n";
 
 /// Injected only when web_search is available and policy allows web_fetch and/or configured browser follow-up.
-pub(crate) const WEB_SEARCH_FOLLOWUP_REMINDER: &str = "\n[Reminder — page fetch: Search snippets are often incomplete. After web_search, if you still lack concrete details, call web_fetch on a result URL and/or browser navigate + browser snapshot (then answer from that output). Do not reply with only URLs for the user to open when these tools work.]\n\n";
+pub(crate) const WEB_SEARCH_FOLLOWUP_REMINDER: &str = "\n[Reminder — page fetch: Search snippets are often incomplete. On long or dynamic pages use browser navigate <url> then browser snapshot --scroll <literal phrase> to scan up to six screens. If verification_required, do not repeat the search or try to bypass verification. After web_search, if you still lack concrete details, call web_fetch on a result URL and/or browser navigate + browser snapshot (then answer from that output). Do not reply with only URLs for the user to open when these tools work.]\n\n";
 
 /// Reminder injected when the user asks for external information (weather, news, etc.) but
 /// web_search is not available in the current tools policy. Prevents the model from ignoring
@@ -4300,10 +4300,18 @@ pub(crate) fn looks_like_placeholder_after_tools(text: &str) -> bool {
         "then i will ",
         "and then give you",
         "and then summarize",
-        "will summarize",
-        "will give you",
+        "we will summarize",
+        "we will give you",
     ];
     placeholder_phrases.iter().any(|p| lower.contains(p))
+}
+
+#[test]
+fn placeholder_check_preserves_third_person_quotes() {
+    assert!(!looks_like_placeholder_after_tools(
+        "Citation : « She will give you a part of her »"
+    ));
+    assert!(looks_like_placeholder_after_tools("I will give you the result."));
 }
 
 /// Returns true when the model asks the user to manually apply file edits

@@ -174,6 +174,124 @@ pub(super) fn implicit_attachment_read(input: &ChatInput<'_>, name: &str, args: 
 
 pub(super) const INTENT: &str = "\n[Current request] Follow the user's latest correction and retain earlier compatible constraints. Treat history and examples as background, never as new tasks. A question about a problem or a possible action is not permission to perform it. If two plausible interpretations would change the target or cause different side effects, ask one focused question before acting. Otherwise proceed with the clear request.\n";
 
+/// Inspect the current user request only, never recalled text or tool output.
+pub(crate) fn web_read_intent(user: &str) -> (bool, bool) {
+    let text = user.to_lowercase();
+    let scroll = ["défile", "défiler", "defiler", "scroll", "descends dans la page",
+        "descends jusqu", "plus bas dans la page"].iter().any(|term| text.contains(term));
+    let web = ["sur le web", "sur internet", "en ligne", "recherche web", "site officiel",
+        "sur le site", "sur la page", "dans le navigateur", "navigateur intégré",
+        "ouvre le site", "ouvre la page", "consulte le site", "page d’accueil", "page d'accueil",
+        "search the web", "search online", "official website", "open the page", "in the browser",
+        "http://", "https://", "web_search", "web_fetch"].iter().any(|term| text.contains(term));
+    (web, web && scroll)
+}
+
+// A named dynamic page and the text to find *inside* it are different search
+// targets. Only suggest a shorter query for an explicit, bounded site name.
+pub(super) fn scroll_site_query(user: &str) -> Option<String> {
+    let lower = user.to_lowercase();
+    for marker in ["défilement infini de ", "défilement infini sur ", "infinite scroll on ",
+        "infinite scroll version of ", "sur le site ", "on the website "] {
+        let Some((_, tail)) = lower.split_once(marker) else { continue };
+        let site = tail.split(['.', ',', '?', '!', '\n', ':', ';']).next()?.trim();
+        if (2..=55).contains(&site.len()) && site.split_whitespace().count() <= 6
+            && site.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-'))
+            && (lower.contains("infini") || lower.contains("infinite"))
+        {
+            return Some(format!("{site} infinite scroll"));
+        }
+    }
+    None
+}
+
+pub(super) fn discovery_args(query: &str, args: &[String]) -> Option<Vec<String>> {
+    let joined = args.join(" ");
+    if joined.contains([':', '"', '/']) || !joined.to_lowercase().contains(query.trim_end_matches(" infinite scroll")) {
+        return None;
+    }
+    let mut result = vec![query.to_owned()];
+    if let Some(count) = args.last().filter(|s| args.len() > 1 && matches!(s.parse::<u32>(), Ok(1..=20))) {
+        result.push(count.clone());
+    }
+    Some(result)
+}
+
+// Resolve a guessed home/search route only when a named dynamic page
+// was observed on the very same origin in a live search.
+pub(super) fn dynamic_page(result: &str, query: &str) -> Option<url::Url> {
+    let site = query.strip_suffix(" infinite scroll")?;
+    result.lines().find_map(|line| {
+        let mut columns = line.split(" | ");
+        if !columns.next()?.to_lowercase().contains(site) { return None; }
+        let link = url::Url::parse(columns.next()?.trim()).ok()?;
+        (link.scheme() == "https" && link.username().is_empty() && link.password().is_none()
+            && link.query().is_none() && link.fragment().is_none()
+            && link.path_segments().is_some_and(|mut parts| parts.any(|s| matches!(s, "scroll" | "infinite-scroll" | "infinite_scroll"))))
+            .then_some(link)
+    })
+}
+
+pub(super) fn dynamic_navigation(page: &url::Url, args: &[String]) -> Option<Vec<String>> {
+    let [action, target] = args else { return None };
+    let url = url::Url::parse(target).ok()?;
+    (action == "navigate" && url.origin() == page.origin() && matches!(url.path(), "/" | "/search" | "/search/")
+        && url.username().is_empty() && url.password().is_none())
+        .then(|| vec![action.clone(), page.to_string()])
+}
+
+/// Keep observed links intact. A model sometimes copies a product slug but
+/// replaces its numeric ID with the item's position in a list.
+pub(super) fn restore_catalogue_links(answer: &str, snapshots: &[String]) -> String {
+    static ITEM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(https?://[A-Za-z0-9.:-]+/(?:[A-Za-z0-9._~-]+/)*[A-Za-z][A-Za-z0-9._~-]+[_-])\d+((?:/[A-Za-z0-9._~-]*)*)").unwrap()
+    });
+    ITEM.replace_all(answer, |candidate: &regex::Captures<'_>| {
+        let unchanged = candidate[0].to_owned();
+        if answer[candidate.get(0).unwrap().end()..].starts_with(['?', '#', '%', '&']) {
+            return unchanged;
+        }
+        let mut observed = None;
+        for line in snapshots.iter().flat_map(|s| s.lines()) {
+            let Some((_, link)) = line.rsplit_once(" [") else { continue };
+            let Some(link) = link.strip_suffix(']') else { continue };
+            let Some(hit) = ITEM.captures(link) else { continue };
+            if &hit[0] != link || hit[1] != candidate[1] || hit[2] != candidate[2] { continue; }
+            if observed.is_some_and(|prior| prior != link) { return unchanged; }
+            observed = Some(link);
+        }
+        observed.map(str::to_owned).unwrap_or(unchanged)
+    }).into_owned()
+}
+
+/// After an access denial, a generic landing page is not evidence for a release.
+pub(super) fn version_numbers(text: &str) -> impl Iterator<Item = &str> {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bv?([0-9]+(?:\.[0-9]+)+)\b").unwrap()
+    });
+    VERSION.captures_iter(text).map(|c| c.get(1).unwrap().as_str())
+}
+
+pub(super) fn version_answer_supported(
+    answer: &str,
+    seen: &std::collections::HashSet<String>,
+) -> bool {
+    let mut versions = version_numbers(answer).peekable();
+    versions.peek().is_some() && versions.all(|v| {
+        seen.contains(v) || seen.iter().any(|full| {
+            full.strip_prefix(v).is_some_and(|suffix| suffix.starts_with('.'))
+        })
+    })
+}
+
+pub(crate) fn direct_web_read(user: &str) -> bool {
+    if !web_read_intent(user).0 || crate::web_account_task::matches(user) {
+        return false;
+    }
+    let flags = crate::api::compute_message_intent_flags(user);
+    !flags.save_file && !flags.code_generation
+}
+
 pub(super) fn source_read(tool: &str, args: &[String]) -> bool {
     matches!(tool, "read_file" | "read_code" | "web_fetch" | "web_search" | "search_files" | "grep_content")
         && !args.iter().any(|arg| {
@@ -266,13 +384,14 @@ impl ReadCursor {
 // functions and external schemas intact. Executor permissions do not change.
 pub(super) fn compact_optional_tools(request: &mut akasha_llm::CompletionRequest, user: &str) {
     let Some(tools) = request.tools.as_mut().filter(|_| !request.require_tool) else { return };
+    let (web, _) = web_read_intent(user);
     let mut names = Vec::new();
     tools.retain(|tool| {
         let Some(name) = tool["function"]["name"].as_str() else { return true };
         if !matches!(name, "read_file" | "write_file" | "list_dir" | "search_files" | "grep_content"
             | "notes_read" | "notes_list" | "notes_search" | "list_skills" | "read_skill"
             | "memory_search" | "run_command" | "web_search" | "web_fetch")
-            || user.contains(name)
+            || user.contains(name) || (web && matches!(name, "web_search" | "web_fetch"))
         {
             return true;
         }
@@ -383,6 +502,75 @@ pub(super) fn append_recall(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn natural_web_requests_keep_their_search_schema_on_retry() {
+        assert_eq!(web_read_intent("Cherche sur le web et fais défiler la page"), (true, true));
+        assert_eq!(web_read_intent("Consulte le site officiel de Rust"), (true, false));
+        assert_eq!(web_read_intent("Corrige le scroll du panneau local"), (false, false));
+        assert!(direct_web_read("Retrouve cette page sur le web et fais-la défiler jusqu’à son nom."));
+        assert!(direct_web_read("Quels sont les intertitres sur le site officiel du langage en français ?"));
+        assert!(!direct_web_read("Écris un script Python pour chercher sur le web"));
+        assert_eq!(scroll_site_query("Défilement infini de Book List. Cherche Jules.").as_deref(), Some("book list infinite scroll"));
+        assert_eq!(scroll_site_query("Sur le site officiel de Rust"), None);
+    }
+
+    #[test]
+    fn version_evidence_distinguishes_file_releases() {
+        let seen: Vec<_> = version_numbers("Index v5.3\napp-5.3.1-windows-x64.msi").collect();
+        assert_eq!(seen, ["5.3", "5.3.1"]);
+        assert!(!seen.contains(&"5.2"));
+        assert_eq!(version_numbers("Downloads").count(), 0);
+        let files = std::collections::HashSet::from(["5.3.1".to_string()]);
+        assert!(version_answer_supported("Série 5.3, version 5.3.1", &files));
+        assert!(!version_answer_supported("5.3.0", &files));
+        assert!(!version_answer_supported("Downloads", &files));
+        assert!(!version_answer_supported("5.3", &std::collections::HashSet::from(["5.30.1".into()])));
+    }
+
+    #[test]
+    fn catalogue_links_require_a_unique_observed_item() {
+        let sources = vec!["Title [https://example.org/items/article_432/index.html]".into()];
+        let guessed = "https://example.org/items/article_1/index.html";
+        assert_eq!(restore_catalogue_links(guessed, &sources), "https://example.org/items/article_432/index.html");
+        let other = "https://other.example/items/article_1/index.html";
+        assert_eq!(restore_catalogue_links(other, &sources), other);
+        let mut ambiguous = sources;
+        ambiguous.push("Another [https://example.org/items/article_42/index.html]".into());
+        assert_eq!(restore_catalogue_links(guessed, &ambiguous), guessed);
+    }
+
+    #[test]
+    fn dynamic_navigation_only_resolves_named_same_origin_pages() {
+        let result = "1. Book List | https://example.org/books/infinite-scroll | Details";
+        assert!(dynamic_page(result, "other infinite scroll").is_none());
+        let page = dynamic_page(result, "book list infinite scroll").unwrap();
+        let nav = |url: &str| dynamic_navigation(&page, &["navigate".into(), url.into()]);
+        assert_eq!(nav("https://example.org/search?q=author").unwrap()[1], page.as_str());
+        assert!(nav("https://other.example/").is_none());
+        assert!(nav("https://example.org/books/12").is_none());
+        assert!(nav("http://example.org/").is_none());
+    }
+
+    #[test]
+    fn dynamic_site_search_preserves_limits_and_restrictions() {
+        let query = "book list infinite scroll";
+        assert_eq!(discovery_args(query, &["Book List author name".into(), "10".into()]).unwrap(), [query, "10"]);
+        assert_eq!(discovery_args(query, &["author Book List".into()]).unwrap(), [query]);
+        assert!(discovery_args(query, &["site:example.org Book List".into()]).is_none());
+        assert!(discovery_args(query, &["another website".into()]).is_none());
+    }
+
+    #[test]
+    fn compact_web_context_keeps_search_and_browser() {
+        let mut req: akasha_llm::CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt":"question", "tools":[{"function":{"name":"read_file"}},
+            {"function":{"name":"web_search"}},{"function":{"name":"browser"}}]
+        })).unwrap();
+        compact_optional_tools(&mut req, "Cherche sur internet");
+        let tools = req.tools.unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["function"]["name"], "web_search");
+    }
 
     #[test]
     fn bare_identifier_keeps_original_hyphens_only_if_unambiguous() {
