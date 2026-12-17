@@ -163,3 +163,108 @@ try {
         if ($owned -and !$owned.HasExited) { Stop-Process -InputObject $owned -ErrorAction SilentlyContinue }
     }
 }
+
+
+# Separate test of persisted data from the actual prior daemon, in this job only.
+$legacyZip = Join-Path $work 'akasha-0121-official.zip'
+$legacyHash = '8efc0866449d57ea21df8e382da563c5c52f6734a90bb9a12a29a0e597dc087e'
+& curl.exe --fail --location --silent --show-error --retry 2 --max-time 120 'https://github.com/azerothl/Akasha/releases/download/v0.12.1/akasha-full-windows-x86_64.zip' -o $legacyZip
+if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $legacyZip).Hash -ine $legacyHash) { throw 'The previously published package did not verify' }
+$legacyExtract = Join-Path $work 'legacy-release'
+Expand-Archive -LiteralPath $legacyZip -DestinationPath $legacyExtract
+$legacy = @(Get-ChildItem -LiteralPath $legacyExtract -Filter akasha-daemon.exe -Recurse -File)
+if ($legacy.Count -ne 1) { throw 'Expected one historical daemon' }
+$legacyCli = Join-Path $legacy[0].Directory.FullName 'akasha.exe'
+$sourceProfile = Join-Path $work 'legacy-profile-source'
+$targetProfile = Join-Path $work 'legacy-profile-copy'
+$env:AKASHA_DATA_DIR = $sourceProfile
+Push-Location $legacy[0].Directory.FullName
+try {
+    & $legacyCli init --defaults
+    if ($LASTEXITCODE -ne 0) { throw 'Legacy profile initialization failed' }
+} finally { Pop-Location }
+
+function Start-QualificationService([string]$binary, [string]$profile, [string]$name) {
+    if (@(Get-NetTCPConnection -LocalPort 3876 -State Listen -ErrorAction SilentlyContinue).Count) { throw 'Another daemon owns the port' }
+    $env:AKASHA_DATA_DIR = $profile
+    $args = @{
+        FilePath = $binary; WorkingDirectory = (Split-Path -Parent $binary); PassThru = $true
+        RedirectStandardOutput = (Join-Path $evidence "$name.stdout.txt")
+        RedirectStandardError = (Join-Path $evidence "$name.stderr.txt")
+    }
+    Start-Process @args
+}
+function Assert-QualificationService([Diagnostics.Process]$process,[string]$version) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(35)
+    do {
+        if ($process.HasExited) { throw "Daemon $version exited before it became ready" }
+        $status = $null
+        try { $status = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 2 } catch {}
+        if ($status) {
+            if ($status.pid -ne $process.Id -or $status.version -cne $version) { throw 'Wrong migration service instance' }
+            if ($status.healthy -and !$status.degraded) { return }
+        }
+        Start-Sleep -Milliseconds 250
+    } until ([DateTime]::UtcNow -gt $deadline)
+    throw "Daemon $version did not become ready"
+}
+function Stop-QualificationService([Diagnostics.Process]$process) {
+    if ($process -and !$process.HasExited) {
+        Stop-Process -InputObject $process
+        if (!$process.WaitForExit(10000)) { throw 'Test daemon did not exit' }
+    }
+}
+function Hash-Profile([string]$profile) {
+    @(Get-ChildItem -LiteralPath $profile -File -Force -Recurse | ForEach-Object {
+        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link in the synthetic profile' }
+        [pscustomobject]@{
+            path = [IO.Path]::GetRelativePath($profile, $_.FullName)
+            sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+        }
+    } | Sort-Object path)
+}
+$title = 'Q74 migration fixture'
+$original = 'Synthetic note created by Akasha 0.12.1.'
+$edited = 'Synthetic note edited by Akasha 0.13.0.'
+$old = Start-QualificationService $legacy[0].FullName $sourceProfile 'migration-old'
+try {
+    Assert-QualificationService $old '0.12.1'
+    $created = Invoke-RestMethod -Uri "$base/api/notes" -Method Post -ContentType 'application/json' -TimeoutSec 10 -Body (
+        @{title=$title;content=$original} | ConvertTo-Json -Compress )
+    if ($created.id -notmatch '^[A-Za-z0-9_-]+$' -or $created.content -cne $original -or $created.title -cne $title) { throw 'Prior version did not create the expected note' }
+} finally { Stop-QualificationService $old }
+
+$baseline = @(Hash-Profile $sourceProfile)
+if ($baseline.Count -lt 2) { throw 'Expected persisted files for the legacy fixture' }
+Copy-Item -LiteralPath $sourceProfile -Destination $targetProfile -Recurse
+if (@(Compare-Object $baseline @(Hash-Profile $targetProfile) -Property path,sha256).Count) { throw 'Migrated profile did not start as an exact copy' }
+$installedBinary = 'C:\Akasha\akasha-daemon.exe'
+$releaseBinary = @(Get-ChildItem -LiteralPath $extract -Filter akasha-daemon.exe -Recurse -File)
+if ($releaseBinary.Count -ne 1 -or (Get-FileHash -LiteralPath $installedBinary).Hash -cne
+    (Get-FileHash -LiteralPath $releaseBinary[0].FullName).Hash) { throw 'Expected the unchanged candidate daemon' }
+
+$new = Start-QualificationService $installedBinary $targetProfile 'migration-new'
+try {
+    Assert-QualificationService $new '0.13.0'
+    $noteUrl = "$base/api/notes/$($created.id)"
+    $first = Invoke-RestMethod -Uri $noteUrl -TimeoutSec 10
+    if ($first.id -cne $created.id -or $first.title -cne $title -or $first.content -cne $original) { throw 'Candidate did not read historical data' }
+    $update = Invoke-RestMethod -Uri $noteUrl -Method Put -ContentType 'application/json' -TimeoutSec 10 -Body (
+        @{content=$edited} | ConvertTo-Json -Compress )
+    if ($update.content -cne $edited) { throw 'Candidate did not edit the migrated note' }
+} finally { Stop-QualificationService $new }
+
+$reopen = Start-QualificationService $installedBinary $targetProfile 'migration-reopen'
+try {
+    Assert-QualificationService $reopen '0.13.0'
+    $saved = Invoke-RestMethod -Uri $noteUrl -TimeoutSec 10
+    if ($saved.id -cne $created.id -or $saved.title -cne $title -or $saved.content -cne $edited) { throw 'Migrated change did not survive a fresh process' }
+} finally { Stop-QualificationService $reopen }
+
+if (@(Compare-Object $baseline @(Hash-Profile $sourceProfile) -Property path,sha256).Count) { throw 'Historical source profile was modified' }
+[pscustomobject]@{
+    previous = '0.12.1'; candidate = '0.13.0'; candidateRun = 50022247366
+    previousReleaseSha256 = $legacyHash; candidateCpuSha256 = $inner
+    noteRead = $true; noteEditedAndReopened = $true; sourceUnchanged = $true
+    scope = 'profile on real packaged daemons; not MSI over MSI or an in-app update'
+} | ConvertTo-Json | Tee-Object -FilePath (Join-Path $evidence 'migration.json')
