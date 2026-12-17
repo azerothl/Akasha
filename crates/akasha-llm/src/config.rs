@@ -95,7 +95,9 @@ impl RouteEntry {
             if let Some(rp) = get_value("repeat_penalty").and_then(|v| v.as_f64()) {
                 request.repeat_penalty = Some(rp as f32);
             }
-            if let Some(nc) = get_value("num_ctx").and_then(|v| v.as_u64()) {
+            if let Some(nc) = get_value("num_ctx")
+                .or_else(|| (!self.provider.eq_ignore_ascii_case("ollama")).then(|| get_value("context_length")).flatten())
+                .and_then(|v| v.as_u64()).filter(|n| *n > 0) {
                 request.num_ctx = Some(nc.min(u32::MAX as u64) as u32);
             }
             if let Some(ng) = get_value("num_gpu").and_then(|v| v.as_u64()) {
@@ -179,6 +181,7 @@ pub fn prepare_ollama_request(
     let caller_thinking = request.thinking_level.clone();
     let caller_num_ctx = request.num_ctx;
     entry.apply_config_to_request(request);
+    let route_window = request.num_ctx;
     if let Some(t) = caller_thinking {
         request.thinking_level = Some(t);
     }
@@ -187,6 +190,16 @@ pub fn prepare_ollama_request(
     } else if request.num_ctx.is_none() {
         if let Some(nc) = configured_ollama_num_ctx(&entry.provider, &entry.model, model_options) {
             request.num_ctx = Some(nc);
+        }
+    }
+    // Remote budgets belong to a specific provider/model pair. A bare
+    // Ollama key (or the local machine's hardware) cannot describe it.
+    if !entry.provider.eq_ignore_ascii_case("ollama") {
+        let declared = model_options.get(&format!("{}/{}", entry.provider, entry.model))
+            .and_then(|o| o.context_length_max).filter(|n| *n > 0)
+            .map(|n| n.min(u32::MAX as u64) as u32);
+        for limit in [declared, route_window].into_iter().flatten() {
+            request.num_ctx = Some(request.num_ctx.map_or(limit, |n| n.min(limit)));
         }
     }
 }
@@ -512,6 +525,26 @@ mod tests {
         prepare_ollama_request(&entry, &mut req, &HashMap::new());
         assert_eq!(req.thinking_level.as_deref(), Some("off"));
         assert_eq!(req.num_ctx, Some(4096));
+    }
+
+    #[test]
+    fn remote_limit_is_scoped_to_the_provider_and_capped_by_the_declared_window() {
+        let options: HashMap<String, ModelOption> = serde_json::from_value(serde_json::json!({
+            "test": {"num_ctx":4096}, "openrouter/test": {"context_length_max":16384}
+        })).unwrap();
+        let mut entry = RouteEntry { provider:"openrouter".into(), model:"test".into(),
+            config:Some(serde_json::json!([{"context_length":32768}])) };
+        let mut request = empty_request();
+        prepare_ollama_request(&entry, &mut request, &options);
+        assert_eq!(request.num_ctx, Some(16384));
+        request.num_ctx = Some(8192);
+        prepare_ollama_request(&entry, &mut request, &options);
+        assert_eq!(request.num_ctx, Some(8192));
+        entry.provider = "openai".into();
+        entry.config = None;
+        request.num_ctx = None;
+        prepare_ollama_request(&entry, &mut request, &options);
+        assert_eq!(request.num_ctx, None);
     }
 
     #[test]

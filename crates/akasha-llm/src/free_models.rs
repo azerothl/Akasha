@@ -227,7 +227,12 @@ impl FreeCatalog {
         let images = request.image_data_urls.as_ref().map_or(0, Vec::len);
         let input = crate::context_window::bytes(request).div_ceil(3) as u64 + images as u64 * 4096;
         let output = request.max_tokens.unwrap_or(4096) as u64;
-        state
+        let optional: usize = request.conversation.iter().flatten()
+            .filter(|m| crate::context_compaction::eligible(m))
+            .map(|m| m.content.len()).sum();
+        let mut direct = Vec::new();
+        let mut reduced = Vec::new();
+        for model in state
             .openrouter
             .models
             .into_iter()
@@ -236,17 +241,29 @@ impl FreeCatalog {
                     && (!has_tools || model.tools)
                     && (!request.require_tool || model.required_tools)
                     && (images == 0 || model.vision)
-                    && model.context_length as u64 >= input + output + 1024
                     && model
                         .max_output_tokens
                         .is_none_or(|max| output <= max as u64)
             })
-            .map(|model| RouteEntry {
+        {
+            let window = model.context_length as u64;
+            let routes = if window >= input + output + 1024 {
+                &mut direct
+            } else if optional > 0 && images == 0 && window >= 4096
+                && window >= input.saturating_sub((optional / 3) as u64)
+                    + (window / 8).clamp(512, 4096) + 1024
+            {
+                &mut reduced
+            } else {
+                continue;
+            };
+            routes.push(RouteEntry {
                 provider: "openrouter_free".into(),
                 model: model.id,
                 config: Some(serde_json::json!({"num_ctx":model.context_length})),
-            })
-            .collect()
+            });
+        }
+        if direct.is_empty() { reduced } else { direct }
     }
 }
 
@@ -300,6 +317,10 @@ mod tests {
         request.image_data_urls = None;
         request.prompt = "x".repeat(100000);
         assert!(catalog.candidates(&request).is_empty());
+        let source = std::mem::take(&mut request.prompt);
+        request.conversation = Some(vec![crate::ConversationMessage::context_data(source)]);
+        assert_eq!(catalog.candidates(&request).len(), 1);
+        request.conversation = None;
         request.prompt.clear();
         catalog.state.write().unwrap().openrouter.checked_at = Some(now() - REFRESH_SECS);
         assert!(catalog.candidates(&request).is_empty());

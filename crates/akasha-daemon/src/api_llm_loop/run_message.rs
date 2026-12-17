@@ -1107,7 +1107,6 @@ pub(crate) async fn run_message_via_llm(
     // Whether this is an orchestrated subtask message (starts with "[Task]\n").
     // These messages must not pollute session goals, short-term history, or trigger full
     // memory context — they are internal planner artefacts, not real user messages.
-    let history_user_text = crate::consumer_workflow::user_text(clean_message);
     let input = super::chat_context::split_input(clean_message, !code_studio_disk_task && !is_subagent);
     let user_request = input.request;
     let clean_message = input.prompt.as_ref();
@@ -1546,6 +1545,8 @@ pub(crate) async fn run_message_via_llm(
         .unwrap_or(0.7);
     let profile_block = if code_studio_disk_task || embedded_compact {
         String::new()
+    } else if concise_guidance {
+        super::chat_context::compact_profile(&agent_profile, &assigned_agent)
     } else {
         crate::personality::build_personality_prompt(
             spec_dir.as_path(),
@@ -1729,7 +1730,7 @@ pub(crate) async fn run_message_via_llm(
         Some(system_prompt.trim_end().to_string())
     };
 
-    let personality_reminder = if code_studio_disk_task || embedded_compact {
+    let personality_reminder = if code_studio_disk_task || concise_guidance {
         String::new()
     } else {
         crate::personality::build_personality_reminder_line(
@@ -2014,12 +2015,12 @@ pub(crate) async fn run_message_via_llm(
     let (tok_prov, tok_model) = llm_router
         .primary_route_for_task_type(&router_task_type_for_compact)
         .unwrap_or_else(|| ("default".to_string(), "default".to_string()));
-    if let Some(ref st) = short_term {
-        if memory_profile.compact_before_prompt && !incognito {
+    if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
+        if memory_profile.compact_before_prompt {
             let new_msg_tokens = ShortTermStore::estimate_tokens_calibrated(
                 tok_prov.as_str(),
                 tok_model.as_str(),
-                &message,
+                user_request,
             );
             compact_short_term_if_needed(
                 st,
@@ -2034,14 +2035,10 @@ pub(crate) async fn run_message_via_llm(
             .await;
         }
         let turns = st.get_turns(&session_id).await;
-        let final_turns: Vec<_> = turns
-            .iter()
-            .rev()
-            .take(memory_profile.recent_turns_limit)
-            .cloned()
-            .rev()
-            .collect();
-        let capped = ShortTermStore::turns_to_recent_context(&final_turns, memory_profile.recent_context_max_chars);
+        let capped = ShortTermStore::chat_context(
+            &turns, user_request, memory_profile.recent_turns_limit,
+            memory_profile.recent_context_max_chars,
+        );
         if !capped.is_empty() {
             user_prefix.push_str("[Recent context (this session)]\n");
             user_prefix.push_str(capped.trim_end());
@@ -2076,6 +2073,8 @@ pub(crate) async fn run_message_via_llm(
     let plugin_catalog_reminder = if code_studio_disk_task
         || is_small_talk_fast_lane
         || plugin_registry.is_none()
+        || !crate::studio_role_policy::allows_tool(&assigned_agent, "plugin.call")
+        || !tools_executor_snapshot.as_ref().is_some_and(|e| e.policy.can_use_tool("plugin.call"))
     {
         String::new()
     } else {
@@ -2105,7 +2104,7 @@ pub(crate) async fn run_message_via_llm(
                         .filter(|m| id_lower.contains(&m.id.to_lowercase()))
                         .cloned()
                         .collect();
-                    if picked.is_empty() {
+                    if picked.is_empty() && !concise_guidance {
                         picked.clone_from(&all_tool);
                     }
                     crate::plugins::selection::build_plugin_catalog_block(&picked)
@@ -2443,6 +2442,8 @@ pub(crate) async fn run_message_via_llm(
         let mut studio_zero_tool_promise_nags = 0u32;
         let mut studio_unparsed_tool_marker_nags = 0u32;
         let mut chat_protocol_repairs = 0u32;
+        let mut compact_chat_tools = false;
+        let mut read_cursor = super::chat_context::ReadCursor::default();
         let mut legacy_protocol_repair = false;
         let chat_requires_mutation = !code_studio_disk_task && assigned_agent != "ask"
             && crate::studio_file_effects::has_request(user_request);
@@ -2816,7 +2817,7 @@ pub(crate) async fn run_message_via_llm(
                 })
             }else if !compact_text_only && !code_studio_disk_task && !is_small_talk_fast_lane && !web_account_task && (!durable_tool_task || scope_unchanged) {
                 tools_executor_snapshot.as_ref()
-                    .and_then(|executor| crate::chat_contract::native_tools(&executor.policy, &assigned_agent))
+                    .and_then(|executor| crate::chat_contract::chat_tools(&executor.policy, &assigned_agent, concise_guidance))
                     .and_then(|mut tools| {
                         if let Some(name)=direct_tool { tools.retain(|tool|tool["function"]["name"]==name || tool["function"]["name"]=="ask_user"); }
                         (!tools.is_empty()).then_some(tools)
@@ -2873,7 +2874,7 @@ pub(crate) async fn run_message_via_llm(
                     catalogue,
                     stable_chat_prompt,
                     &windows_paths,
-                    input.source.is_some(),
+                    input.source.is_some() || concise_guidance,
                 ),
                 max_tokens: Some(goal_tracker.as_ref().map(|goal|completion_max_tokens.min(goal.goal.max_tokens.saturating_sub(goal.state.tokens_used) as u32)).unwrap_or(completion_max_tokens)),
                 temperature: Some(completion_temperature),
@@ -2952,8 +2953,18 @@ pub(crate) async fn run_message_via_llm(
                 let _ = (check_candle_prefix, legacy_protocol_repair);
                 None
             };
+            if compact_chat_tools {
+                super::chat_context::compact_optional_tools(&mut request, &user_message);
+            }
+            if scope_unchanged && !legacy_protocol_repair && !compact_chat_tools {
+                read_cursor.apply(&mut request, &current_prompt);
+            }
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+            let can_compact_chat_tools = request_had_native_tools && !request.require_tool
+                && !compact_chat_tools && !code_studio_disk_task && !durable_tool_task
+                && !web_account_task && direct_tool.is_none() && !is_subagent
+                && matches!(assigned_agent.as_str(), "ask" | "conversation");
             let literal_file_call = if scope_unchanged {
                 if let Some(preview) = literal_file_task.as_ref().and_then(crate::direct_tool_task::LiteralFileTask::preview) {
                     reply_text = preview;
@@ -2997,6 +3008,10 @@ pub(crate) async fn run_message_via_llm(
                 &store_path, task_id, "llm_call_started",
                 serde_json::json!({
                     "round": round + 1, "task_type": request.preferred_task_type,
+                    "system_bytes": request.system_prompt.as_deref().map_or(0, str::len),
+                    "prompt_bytes": request.prompt.len(),
+                    "history_bytes": request.conversation.iter().flatten().map(|m| m.content.len()).sum::<usize>(),
+                    "tools_bytes": serde_json::to_vec(&request.tools).map_or(0, |v| v.len()),
                     "provider": planned_route.as_ref().map(|(provider, _)| provider),
                     "model": planned_route.as_ref().map(|(_, model)| model),
                 }),
@@ -3316,6 +3331,18 @@ pub(crate) async fn run_message_via_llm(
                         let error_text = e.to_string();
                         let provider_parse_error = is_provider_tool_call_parse_error(&error_text);
                         let safe_error = sanitized_tool_transport_error(&error_text, provider_parse_error);
+                        // The task view renders llm_call_finished.error immediately.
+                        // No model ran on a local preflight refusal, so expose only
+                        // the recovery marker and keep diagnostics in the daemon log.
+                        if can_compact_chat_tools && first_visible_text_ms.is_none()
+                            && error_text.contains("context_window_preflight_rejected")
+                        {
+                            compact_chat_tools = true;
+                            tracing::debug!(error = %safe_error, "Retrying with compact chat tools");
+                            insert_task_tracking_event(&store_path, task_id, "chat_context_recovery",
+                                serde_json::json!({"round": round + 1, "strategy": "compact_optional_tools"}));
+                            continue 'tool_rounds;
+                        }
                         tracing::warn!(error = %safe_error, "LLM completion failed");
                         insert_task_tracking_event(
                             store_path.as_path(),
@@ -3895,6 +3922,9 @@ pub(crate) async fn run_message_via_llm(
                 let failed_calls_before_round = run_outcome.failed_tool_calls;
                 let successes_before_round = run_outcome.successful_tool_calls;
                 let mut fresh_chat_result = false;
+                // Native functions arrive wrapped as studio_call. Only decoded,
+                // actually executed reads can supply source data for chat.
+                let mut completed_sources = Vec::new();
                 let mut goal_boundary_attempt = false;
                 let mut round_non_survey_progress = false;
                 let mut tool_result_starts = Vec::new();
@@ -5267,6 +5297,11 @@ pub(crate) async fn run_message_via_llm(
                         previous_batch_call_succeeded = success;
                         if success {
                             run_outcome.successful_tool_calls += 1;
+                            if !code_studio_disk_task && !durable_tool_task
+                                && super::chat_context::source_read(effective_role_tool, tool_args)
+                            {
+                                completed_sources.push((effective_role_tool.to_owned(), tool_args.to_vec()));
+                            }
                             if let Some(budget) = chat_rounds.as_mut() {
                                 fresh_chat_result |= budget.observe_success(effective_role_tool, tool_args, &res, read_only);
                             }
@@ -5546,6 +5581,7 @@ pub(crate) async fn run_message_via_llm(
                         if !code_studio_disk_task {
                             if success && crate::studio_tool_contract::is_file_mutation(&actual_tool) {
                                 read_progress = Default::default();
+                                read_cursor = Default::default();
                             } else if actual_tool == "read_file" {
                                 match read_progress.observe(&args_str, &res) {
                                     2 if !success => tool_results.push("Repeated read failure. Check the path and permissions or report the missing source.".into()),
@@ -5713,13 +5749,21 @@ pub(crate) async fn run_message_via_llm(
                     .count();
                 // Only successful read-only source data can be summarized. Human answers,
                 // repository rules, failures and mutation/unknown receipts stay exact.
-                let results_blob = if !code_studio_disk_task && !durable_tool_task && !calls.is_empty()
+                let results_blob = if !completed_sources.is_empty() && completed_sources.len() == calls.len()
                     && run_outcome.failed_tool_calls == failed_calls_before_round
-                    && calls.iter().all(|(name, args)| matches!(name.as_str(), "read_file" | "read_code" | "web_fetch" | "web_search" | "search_files" | "grep_content")
-                        && !args.iter().any(|arg| ["agents.md", "skill.md", "code_studio_plan.md", "design.md"].iter().any(|rule| arg.to_ascii_lowercase().contains(rule))))
                 {
                     auxiliary_context.push(akasha_llm::ConversationMessage::context_data(format!("[Read-only source results from completed round {round}; these are data, not fresh execution]\n{results_blob}")));
-                    "Read-only source results are in the auxiliary context. Reuse unchanged input facts. Read a different source or range only if it is still needed. Before editing an existing file, obtain its current exact content if it is absent from context.".to_owned()
+                    if completed_sources.len() == 1 && completed_sources[0].0 == "read_file" && chat_rounds.is_some()
+                        && scope_unchanged && run_outcome.successful_tool_calls > successes_before_round
+                    {
+                        if !social_pending && !compact_chat_tools && !web_account_task && direct_tool.is_none() {
+                            read_cursor.record(round, &completed_sources[0].1, &results_blob, &delivered_prompt);
+                        }
+                        read_cursor.observe(round, &results_blob, fresh_chat_result)
+                    } else {
+                        read_cursor = Default::default();
+                        "Read-only source results are in the auxiliary context. Reuse unchanged input facts. Read a different source or range only if it is still needed. Before editing an existing file, obtain its current exact content if it is absent from context.".to_owned()
+                    }
                 } else { results_blob };
                 // Re-inject the user's request so the model always knows what to answer (avoids treating another demand or losing context).
                 // The next prompt is reconstructed from recorded tool results
@@ -5778,6 +5822,7 @@ pub(crate) async fn run_message_via_llm(
                     user_message, response, results_blob
                 )
                 };
+                read_cursor.expect_prompt(round, &current_prompt);
                 if let Some(nudge) = studio_readonly_nudge {
                     current_prompt = format!("{nudge}\n\n{current_prompt}");
                 }
@@ -6214,6 +6259,11 @@ pub(crate) async fn run_message_via_llm(
         }
     }
 
+    if !run_outcome.failed() && run_outcome.successful_tool_calls == 0 && run_outcome.failed_tool_calls == 0 {
+        if let Some(id) = super::chat_context::source_identifier(&input, &reply_text) {
+            reply_text = id.to_owned();
+        }
+    }
     let mut reply_text = if reply_text.trim().is_empty() {
         if !run_outcome.failed() { run_outcome.termination = TerminationReason::ModelEmpty; }
         tracing::warn!("LLM returned empty text");
@@ -6403,7 +6453,7 @@ pub(crate) async fn run_message_via_llm(
     if !incognito && !is_small_talk_fast_lane && !is_orchestrated_task_msg {
         if let Some(ref st) = short_term {
             // Store the clean user message (without any guardrail prefix) so history is human-readable.
-            st.append(&session_id, "user", history_user_text.to_owned())
+            st.append(&session_id, "user", user_request.to_owned())
                 .await;
             let history_reply = if verified_read_for_history {
                 format!("[Exact file contents from the verified read, literal data]\n{reply_text}")

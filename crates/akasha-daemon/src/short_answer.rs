@@ -6,7 +6,7 @@ use std::{
 };
 
 use akasha_core::{EventEnvelope, EventType};
-use akasha_llm::{CompletionRequest, ConversationMessage, LLMRouter, MessageRole};
+use akasha_llm::{CompletionRequest, ConversationMessage, LLMRouter};
 use akasha_store::{TaskStatus, TaskStore};
 use chrono::Utc;
 use regex::Regex;
@@ -61,35 +61,149 @@ static CONCRETE_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid concrete context")
 });
 
-// A selector may otherwise turn a singular pronoun into an operation on
-// *both* objects, before a conversation model gets to see the ambiguity.
-fn missing_target(message: &str) -> Option<&'static str> {
-    static TARGETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)\b(?:deux|trois|plusieurs|two|three|several)\s+(?:fichiers|dossiers|projets|documents|comptes|versions|branches|messages|files|folders|projects|accounts)\b"
-    ).expect("multiple possible targets"));
+// Only an instruction in its own clause qualifies. Quoted examples, explanations
+// and explicit objects ("modifie le premier") keep the ordinary route.
+fn singular_action(message: &str) -> Option<(&str, &'static str)> {
     static ACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r"(?i)(?:^|[.!?;\n])\s*(?:(?<fr>(?:modifie|efface|supprime|remplace|publie|envoie|corrige|renomme|déplace|mets)-(?:le|la)(?:\s+à jour)?|(?:peux-tu|tu peux|pourrais-tu)\s+(?:le|la)\s+(?:modifier|supprimer|remplacer|publier|envoyer|corriger|renommer|déplacer|mettre à jour))|(?:(?:can you|please)\s+)?(?:delete|remove|update|edit|publish|send|rename|move|replace)\s+it)\b"
+        r"(?i)(?:^|[,.!?;\n])\s*(?:(?<fr>(?:modifie|efface|supprime|remplace|publie|envoie|corrige|renomme|déplace|mets)-(?:le|la)(?:\s+à jour)?|(?:peux-tu|tu peux|pourrais-tu)\s+(?:le|la)\s+(?:modifier|supprimer|remplacer|publier|envoyer|corriger|renommer|déplacer|mettre à jour))|(?:(?:can you|please)\s+)?(?:delete|remove|update|edit|publish|send|rename|move|replace)\s+it)\b"
     ).expect("singular action"));
-    if message.len() > 4096 || !TARGETS.is_match(message) {
+    if message.len() > 4096 {
         return None;
     }
     let action = ACTION.captures(message)?;
     let span = action.get(0)?;
-    let before = &message[..span.start()];
+    let before = message[..span.start()].trim();
     let after = message[span.end()..].trim_start();
-    let subject = &before[TARGETS.find(before)?.end()..];
-    if subject.contains(". ") || subject.contains(['?', '!', '\n'])
-        || before.matches('"').count() % 2 != 0 || before.matches('«').count() != before.matches('»').count()
+    if before.matches('"').count() % 2 != 0 || before.matches('«').count() != before.matches('»').count()
+        || before.matches('`').count() % 2 != 0
         || !(after.trim_matches(['.', '!', '?']).is_empty()
             || ["avec ", "par ", "en ", "with ", "to "].iter().any(|prefix| after.starts_with(prefix)))
     {
         return None;
     }
-    Some(if action.name("fr").is_some() {
+    Some((before, if action.name("fr").is_some() {
         "Quel élément est concerné parmi ceux que tu as mentionnés ? Indique son nom ou son chemin. Aucune action n’a été effectuée."
     } else {
         "Which of the items you mentioned should I act on? Please give its name or path. No action has been taken."
+    }))
+}
+
+fn multiple_targets(subject: &str) -> bool {
+    // Neither a conversation scope nor a simple acknowledgement selects a
+    // target. A subsequent choice, including one in the same turn, still does.
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)^(?:(?:pour|dans) cette (?:conversation|session|discussion) uniquement|(?:in|for) this (?:chat|session) only)\s*[,.:]\s*"
+    ).expect("conversation scope"));
+    static ACK: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r#"(?i)[.!?]\s*(?:réponds|reply|answer)(?:\s+(?:simplement|uniquement|juste|just|only))?\s+["«]?ok["»]?(?:\s+(?:sans les ouvrir|without opening them))?[.!]?\s*$"#
+    ).expect("acknowledgement"));
+    let subject = SCOPE.replace(subject, "");
+    let subject = ACK.replace(&subject, "");
+    let subject = subject.trim();
+    static TARGETS: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:deux|trois|plusieurs|two|three|several|2|3)\s+(?:fichiers|dossiers|projets|documents|comptes|versions|branches|messages|files|folders|projects|accounts)\b"
+    ).expect("multiple possible targets"));
+    static CHOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\b(?:(?:le|la)\s+(?:premi[eè]re?|deuxi[eè]me|seconde?|derni[eè]re?)|the (?:first|second|last)|je choisis|je préfère|uniquement|seulement|i choose|only)\b"
+    ).expect("explicit target choice"));
+    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+        // Match two distinct paths or filenames at the end of the subject.
+        // A later reference to just one file supersedes the earlier list.
+        let file = r#"(?:"[^"\n]+"|«[^»\n]+»|`[^`\n]+`|(?:[A-Za-z]:)?[^\s,;:"«»`]+[./\\][\p{L}_-][\p{L}\d_-]*)"#;
+        Regex::new(&format!(r"(?i)(?:^|\s)({file})(?:\s+(?:et|ou|and|or)\s+|,\s*)({file})$"))
+            .expect("named targets")
+    });
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        let name = r"(?:[\p{L}\d_-]+\s+){0,2}[\p{L}\d_-]+";
+        Regex::new(&format!(
+            r"(?i)^(?:j['’]ai|voici|les projets|les fichiers|i have|here are)\s+({name})\s+(?:et|ou|and|or)\s+({name})$"
+        )).expect("named project pair")
+    });
+    if subject.len() > 4096 || CHOICE.is_match(subject) {
+        return false;
+    }
+    if let Some(pair) = PAIR.captures(subject).or_else(|| NAMES.captures(subject)) {
+        return pair[1] != pair[2];
+    }
+    TARGETS.find(subject).is_some_and(|targets| {
+        let rest = &subject[targets.end()..];
+        !rest.contains(". ") && !rest.contains(['?', '!', '\n'])
     })
+}
+
+fn missing_target(message: &str) -> Option<&'static str> {
+    let (subject, question) = singular_action(message)?;
+    multiple_targets(subject).then_some(question)
+}
+
+static EXACT_CHOICE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+    r#"(?i)^le (premier|second|deuxième|dernier)(?: fichier)?\s*[:,]?\s+([\p{L}\d_.-]+\.[\p{L}\d_-]+)[.,:]\s*(?:écris|ecris)(?:-y)? exactement («[^«»\r\n]+»|"[^"\r\n]+"|\x60[^\x60\r\n]+\x60)\.?$"#
+).expect("named file choice"));
+
+// Resolve at dispatch, before another turn can change the list. Only a fresh
+// explicit literal instruction can authorize a write. Neither the previous
+// payload nor a file suggested by the assistant can supply it.
+pub(crate) async fn exact_file_choice(
+    message: &str,
+    session_id: &str,
+    memory: Option<&ShortTermStore>,
+) -> Option<Result<String, ()>> {
+    let choice = EXACT_CHOICE.captures(message.trim())?;
+    let resolve = async {
+        let turns = memory?.get_turns(session_id).await;
+        let [.., previous, reply] = turns.as_slice() else { return None };
+        let (subject, question) = singular_action(&previous.content)?;
+        if previous.role != "user" || reply.role != "assistant" || reply.content != question
+            || !multiple_targets(subject)
+        {
+            return None;
+        }
+        static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+            let file = r#"(?:"([^"\r\n]+)"|((?:[a-z]:)?[/\\][\p{L}\d_./\\-]+))"#;
+            Regex::new(&format!(r"(?i)^(?:(?:j['’]ai|voici)\s+(?:deux fichiers[^:/\\\r\n]*:\s*)?)?{file}\s+(?:et|ou)\s+{file}$"))
+                .expect("absolute file pair")
+        });
+        let pair = PAIR.captures(subject)?;
+        let paths = [pair.get(1).or_else(|| pair.get(2))?.as_str(),
+                     pair.get(3).or_else(|| pair.get(4))?.as_str()];
+        let mut names = Vec::new();
+        for path in paths {
+            let path = Path::new(path);
+            if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+                return None;
+            }
+            names.push(path.file_name()?.to_str()?);
+        }
+        let index = usize::from(!choice[1].eq_ignore_ascii_case("premier"));
+        if names[index] != &choice[2] || names[0].to_lowercase() == names[1].to_lowercase() {
+            return None;
+        }
+        let command = format!("Écris exactement {} dans le fichier \"{}\".", &choice[3], paths[index]);
+        crate::direct_tool_task::LiteralFileTask::parse(&command)?;
+        Some(command)
+    }.await;
+    Some(resolve.ok_or(()))
+}
+
+// Decide before the selector can expand "modify it" into edits to both items.
+// Only the latest user turn can supply an omitted subject. Never infer targets
+// from an assistant suggestion, another session, or a stale list before a choice.
+pub(crate) async fn session_route_reason(
+    message: &str,
+    session_id: &str,
+    memory: Option<&ShortTermStore>,
+) -> Option<&'static str> {
+    if let Some(reason) = route_reason(message) {
+        return Some(reason);
+    }
+    if !singular_action(message)?.0.is_empty() {
+        return None;
+    }
+    let turns = memory?.get_turns(session_id).await;
+    let previous = turns.iter().rev().find(|turn| turn.role == "user")?;
+    let previous = crate::api_llm_loop::chat_context::split_input(&previous.content, true).request;
+    let subject = singular_action(previous).map_or(previous, |(subject, _)| subject);
+    multiple_targets(subject.trim().trim_end_matches(['.', '?', '!'])).then_some("clarify_target")
 }
 
 pub(crate) fn route_reason(message: &str) -> Option<&'static str> {
@@ -130,7 +244,12 @@ fn decimal(value: u64, scale: u64, places: usize) -> String {
 }
 
 fn local_answer(message: &str) -> Option<(String, bool)> {
-    if let Some(question) = missing_target(crate::api_llm_loop::chat_context::without_web_preference(message)) {
+    // The short-answer route was persisted before dispatch. Do not re-read
+    // mutable session history here, as another message could have arrived.
+    if EXACT_CHOICE.is_match(message.trim()) {
+        return Some(("Peux-tu préciser le chemin complet du fichier et le texte exact à écrire ? Aucun fichier n’a été modifié.".into(), false));
+    }
+    if let Some((_, question)) = singular_action(crate::api_llm_loop::chat_context::without_web_preference(message)) {
         return Some((question.to_owned(), false));
     }
     let captures = DISCOUNT.captures(message)?;
@@ -206,6 +325,7 @@ pub(crate) async fn run(
     if !crate::document_import::active(path, task_id) {
         return;
     }
+    let message = crate::consumer_workflow::user_text(message);
     let local = local_answer(message);
     let verified = local.as_ref().is_some_and(|(_, verified)| *verified);
     let mut model_turns = 0;
@@ -217,30 +337,10 @@ pub(crate) async fn run(
             Some(memory) => memory.get_turns(session_id).await,
             None => Vec::new(),
         };
-        let history: Vec<_> = turns
-            .into_iter()
-            .rev()
-            .take(6)
-            .rev()
-            .filter_map(|turn| {
-                let role = match turn.role.as_str() {
-                    "user" => MessageRole::User,
-                    "assistant" => MessageRole::Assistant,
-                    _ => return None,
-                };
-                Some(ConversationMessage {
-                    role,
-                    content: turn.content.chars().take(1200).collect(),
-                    context_data: false,
-                    runtime_control: false,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                })
-            })
-            .collect();
+        let history = ShortTermStore::chat_context(&turns, message, 6, 2_000);
         let request = CompletionRequest {
             require_tool: false,
-            conversation: (!history.is_empty()).then_some(history),
+            conversation: (!history.is_empty()).then(|| vec![ConversationMessage::context_data(history)]),
             tools: None,
             prompt: message.into(),
             max_tokens: Some(256),
@@ -389,6 +489,12 @@ mod tests {
             "J’ai deux fichiers de version : site.txt et logiciel.txt. Mets-le à jour avec le contenu « Version 2.0 ».",
             "J’ai deux projets, le site et le logiciel Windows. Peux-tu le corriger ?",
             "I have two accounts, A and B. Delete it.",
+            "J’ai C:/travail/site.txt et C:/travail/logiciel.txt, modifie-le avec le contenu « Version 2.0 ».",
+            r#"J'ai "C:\Mes projets\site.txt" et "C:\Mes projets\logiciel.txt", remplace-le par du texte."#,
+            "site.txt, logiciel.txt, modifie-le.",
+            "J’ai le site et le logiciel Windows, peux-tu le corriger ?",
+            "Voici Alpha et Beta. Supprime-le.",
+            "I have a.txt and b.txt, edit it.",
         ] {
             assert_eq!(route_reason(request), Some("clarify_target"));
             let (question, verified) = local_answer(request).unwrap();
@@ -399,9 +505,65 @@ mod tests {
             "J’ai deux fichiers. Mets-le à jour uniquement si B existe.",
             "Deux documents. Explique comment en supprimer un.",
             "I have two projects. Update both.", "Modifie-le.",
+            "J’ai site.txt et logiciel.txt, modifie le premier.",
+            "J’ai deux projets, je choisis le second, corrige-le.",
+            "J’ai site.txt et logiciel.txt. Pour site.txt, modifie-le.",
+            "J’ai site.txt et site.txt, modifie-le.",
+            "J’ai site.txt et logiciel.txt, explique-moi comment le modifier.",
+            "Explique la phrase « J’ai site.txt et logiciel.txt, modifie-le avec du texte ».",
         ] {
-            assert!(missing_target(request).is_none());
+            assert!(missing_target(request).is_none(), "{request}");
         }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_followup_uses_only_last_user_message_in_this_session() {
+        let memory = ShortTermStore::new(12, 0.8);
+        let prompt = "Modifie-le avec le contenu « Version 2.0 ».";
+        let pair = "J’ai site.txt et logiciel.txt.";
+        memory.append("a", "user", pair.into()).await;
+        memory.append("a", "assistant", "Je préfère site.txt.".into()).await;
+        memory.append("b", "assistant", pair.into()).await;
+        assert_eq!(session_route_reason(prompt, "a", Some(&memory)).await, Some("clarify_target"));
+        assert_eq!(session_route_reason(prompt, "b", Some(&memory)).await, None);
+        assert_eq!(session_route_reason(prompt, "a", None).await, None);
+        memory.append("a", "user", "Pour cette conversation uniquement, mes deux fichiers de version sont C:/tmp/site.txt et C:/tmp/logiciel.txt. Réponds simplement OK sans les ouvrir.".into()).await;
+        assert_eq!(session_route_reason("Tu peux le mettre à jour avec le contenu « Version 2.0 » ?", "a", Some(&memory)).await, Some("clarify_target"));
+        for choice in ["Modifie le premier.", "Pour site.txt, modifie-le.", "Explique comment le modifier."] {
+            assert_eq!(session_route_reason(choice, "a", Some(&memory)).await, None);
+        }
+        memory.append("a", "user", "Je choisis le deuxième.".into()).await;
+        assert_eq!(session_route_reason(prompt, "a", Some(&memory)).await, None);
+    }
+
+    #[test]
+    fn unresolved_choice_does_not_send_a_write_to_the_model() {
+        let (question, verified) = local_answer("Le second, autre.txt. Écris-y exactement « exemple ».").unwrap();
+        assert!(question.contains("chemin complet") && !verified);
+    }
+
+    #[tokio::test]
+    async fn literal_choice_requires_consistent_order_name_and_recent_user_paths() {
+        let memory = ShortTermStore::new(12, 0.8);
+        let root = std::env::temp_dir().to_str().unwrap().replace('\\', "/");
+        let a = format!("{}/site.txt", root.trim_end_matches('/'));
+        let b = format!("{}/logiciel.txt", root.trim_end_matches('/'));
+        let previous = format!("J’ai deux fichiers de version pour mes projets : {a} et {b}. Mets-le à jour avec le contenu « ancien ».");
+        let choice = "Le second, logiciel.txt. Écris-y exactement « Version 2.0 ».";
+        let question = missing_target(&previous).unwrap();
+        memory.append("chat", "user", previous).await;
+        memory.append("chat", "assistant", question.into()).await;
+        assert_eq!(exact_file_choice(choice, "chat", Some(&memory)).await,
+            Some(Ok(format!("Écris exactement « Version 2.0 » dans le fichier \"{b}\"."))));
+        for conflict in ["Le premier, logiciel.txt. Écris-y exactement « test ».",
+                         "Le second, site.txt. Écris-y exactement « test »."] {
+            assert_eq!(exact_file_choice(conflict, "chat", Some(&memory)).await, Some(Err(())));
+        }
+        assert_eq!(exact_file_choice(choice, "elsewhere", Some(&memory)).await, Some(Err(())));
+        assert_eq!(exact_file_choice(choice, "chat", None).await, Some(Err(())));
+        assert_eq!(exact_file_choice("Le second.", "chat", Some(&memory)).await, None);
+        memory.append("chat", "user", "Autre sujet.".into()).await;
+        assert_eq!(exact_file_choice(choice, "chat", Some(&memory)).await, Some(Err(())));
     }
 
     #[test]

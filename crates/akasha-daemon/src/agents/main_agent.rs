@@ -289,6 +289,7 @@ pub struct MainAgent {
     llm_router: Arc<akasha_llm::LLMRouter>,
     /// When Some, Direct mode tasks are sent here (conversation worker) instead of to the orchestrator.
     direct_conversation_tx: Option<mpsc::Sender<OrchestratorTask>>,
+    short_term: Option<Arc<crate::memory::ShortTermStore>>,
     /// Code Studio: maps root task id → sandboxed project disk root for tool execution.
     studio_disk_registry: StudioDiskRootRegistry,
 }
@@ -318,6 +319,7 @@ impl MainAgent {
             orchestrator,
             llm_router,
             direct_conversation_tx: None,
+            short_term: None,
             studio_disk_registry,
         }
     }
@@ -325,6 +327,11 @@ impl MainAgent {
     /// Builder: set the channel for Direct-mode tasks (conversation worker). When set, handle_message will route Direct tasks here.
     pub fn with_direct_conversation_tx(mut self, tx: mpsc::Sender<OrchestratorTask>) -> Self {
         self.direct_conversation_tx = Some(tx);
+        self
+    }
+
+    pub(crate) fn with_short_term(mut self, memory: Arc<crate::memory::ShortTermStore>) -> Self {
+        self.short_term = Some(memory);
         self
     }
 
@@ -526,25 +533,30 @@ User message:\n{}",
             && studio_evolution_branch.is_none() && studio_execution.is_none()
             && document_request.is_none() && organization_request.is_none()
             && crate::api_llm_loop::chat_context::split_input(message, true).source.is_some();
+        let short_request = crate::api_llm_loop::chat_context::without_web_preference(
+            crate::consumer_workflow::user_text(message),
+        );
         let short_answer = if forward_to_orchestrator
             && self.direct_conversation_tx.is_some()
             && priority != TaskPriority::Scheduled
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
             && studio_disk_root.is_none()
-            && studio_forced_agent.is_none()
+            && matches!(studio_forced_agent.as_deref(), None | Some("ask"))
             && studio_evolution_branch.is_none()
             && studio_execution.is_none()
             && document_request.is_none()
             && organization_request.is_none()
-            && routing_message == crate::api_llm_loop::chat_context::without_web_preference(message)
+            && crate::api_llm_loop::chat_context::without_web_preference(routing_message) == short_request
             && !is_session_recall_message(routing_message)
             && !is_external_info_request(routing_message)
             && !crate::consumer_workflow::runtime_version_request(routing_message)
             && crate::consumer_workflow::recipe_prompt(routing_message).is_none()
             && !crate::session_fact::is_query(routing_message)
         {
-            crate::short_answer::route_reason(routing_message)
-                .filter(|reason| routing_message == message || *reason == "clarify_target")
+            crate::short_answer::session_route_reason(
+                short_request, session_id, self.short_term.as_deref().filter(|_| !incognito),
+            ).await.filter(|reason| *reason == "clarify_target"
+                || (studio_forced_agent.is_none() && short_request == message))
         } else {
             None
         };
@@ -559,6 +571,17 @@ User message:\n{}",
             && organization_request.is_none()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
             && routing_message == message;
+        let mut resolved_write = None;
+        let mut short_answer = short_answer;
+        if file_workflow_allowed && short_answer.is_none() {
+            match crate::short_answer::exact_file_choice(
+                message, session_id, self.short_term.as_deref().filter(|_| !incognito),
+            ).await {
+                Some(Ok(command)) => resolved_write = Some(command),
+                Some(Err(())) => short_answer = Some("clarify_target"),
+                None => {}
+            }
+        }
         let explicit_file_json = file_workflow_allowed
             && crate::file_json_task::FileJsonTask::parse(message).is_some();
         let logistics_request = file_workflow_allowed
@@ -642,7 +665,8 @@ User message:\n{}",
             crate::studio::register_studio_root(&self.studio_disk_registry, task_id, p).await;
         }
 
-        let mut message_for_llm = message.to_string();
+        let is_resolved_write = resolved_write.is_some();
+        let mut message_for_llm = resolved_write.unwrap_or_else(|| message.to_string());
         // Keep the unmodified user message for routing decisions (recall detection, selector).
         // The studio prefix is only for the LLM prompt — routing logic should see the original intent.
         let original_user_message = routing_message.to_string();
@@ -685,7 +709,8 @@ User message:\n{}",
         let literal_file_route = if studio_disk_root.is_none() && studio_forced_spawn.is_none()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
-            crate::direct_tool_task::LiteralFileTask::parse(&original_user_message_owned)
+            let literal = if is_resolved_write { &message_owned } else { &original_user_message_owned };
+            crate::direct_tool_task::LiteralFileTask::parse(literal)
                 .map(|task| task.reason())
                 .or_else(|| crate::reconciliation::Reconciliation::parse(&original_user_message_owned)
                     .map(|_| "purchase_reconciliation"))
@@ -710,7 +735,7 @@ User message:\n{}",
                     decision: Some(SelectorDecision {
                         answer_mode: SelectorAnswerMode::Direct,
                         task_type: Some("conversation".into()),
-                        target_agent: None,
+                        target_agent: studio_forced_spawn.clone(),
                         reason: Some(reason.into()),
                     }),
                     enabled: false,
@@ -1083,6 +1108,44 @@ mod tests {
         is_external_info_request, normalize_task_type, parse_selector_decision,
         strip_thinking_tokens, SelectorAnswerMode,
     };
+
+    #[tokio::test]
+    async fn ambiguous_target_skips_selector_in_chat_and_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (queue, mut delegated) = tokio::sync::mpsc::channel(2);
+        let memory = std::sync::Arc::new(crate::memory::ShortTermStore::new(8, 0.8));
+        memory.append("chat", "user", "J’ai site.txt et logiciel.txt.".into()).await;
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(queue.clone(), queue),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx).with_short_term(memory);
+        for (request, mode) in [
+            ("J’ai C:/test/site.txt et C:/test/logiciel.txt, modifie-le avec le contenu « Version 2.0 ».", None),
+            ("Modifie-le.", Some("ask")),
+        ] {
+            let message = if mode.is_some() {
+                format!("[Composer mode: ask; prompt_bytes: 4]\nRule\n\n{request}")
+            } else {
+                request.to_owned()
+            };
+            let id = agent.handle_message(
+                &db, &message, Some(request), uuid::Uuid::new_v4(), true, "chat", None,
+                super::TaskPriority::UserNormal, None, mode.map(str::to_owned), None, false,
+            ).await.unwrap();
+            assert!(crate::short_answer::selected(&db, id));
+            let task = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+                .await.unwrap().unwrap();
+            assert_eq!(task.task_id, id);
+            assert!(delegated.try_recv().is_err());
+            let store = akasha_store::TaskStore::open(&db).unwrap();
+            assert_eq!(store.get(id).unwrap().unwrap().assigned_agent, mode.unwrap_or("conversation"));
+            assert!(!store.has_event(id, "selector_start").unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn interrupted_document_import_cannot_enter_the_conversation_queue() {
