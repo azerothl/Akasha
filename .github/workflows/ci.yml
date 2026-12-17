@@ -375,6 +375,13 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --locked -p akasha-daemon --no-default-features --features consumer-beta --lib scheduler::
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile the Windows desktop probe and test its release evidence parser
+        shell: pwsh
+        run: |
+          cargo check --locked --manifest-path apps/akasha-ui/src-tauri/Cargo.toml --bin akasha-ui
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/test-release-turn-evidence.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build pinned PDFium and Tesseract runtime
         shell: pwsh
         run: |
