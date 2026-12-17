@@ -47,3 +47,30 @@ function Get-ReleaseTurnEvidence {
         passed = $route -and $exact -and $usage -and $engine
     }
 }
+
+# Probe the shipped GUI executable, not the MSI's registry hints or a window handle.
+function Get-ReleaseWebView2Version {
+    param([string]$Executable, [string]$Stdout, [string]$Stderr)
+
+    $process = Start-Process -FilePath $Executable -ArgumentList '--check-webview2' `
+        -WorkingDirectory (Split-Path -Parent $Executable) -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput $Stdout -RedirectStandardError $Stderr
+    try {
+        if (-not $process.WaitForExit(15000)) {
+            throw 'Windows WebView2 discovery timed out'
+        }
+        if ($process.ExitCode -ne 0) {
+            throw "Windows WebView2 discovery failed (exit $($process.ExitCode)); see webview2.stderr.log"
+        }
+        $receipt = [string](Get-Content -LiteralPath $Stdout -Raw)
+        $match = [regex]::Match($receipt, '\AAKASHA_WEBVIEW2_VERSION=([1-9][0-9]*(?:\.[0-9]+){3})\r?\n\z')
+        if (-not $match.Success) {
+            throw 'Windows WebView2 discovery did not report an Evergreen runtime version'
+        }
+        return $match.Groups[1].Value
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill() }
+        $process.Dispose()
+    }
+}

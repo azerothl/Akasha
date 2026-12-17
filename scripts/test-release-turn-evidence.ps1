@@ -63,4 +63,59 @@ Check (!(Test-Cuda).cuda_exact_turn) 'wrong answer despite actual offload'
 $task.outcome.response = 'AKASHA_OK'
 $task.last_turn_tokens_out = 0
 Check (!(Test-Cuda).cuda_exact_turn) 'no generation count despite actual offload'
+# A normal zero exit or a window-opening binary is not a discovery receipt.
+$probeDir = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) "release webview2 $([guid]::NewGuid())")
+try {
+    function Start-Process {
+        param($FilePath, $ArgumentList, $WorkingDirectory, [switch]$PassThru, $WindowStyle, $RedirectStandardOutput, $RedirectStandardError)
+        if ($FilePath -cne (Join-Path $probeDir.FullName 'akasha-ui.exe') -or
+            $WorkingDirectory -cne $probeDir.FullName -or $ArgumentList -cne '--check-webview2' -or
+            !$PassThru -or $WindowStyle -ne 'Hidden' -or $RedirectStandardOutput -eq $RedirectStandardError) {
+            throw 'Wrong WebView2 probe invocation'
+        }
+        Set-Content -LiteralPath $RedirectStandardOutput -Value $script:probeReceipt -NoNewline
+        $proc = [pscustomobject]@{ ExitCode=$script:probeExit; HasExited=!$script:probeTimeout }
+        $proc | Add-Member ScriptMethod WaitForExit {
+            param([int]$timeout)
+            if ($timeout -ne 15000) { throw 'Missing bounded wait' }
+            return $this.HasExited
+        }
+        $proc | Add-Member ScriptMethod Kill { $script:probeKilled = $true }
+        $proc | Add-Member ScriptMethod Dispose { $script:probeDisposed = $true }
+        return $proc
+    }
+
+    function Invoke-TestProbe {
+        Get-ReleaseWebView2Version (Join-Path $probeDir.FullName 'akasha-ui.exe') `
+            (Join-Path $probeDir.FullName 'webview2.stdout.log') (Join-Path $probeDir.FullName 'webview2.stderr.log')
+    }
+
+    $valid = "AKASHA_WEBVIEW2_VERSION=158.0.4370.45`r`n"
+    foreach ($case in @(
+        @{receipt=$valid; exit=0; timeout=$false; version='158.0.4370.45'}
+        @{receipt=$valid; exit=3; timeout=$false; failure='discovery failed'}
+        @{receipt=''; exit=0; timeout=$false; failure='did not report'}
+        @{receipt="AKASHA_WEBVIEW2_VERSION=0.0.0.0`n"; exit=0; timeout=$false; failure='did not report'}
+        @{receipt="AKASHA_WEBVIEW2_VERSION=158.0.4370.45 beta`n"; exit=0; timeout=$false; failure='did not report'}
+        @{receipt="$valid$valid"; exit=0; timeout=$false; failure='did not report'}
+        @{receipt=$valid; exit=0; timeout=$true; failure='timed out'}
+    )) {
+        $script:probeReceipt=$case.receipt
+        $script:probeExit=$case.exit
+        $script:probeTimeout=$case.timeout
+        $script:probeKilled=$script:probeDisposed=$false
+        $errorText=$null
+        $observed=$null
+        try { $observed=Invoke-TestProbe } catch { $errorText=$_.Exception.Message }
+        if ($case.failure) {
+            Check ($errorText -like "*$($case.failure)*") "WebView2 rejects $($case.failure)"
+        } else {
+            Check ($observed -ceq $case.version -and !$errorText) 'WebView2 returns discovered version'
+        }
+        Check ($script:probeDisposed -and $script:probeKilled -eq $case.timeout) 'WebView2 process cleaned up'
+    }
+}
+finally {
+    Remove-Item -LiteralPath $probeDir.FullName -Recurse -Force
+}
 Write-Host "$checks checks passed"
