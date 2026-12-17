@@ -36,6 +36,8 @@ $EmbeddedLog = Join-Path $Work "embedded-status.json"
 $EmbeddedAfterLog = Join-Path $Work "embedded-status-after.json"
 $UiLog = Join-Path $Work "ui.log"
 $UiInstallerLog = Join-Path $Work "ui-msi-extract.log"
+$WebView2Out = Join-Path $Work "webview2.stdout.log"
+$WebView2Err = Join-Path $Work "webview2.stderr.log"
 $DaemonOut = Join-Path $Work "daemon.stdout.log"
 $DaemonErr = Join-Path $Work "daemon.stderr.log"
 $Daemon = $null
@@ -55,7 +57,7 @@ function Copy-Evidence {
         return
     }
     New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
-    foreach ($path in @($Log, $DoctorLog, $TaskLog, $EmbeddedLog, $EmbeddedAfterLog, $UiLog, $UiInstallerLog, $DaemonOut, $DaemonErr, (Join-Path $DataDir "llm_router.yaml"))) {
+    foreach ($path in @($Log, $DoctorLog, $TaskLog, $EmbeddedLog, $EmbeddedAfterLog, $UiLog, $UiInstallerLog, $WebView2Out, $WebView2Err, $DaemonOut, $DaemonErr, (Join-Path $DataDir "llm_router.yaml"))) {
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             Copy-Item -LiteralPath $path -Destination $EvidenceDir -Force
         }
@@ -242,6 +244,8 @@ browser_enabled: false
         if ($null -eq $uiExe) {
             throw "akasha-ui.exe is missing from the extracted Windows UI MSI"
         }
+        $webviewVersion = Get-ReleaseWebView2Version -Executable $uiExe.FullName -Stdout $WebView2Out -Stderr $WebView2Err
+        Write-SmokeLog "webview2_discovery=passed version=$webviewVersion"
         $uiStarted = [DateTime]::UtcNow
         $UiProcess = Start-Process -FilePath $uiExe.FullName -WorkingDirectory $uiExe.DirectoryName -PassThru
         $uiDeadline = [DateTime]::UtcNow.AddSeconds(30)
