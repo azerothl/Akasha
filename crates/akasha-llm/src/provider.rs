@@ -1351,12 +1351,10 @@ impl OllamaProvider {
         tracing::debug!(model, native_max=?limits.native_max, allocated=?limits.running_context, effective, source, "Resolved Ollama context capacity");
         let mut prepared = request.clone();
         prepared.num_ctx = Some(effective);
-        match prepared.bounded_context() {
-            Ok(bounded) => Ok(bounded),
-            Err(_) => crate::context_compaction::prepare(&prepared, timeout.checked_sub(started.elapsed()).filter(|left| !left.is_zero()).ok_or(ProviderError::Timeout)?, |summary, remaining| async move {
-                self.complete_prepared_async(&summary, model, remaining).await
-            }).await,
-        }
+        let remaining = timeout.checked_sub(started.elapsed()).filter(|left| !left.is_zero()).ok_or(ProviderError::Timeout)?;
+        crate::context_compaction::prepare(&prepared, remaining, |summary, remaining| async move {
+            self.complete_prepared_async(&summary, model, remaining).await
+        }).await
     }
 
     /// Shared `/api/generate` JSON body for Ollama (same options for stream and non-stream).

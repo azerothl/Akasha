@@ -1198,11 +1198,13 @@ pub(crate) fn code_studio_suggested_actions(
                 .unwrap_or_default();
             let context_window_failure = {
                 let lower = hint.to_ascii_lowercase();
-                lower.contains("context_window_exceeded")
+                hint.contains(crate::api_llm_loop::chat_context::OVERFLOW)
+                    || hint.contains(crate::api_llm_loop::chat_context::LOCAL_OVERFLOW)
+                    || lower.contains("context_window_exceeded")
                     || lower.contains("maximum context length")
                     || (lower.contains("context") && lower.contains("too many tokens"))
             };
-            let local_context_preflight = hint
+            let local_context_preflight = hint.contains(crate::api_llm_loop::chat_context::LOCAL_OVERFLOW) || hint
                 .to_ascii_lowercase()
                 .contains("context_window_preflight_rejected");
             let truncated = if hint.chars().count() > 500 {
@@ -2239,11 +2241,7 @@ if method == "POST" && path == "/api/message" {
             } else {
                 user_msg
             };
-            message = format!(
-                "[Pièce(s) jointe(s) à ce message : quand l'utilisateur dit « ce document », « ce fichier », « analyse-le », « analyse ce document », etc., il parle du contenu joint ci-dessous, pas des échanges précédents.]\n\nMessage : {}\n\n--- Document(s) joint(s) ---\n{}",
-                user_msg,
-                doc_texts.join("\n\n")
-            );
+            message = crate::api_llm_loop::chat_context::with_documents(user_msg, &doc_texts.join("\n\n"));
         } else if message.trim().is_empty() && !urls.is_empty() {
             // Pièces jointes images uniquement : éviter message vide pour la tâche.
             message = "(Pièce(s) jointe(s))".to_string();

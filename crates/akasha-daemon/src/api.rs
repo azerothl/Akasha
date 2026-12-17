@@ -2119,6 +2119,16 @@ fn message_mentions_ter_train_line(message_lower: &str) -> bool {
     re.is_match(message_lower)
 }
 
+// This hint used to force a webcam capture for mentions of "micro" (even
+// "Microsoft"). Only suggest capture for a direct, affirmative request.
+fn requests_camera_photo(message: &str) -> bool {
+    static REQUEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let request = REQUEST.get_or_init(|| regex::Regex::new(
+        r"(?ix)^\s*(?:(?:bonjour|salut|hey|please|merci\s+de)[,\s]+)?(?:(?:tu\s+peux|peux[-\s]tu|pourrais[-\s]tu|can\s+you|could\s+you)\s+)?(?:prend(?:s|re)?(?:[-\s]moi)?\s+(?:une|la|en)\s+photo|take\s+a\s+(?:photo|picture))\b"
+    ).expect("valid camera request regex"));
+    request.is_match(message)
+}
+
 pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags {
     let m = message.to_lowercase();
     MessageIntentFlags {
@@ -2187,38 +2197,7 @@ pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags 
                 || m.contains("actualité de @");
             on_x_or_twitter && wants_posts
         },
-        camera_or_mic: [
-            "webcam",
-            "caméra",
-            "camera",
-            "prend une photo",
-            "prends une photo",
-            "prendre une photo",
-            "take a photo",
-            "take a picture",
-            "prends moi en photo",
-            "photo avec la webcam",
-            "accède à la webcam",
-            "accede a la webcam",
-            "utilise la caméra",
-            "utilise la camera",
-            "affiche-la dans le chat",
-            "afficher dans le chat",
-            "display in the chat",
-            "show in the chat",
-            "micro",
-            "microphone",
-            "enregistre avec le micro",
-            "enregistrer avec le micro",
-            "obtenir une image",
-            "get an image",
-            "image avec la webcam",
-            "image avec la caméra",
-            "continuer pour obtenir une image",
-            "proceed to get an image",
-        ]
-        .iter()
-        .any(|k| m.contains(k)),
+        camera_or_mic: requests_camera_photo(&m),
         image_generation: [
             "génère une image",
             "genere une image",
@@ -3239,7 +3218,7 @@ pub(crate) const APP_CONTEXT: &str = concat!(
     "Do not ask the question in free text, or the reply will open a new task and you will not be able to continue. ",
     "For access to an external service (GitHub, API, etc.), do not reply \"I cannot\"; use ask_user to ask for the token or explain how to configure. ",
     "If the user has already confirmed (e.g. \"key in the vault\", \"it's configured\"), do not send ask_user again; continue. ",
-    "You have access to the camera and microphone via device_discover and device_invoke (local_media interface). When the user asks for a photo with the camera/webcam / \"take a photo\" / \"display in the chat\", you MUST chain: TOOL: device_discover local_media then TOOL: device_invoke local_media camera capture, without asking with ask_user. After capture, if the user asked to display the photo in the chat, reply ONLY with a short confirmation in their language (e.g. \"Photo captured. It is shown below.\"); do NOT suggest \"save to file\", \"scene description\", \"take another photo\" or \"What would you like to do next?\" — the image is added automatically below your reply. Always reply in the user's language. Never mention tools_policy.yaml for a simple webcam photo request. ",
+    "Use local_media camera capture only for an explicit request to take a new photo. A device question or a request to display an existing image does not authorize capture. ",
     "Do not invent commands (e.g. /status repo:... does not exist); commands are in /help.\n\n",
 );
 
@@ -5526,6 +5505,17 @@ mod tests {
         assert!(message_suggests_tool_only_action(
             "Take a photo from the webcam"
         ));
+    }
+
+    #[test]
+    fn device_questions_and_negations_do_not_request_a_photo() {
+        use crate::api::compute_message_intent_flags;
+        for text in ["Mon micro Sonar a-t-il un problème ?", "Microsoft", "Répare la webcam",
+            "Ne prends pas de photo", "Affiche-la dans le chat", "How do I take a picture?",
+            "Can you explain how to take a photo?"] {
+            assert!(!compute_message_intent_flags(text).camera_or_mic, "{text}");
+        }
+        assert!(compute_message_intent_flags("Peux-tu prendre une photo ?").camera_or_mic);
     }
 
     #[test]

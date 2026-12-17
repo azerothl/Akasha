@@ -519,6 +519,13 @@ User message:\n{}",
         // immediately, satisfying the "ack < 500ms" guarantee and ensuring the task_id is in
         // the DB before any events that carry it as a correlation ID.
         let routing_message = display_request.unwrap_or(message);
+        // A pasted report can exceed the selector's entire window on its own.
+        // Let the conversation worker compact it, preserving the original request.
+        let chat_source = forward_to_orchestrator && priority != TaskPriority::Scheduled
+            && studio_disk_root.is_none() && studio_forced_agent.is_none()
+            && studio_evolution_branch.is_none() && studio_execution.is_none()
+            && document_request.is_none() && organization_request.is_none()
+            && crate::api_llm_loop::chat_context::split_input(message, true).source.is_some();
         let short_answer = if forward_to_orchestrator
             && self.direct_conversation_tx.is_some()
             && priority != TaskPriority::Scheduled
@@ -529,14 +536,15 @@ User message:\n{}",
             && studio_execution.is_none()
             && document_request.is_none()
             && organization_request.is_none()
-            && routing_message == message
-            && !is_session_recall_message(message)
-            && !is_external_info_request(message)
-            && !crate::consumer_workflow::runtime_version_request(message)
-            && crate::consumer_workflow::recipe_prompt(message).is_none()
-            && !crate::session_fact::is_query(message)
+            && routing_message == crate::api_llm_loop::chat_context::without_web_preference(message)
+            && !is_session_recall_message(routing_message)
+            && !is_external_info_request(routing_message)
+            && !crate::consumer_workflow::runtime_version_request(routing_message)
+            && crate::consumer_workflow::recipe_prompt(routing_message).is_none()
+            && !crate::session_fact::is_query(routing_message)
         {
-            crate::short_answer::route_reason(message)
+            crate::short_answer::route_reason(routing_message)
+                .filter(|reason| routing_message == message || *reason == "clarify_target")
         } else {
             None
         };
@@ -704,6 +712,18 @@ User message:\n{}",
                         task_type: Some("conversation".into()),
                         target_agent: None,
                         reason: Some(reason.into()),
+                    }),
+                    enabled: false,
+                    timed_out: false,
+                    elapsed_ms: 0,
+                }
+            } else if chat_source {
+                SelectorRunResult {
+                    decision: Some(SelectorDecision {
+                        answer_mode: SelectorAnswerMode::Direct,
+                        task_type: Some("conversation".into()),
+                        target_agent: None,
+                        reason: Some("chat_source_context".into()),
                     }),
                     enabled: false,
                     timed_out: false,

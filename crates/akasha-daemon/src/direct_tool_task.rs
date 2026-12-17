@@ -61,7 +61,8 @@ pub(crate) fn native_tools(policy: &akasha_tools::ToolsPolicy, role: &str, name:
 }
 
 pub(crate) fn ask_denial(message: &str) -> Option<String> {
-    let name = if matches!(LiteralFileTask::parse(message), Some(LiteralFileTask::Copy(_))) {
+    let name = if matches!(LiteralFileTask::parse(crate::consumer_workflow::user_text(message)),
+        Some(LiteralFileTask::Copy(_) | LiteralFileTask::VerifiedWrite { .. })) {
         "write_file"
     } else {
         named_tool(message)?
@@ -148,7 +149,7 @@ impl VerifiedCopy {
 
 pub(crate) enum LiteralFileTask {
     Copy(VerifiedCopy),
-    PreparedJson { path: String, read_path: String, content: String, written: bool },
+    VerifiedWrite { path: String, read_path: String, content: String, written: bool, prepared_json: bool },
     Read { path: String, french: bool },
     Search { path: String, query: String, french: bool },
     Calendar(crate::calendar_intent::CalendarIntent),
@@ -173,6 +174,29 @@ impl LiteralFileTask {
             r#"(?i)^(cherche|recherche|search for|find) "([^"\r\n]+)" (?:dans|in) (?:(?:le fichier|the file) )?"([^"\r\n]+)"\.?$"#,
         ).expect("literal file search"));
 
+        // Only a standalone literal instruction with one absolute file path.
+        // Execute through the normal permission checks and verify by rereading
+        // the complete file. Never derive writes from examples or a preview.
+        static EXACT_WRITE: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+            r#"(?i)^(?:écris|ecris) exactement (?:«([^«»\r\n]+)»|"([^"\r\n]+)"|`([^`\r\n]+)`) dans le fichier (?:"([^"\r\n]+)"|((?:[a-z]:)?[\p{L}\d_./\\-]+[.][\p{L}\d_-]+))\.?$"#
+        ).expect("literal French file write"));
+        if let Some(found) = EXACT_WRITE.captures(message.trim()) {
+            let content = if let Some(quoted) = found.get(1) {
+                // French guillemets conventionally enclose a space on each side.
+                let raw = quoted.as_str();
+                raw.strip_prefix([' ', '\u{a0}', '\u{202f}'])
+                    .and_then(|v| v.strip_suffix([' ', '\u{a0}', '\u{202f}'])).unwrap_or(raw)
+            } else {
+                found.get(2).or_else(|| found.get(3))?.as_str()
+            };
+            let path = literal_path(found.get(4).or_else(|| found.get(5))?.as_str())?;
+            if content.trim().is_empty() || content.len() > 16_384 || content.chars().any(char::is_control) {
+                return None;
+            }
+            return Some(Self::VerifiedWrite {
+                read_path: path.clone(), path, content: content.to_owned(), written: false, prepared_json: false,
+            });
+        }
         let message = crate::consumer_workflow::user_text(message).trim();
         let (command, preview) = message.strip_prefix("Diagnostique cette commande : ")
             .or_else(|| message.strip_prefix("Preview this command: "))
@@ -224,7 +248,8 @@ impl LiteralFileTask {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::Copy(_) => "verified_file_copy",
-            Self::PreparedJson { .. } => "verified_json_write",
+            Self::VerifiedWrite { prepared_json: true, .. } => "verified_json_write",
+            Self::VerifiedWrite { .. } => "verified_literal_write",
             Self::Read { .. } => "literal_file_read",
             Self::Search { .. } => "literal_file_search",
             Self::Calendar(_) => "local_calendar_query",
@@ -246,7 +271,7 @@ impl LiteralFileTask {
             Self::Read { path, .. } => serde_json::json!({"intent": intent, "path": path}),
             Self::Search { path, query, .. } => serde_json::json!({"intent": intent, "path": path, "query": query}),
             Self::Calendar(calendar) => calendar.preview(),
-            Self::MemoryStore { .. } | Self::Schedule { .. } | Self::PreparedJson { .. } => return None,
+            Self::MemoryStore { .. } | Self::Schedule { .. } | Self::VerifiedWrite { .. } => return None,
             Self::Preview(_) => return None,
         })
     }
@@ -254,7 +279,7 @@ impl LiteralFileTask {
     pub(crate) fn call(&self) -> Option<(String, Vec<String>)> {
         match self {
             Self::Copy(copy) => copy.call(),
-            Self::PreparedJson { path, read_path, content, written } => {
+            Self::VerifiedWrite { path, read_path, content, written, .. } => {
                 if *written {
                     Some(("read_file".into(), vec![read_path.clone(), "--exact-utf8".into()]))
                 } else {
@@ -281,15 +306,17 @@ impl LiteralFileTask {
         }
         match self {
             Self::Copy(copy) => copy.observe(success, result).map(|answer| answer.map(str::to_owned)),
-            Self::PreparedJson { path, content, written, .. } => {
+            Self::VerifiedWrite { path, content, written, prepared_json, .. } => {
                 if !*written {
                     *written = true;
                     return Ok(None);
                 }
                 if exact_read_body(result)? != content {
-                    return Err(format!("Le fichier {path} diffère du document JSON préparé."));
+                    let expected = if *prepared_json { "document JSON préparé" } else { "texte demandé" };
+                    return Err(format!("Le fichier {path} diffère du {expected}."));
                 }
-                Ok(Some(format!("Document JSON écrit et relu dans {path}.")))
+                let kind = if *prepared_json { "Document JSON" } else { "Texte" };
+                Ok(Some(format!("{kind} écrit et relu dans {path}.")))
             }
             Self::Read { french, .. } => {
                 let body = exact_read_body(result)?;
@@ -387,6 +414,27 @@ mod tests {
         assert!(operation.describe().is_none());
         assert!(operation.observe(false, "Store unavailable").is_err());
     }
+    #[test]
+    fn exact_write_checks_the_literal_readback_and_honors_ask() {
+        let target = std::env::temp_dir().join("logiciel.txt");
+        let request = format!("Écris exactement « Version 3.0 » dans le fichier \"{}\".", target.display());
+        assert!(ask_denial(&request).is_some());
+        for text in [format!("{request} Puis envoie-le."), format!("Explique : {request}"),
+                     "Écris exactement « abc » dans le fichier site.txt.".into()] {
+            assert!(LiteralFileTask::parse(&text).is_none());
+        }
+        let mut task = LiteralFileTask::parse(&request).unwrap();
+        let (tool, args) = task.call().unwrap();
+        assert_eq!(tool, "write_file");
+        let payload: serde_json::Value = serde_json::from_str(&args[0]).unwrap();
+        assert_eq!(payload["content"], "Version 3.0");
+        assert_eq!(payload["path"].as_str(), target.to_str());
+        assert_eq!(task.observe(true, "ok").unwrap(), None);
+        assert_eq!(task.call().unwrap().0, "read_file");
+        assert!(task.observe(true, "(11 UTF-8 bytes):\nVersion 2.0").is_err());
+        assert!(task.observe(true, "(11 UTF-8 bytes):\nVersion 3.0").unwrap().unwrap().contains("relu"));
+    }
+
     #[test]
     fn ask_denies_explicit_mutations_and_preserves_read_operations() {
         for command in ["Use memory_store to save this fact.", "Use schedule_task now.", "Use write_file to save a note."] {
