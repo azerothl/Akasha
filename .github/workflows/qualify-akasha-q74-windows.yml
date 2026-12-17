@@ -25,6 +25,16 @@ jobs:
       - name: Install locked Playwright client only
         working-directory: apps/akasha-ui
         run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Validate PowerShell and Javascript before artifact download
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $script = Join-Path $PWD 'scripts/qualification/q74-windows-native.ps1'
+          [void][System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -ne 0) { throw ($errors | Out-String) }
+          node --check scripts/qualification/q74-webview.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'JavaScript parse failed' }
       - name: Fetch and authenticate the exact original candidate archive
         shell: pwsh
         env:

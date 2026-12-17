@@ -68,7 +68,7 @@ try {
     $probeOut = Join-Path $evidence 'webview-stock.stdout.txt'
     $probeErr = Join-Path $evidence 'webview-stock.stderr.txt'
     $probe = Start-Process -FilePath $exe -ArgumentList '--check-webview2' -PassThru -WindowStyle Hidden -RedirectStandardOutput $probeOut -RedirectStandardError $probeErr
-    if (!$probe.WaitForExit(20_000)) { Stop-Process -InputObject $probe -ErrorAction SilentlyContinue; throw 'Stock WebView2 probe timed out' }
+    if (!$probe.WaitForExit(20000)) { Stop-Process -InputObject $probe -ErrorAction SilentlyContinue; throw 'Stock WebView2 probe timed out' }
     if ($probe.ExitCode -ne 0 -or (Get-Content -LiteralPath $probeOut -Raw) -notmatch 'AKASHA_WEBVIEW2_VERSION=') { throw 'Stock WebView2 discovery did not pass' }
 
     $before = Invoke-RestMethod -Uri "$base/api/router/embedded-status" -TimeoutSec 10
