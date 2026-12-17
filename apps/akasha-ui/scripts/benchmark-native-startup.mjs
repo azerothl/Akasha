@@ -1,5 +1,5 @@
 // node scripts/benchmark-native-startup.mjs <debug-exe> <before-dist> <after-dist> <output-dir>
-// Same native shell, URL, preferences and 800x600 viewport for both production frontends.
+// Same native shell, URL and preferences. Each sample records the actual WebView size.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';

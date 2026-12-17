@@ -306,3 +306,159 @@ test("creating a conversation does not wait for a previous history", async ({ pa
   await page.locator("#chat-input").fill("Nouveau fil");
   await expect(page.getByRole("button", { name: "Envoyer le message" })).toBeEnabled();
 });
+
+test("a long conversation scrolls inside the message list without pushing the composer away", async ({ page }) => {
+  await page.setViewportSize({ width: 1340, height: 840 });
+  await page.locator(".chat-message-document-btn").last().click();
+  await expect(page.locator(".fusion-document")).toBeVisible();
+  for (const [width, height] of [[1340, 840], [800, 600], [400, 400]]) {
+    await page.setViewportSize({ width, height });
+    await page.locator(".fusion-talk-tab").click();
+    await expect(page.locator("#chat-input")).toBeInViewport();
+    await expect(page.locator(".remote-privacy summary")).toBeInViewport({ ratio: 1 });
+    expect(await page.locator(".chat-area").evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+    await expect.poll(() => page.locator(".fusion-chat").evaluate(el => el.scrollHeight - el.clientHeight))
+      .toBeLessThanOrEqual(1);
+  }
+});
+
+test("Fusion keeps edits with their conversation and prompts before replacing them", async ({ page }) => {
+  const draft = page.locator(".fusion-document");
+  const answer = page.locator(".chat-message-document-btn").last();
+  await answer.click();
+  await expect(draft).toContainText("one-39");
+  await draft.getByRole("button", { name: "Modifier" }).click();
+  const editor = page.locator(".fusion-document-editor");
+  await editor.locator("textarea").fill("# Mon brouillon\n\n## 00:00 · Introduction\nUne idée.");
+  await editor.getByRole("button", { name: "Appliquer" }).click();
+  await expect(draft.locator(".chapter-heading span")).toHaveText("00:00");
+  await answer.click();
+  const proposal = page.locator(".fusion-dialog");
+  await expect(proposal).toContainText("one-39");
+  await page.keyboard.press("Escape");
+  await expect(draft).not.toContainText("one-39");
+  await answer.click();
+  await proposal.getByRole("button", { name: "Ajouter à la fin" }).click();
+  await expect(draft).toContainText("Une idée.");
+  await expect(draft).toContainText("one-39");
+  await draft.getByRole("button", { name: "Annuler la dernière modification" }).click();
+  await expect(draft).not.toContainText("one-39");
+
+  await draft.getByRole("button", { name: "Joindre à la discussion" }).click();
+  await expect(page.getByText("Contexte note : Mon brouillon")).toBeVisible();
+  const picker = page.locator(".chat-thread-picker");
+  await picker.selectOption("three");
+  await expect(page.getByText(/^Contexte note :/)).toHaveCount(0);
+  await expect(draft).toHaveCount(0);
+  await expect(page.locator(".message strong").last()).toHaveText("three-39");
+  await answer.click();
+  await expect(draft).toContainText("three-39");
+  await picker.selectOption("one");
+  await expect(draft).toContainText("Une idée.");
+  await expect(draft).not.toContainText("three-39");
+  await draft.getByRole("button", { name: "Fermer le document" }).click();
+  await page.locator(".fusion-open").click();
+  await expect(draft).toContainText("Mon brouillon");
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("Mon brouillon");
+});
+
+test("Fusion saves a copy without writing to the original open note", async ({ page }) => {
+  await page.evaluate(() => {
+    const bridge = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> }
+    }).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    const original = { id: "original", title: "Plan", content: "# Idée de départ", created_at: "", updated_at: "" };
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "get_notes") return { notes: [original] };
+      if (cmd === "get_note") return original;
+      if (cmd === "update_note") sessionStorage.setItem("updated", JSON.stringify(args));
+      if (cmd === "create_note") {
+        sessionStorage.setItem("created", JSON.stringify(args));
+        return { ...original, ...args, id: "copy" };
+      }
+      return invoke(cmd, args);
+    };
+  });
+  await page.locator("#tab-notes").click();
+  await page.locator(".notes-agent-actions button").first().click();
+  const draft = page.locator(".fusion-document");
+  await expect(draft).toContainText("Idée de départ");
+  await draft.getByRole("button", { name: "Modifier" }).click();
+  await draft.locator("textarea").fill("# Version révisée");
+  await draft.getByRole("button", { name: "Appliquer" }).click();
+  await draft.getByRole("button", { name: "Enregistrer une copie dans Notes" }).click();
+  const save = page.locator(".fusion-dialog");
+  await save.locator("input").fill("Plan révisé");
+  expect(await page.evaluate(() => sessionStorage.getItem("created"))).toBeNull();
+  await save.getByRole("button", { name: "Enregistrer la copie" }).click();
+  await expect(save).toHaveCount(0);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("created")!)))
+    .toMatchObject({ title: "Plan révisé", content: "# Version révisée" });
+  await page.locator("#tab-notes").click();
+  await expect(page.locator(".notes-tab-btn")).toHaveText(["Plan révisé", "Plan"]);
+  await expect(page.locator(".notes-title-input")).toHaveValue("Plan");
+  expect(await page.evaluate(() => sessionStorage.getItem("updated"))).toBeNull();
+});
+
+test("Fusion navigation on a small screen preserves the composer and desktop preferences", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 680 });
+  const input = page.locator("#chat-input");
+  await input.fill("Question en cours");
+  await page.locator(".chat-message-document-btn").last().click();
+  await expect(page.locator(".fusion-document")).toBeVisible();
+  await expect(input).not.toBeVisible();
+  await page.locator(".fusion-tabs").getByRole("button", { name: "Mission" }).click();
+  await expect(page.locator(".fusion-mission-detail")).toBeVisible();
+  await page.locator(".fusion-talk-tab").click();
+  await expect(input).toHaveValue("Question en cours");
+  await page.keyboard.press("Control+k");
+  const search = page.locator(".sidebar-right input[type=search]");
+  await expect(search).toBeFocused();
+  await search.fill("three");
+  await page.locator(".sidebar-right-task-card-inner").click();
+  await expect(search).toHaveCount(0);
+  await expect(page.locator(".chat-thread-picker")).toHaveValue("three");
+  expect(await page.evaluate(() => localStorage.getItem("akasha_task_sidebar_open"))).toBeNull();
+  await expect(input).toBeEditable();
+  expect(await page.locator(".fusion-stage").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test("Fusion keeps Markdown headings intact and follows only the selected session's mission", async ({ page }) => {
+  await page.addInitScript(() => {
+    const bridge = (window as unknown as {
+      __TAURI_INTERNALS__: { invoke: (cmd: string, args: Record<string, unknown>) => Promise<unknown> }
+    }).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd, args) => {
+      if (cmd === "get_tasks") return { tasks: [
+        { id: "other", session_id: "three", status: "completed", label: "Autre projet" },
+        { id: "root", session_id: "one", status: "completed", label: "Finaliser le plan" },
+      ] };
+      if (cmd === "get_task_status") return JSON.stringify({ status: "completed", todos: [
+        { title: "Relire les notes", status: "done" }, { title: "Vérifier la durée", status: "completed" },
+      ] });
+      if (cmd === "get_memory_short_term") return { session_id: args.sessionId, turns: [
+        { role: "assistant", content: "## 05:00 · Entretien\n\nUne question" },
+      ] };
+      return invoke(cmd, args);
+    };
+  });
+  await page.reload();
+  await expect(page.locator(".message h2")).toHaveText("05:00 · Entretien");
+  await page.locator(".chat-message-document-btn").click();
+  await expect(page.locator(".chapter-heading span")).toHaveText("05:00");
+  await expect(page.locator(".fusion-talk-tab")).toHaveAttribute("aria-pressed", "true");
+  await page.locator(".fusion-tabs").getByRole("button", { name: "Mission" }).click();
+  const mission = page.locator(".fusion-mission-detail");
+  await expect(mission).toContainText("Finaliser le plan");
+  await expect(mission).not.toContainText("Autre projet");
+  await expect(mission).toContainText("2 / 2");
+  await expect(mission.locator("li")).toHaveCount(2);
+  await page.locator(".fusion-expand").click();
+  await expect(page.locator(".fusion-document")).toHaveCount(0);
+  await page.setViewportSize({ width: 425, height: 750 });
+  await page.locator(".fusion-doc-tab").click();
+  await expect(page.locator(".fusion-document")).toContainText("Entretien");
+  await expect(mission).toBeHidden();
+});

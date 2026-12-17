@@ -4,6 +4,9 @@ import { I18nProvider } from "./useI18n";
 import { NotificationProvider } from "./notifications/NotificationContext";
 import App from "./App";
 import "./styles.css";
+import "./components/fusion.css";
+import "./components/fusionNavigation.css";
+import "./components/fusionChat.css";
 import {invoke} from "@tauri-apps/api/core";
 import {initializeDaemonPort} from "./daemonPort";
 

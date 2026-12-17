@@ -97,6 +97,8 @@ test.describe("Onboarding wizard (embedded)", () => {
       await expect(modal).toBeInViewport({ ratio: 1 });
       expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
       await picker.focus();
+      await page.keyboard.press("Tab"); // Don't show again
+      await expect(modal.getByRole("button", { name: /Don't show again|Ne plus afficher/i })).toBeFocused();
       await page.keyboard.press("Tab"); // Back
       await page.keyboard.press("Tab"); // Next
       await expect(next).toBeFocused();

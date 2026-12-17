@@ -1,0 +1,175 @@
+/* The dialogs are portalled to document.body, outside the Fusion shell. */
+.human-input-overlay.onboarding-overlay {
+  --akasha-radius: 18px;
+  --akasha-radius-button: 9px;
+  --fusion-accent: var(--akasha-accent);
+  --fusion-soft: var(--akasha-bg-elevated);
+  --setup-padding: clamp(16px, 4vmin, 26px);
+  padding: clamp(10px, 2.5vmin, 20px);
+  background: rgb(9 9 19 / 55%);
+  backdrop-filter: blur(4px);
+}
+
+.onboarding-overlay .onboarding-wizard-modal {
+  width: 100%;
+  max-width: 32rem;
+  max-height: 100%;
+  padding: var(--setup-padding);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  font-size: .925rem;
+  line-height: 1.55;
+}
+
+.onboarding-overlay .onboarding-stepped {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+
+.onboarding-wizard-body {
+  min-height: 6rem;
+  padding: var(--setup-padding);
+  overflow: auto;
+  scroll-padding: 10px;
+}
+
+.onboarding-wizard-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.onboarding-overlay .onboarding-wizard-header h2 {
+  margin: 0;
+  font-size: .95rem;
+  font-weight: 600;
+}
+
+.onboarding-wizard-header span {
+  margin-inline-start: auto;
+  color: var(--akasha-text-muted);
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.onboarding-progress {
+  display: flex;
+  gap: 5px;
+  margin: 16px 0 20px;
+}
+
+.onboarding-progress span {
+  flex: 1;
+  height: 4px;
+  border-radius: 4px;
+  background: var(--akasha-border);
+}
+
+.onboarding-progress .filled { background: var(--akasha-accent); }
+
+.onboarding-wizard-steps-label {
+  margin: 0 0 10px;
+  font-size: 1.375rem;
+  line-height: 1.25;
+  letter-spacing: -.025em;
+}
+
+/* The step heading receives focus for announcements, controls keep their focus ring. */
+.onboarding-overlay :is(h2, h3)[data-initial-focus]:focus { outline: none; }
+.onboarding-overlay :is(button, input, select) { font-family: inherit; max-width: 100%; }
+.onboarding-wizard-body p { margin: 0 0 12px; }
+.onboarding-wizard-body p:last-child { margin-bottom: 0; }
+.onboarding-wizard-body :is(.muted, .onboarding-loading-hint, .onboarding-connection) {
+  color: var(--akasha-text-muted);
+  font-size: .875rem;
+}
+
+.onboarding-wizard-body .onboarding-connection {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.onboarding-connection::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--akasha-warning);
+}
+
+.onboarding-connection[data-connected="true"]::before { background: var(--akasha-success); }
+
+.onboarding-overlay :is(.onboarding-wizard-input, select, input:not([type="checkbox"])) {
+  display: block;
+  width: 100%;
+  margin: 6px 0 12px;
+  padding: 9px 10px;
+  color: var(--akasha-text);
+  background: var(--akasha-bg);
+  border: 1px solid var(--akasha-btn-secondary-border, var(--akasha-border));
+  border-radius: var(--akasha-radius-button);
+  font-size: inherit;
+}
+
+.onboarding-overlay .onboarding-doctor-output,
+.onboarding-wizard-body .onboarding-error {
+  margin: 12px 0 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  background: var(--akasha-bg-surface);
+  border: 1px solid var(--akasha-border);
+  border-radius: var(--akasha-radius-button);
+  color: var(--akasha-text);
+}
+
+.onboarding-wizard-body .onboarding-error { border-inline-start: 3px solid var(--akasha-status-error-accent); }
+.onboarding-wizard-body button + p { margin-top: 12px; }
+
+.onboarding-overlay button {
+  min-height: 38px;
+  padding: 8px 14px;
+  font-size: .875rem;
+  line-height: 1.35;
+  font-weight: 560;
+  white-space: normal;
+}
+
+.onboarding-stepped .onboarding-wizard-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  padding: 16px var(--setup-padding);
+  border-top: 1px solid var(--akasha-border);
+}
+
+.onboarding-stepped .onboarding-dismiss {
+  margin-inline-end: auto;
+  border-color: transparent;
+  font-weight: 480;
+  color: var(--akasha-text-muted);
+  padding-inline: 6px;
+}
+
+.onboarding-stepped .onboarding-dismiss:hover { color: var(--akasha-text); }
+.onboarding-stepped .onboarding-wizard-actions .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.onboarding-wizard-actions svg { transform: rotate(90deg); }
+
+@media (max-width: 460px), (max-height: 460px) {
+  .onboarding-progress { margin: 12px 0; }
+  .onboarding-stepped .onboarding-wizard-actions { padding: 10px 12px; gap: 6px; }
+  .onboarding-stepped .onboarding-wizard-actions button { padding-inline: 8px; }
+  .onboarding-wizard-actions svg { display: none; }
+}

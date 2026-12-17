@@ -485,6 +485,9 @@ struct VoiceSttPayload {
     audio_base64: Option<String>,
 }
 
+// The voice server has a 60 s inference budget, in addition to IPC and transfer.
+const VOICE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(65);
+
 /// POST /api/voice/stt — transcribe audio to text. Body: { "data_url" } or { "audio_base64" }.
 #[tauri::command]
 async fn voice_stt_transcribe(port: Option<u16>, payload: VoiceSttPayload) -> Result<serde_json::Value, String> {
@@ -498,7 +501,7 @@ async fn voice_stt_transcribe(port: Option<u16>, payload: VoiceSttPayload) -> Re
         return Err("data_url or audio_base64 required".to_string());
     };
     let client = http_client();
-    let resp = client.post(&url).json(&body).send().await.map_err(|e| e.to_string())?;
+    let resp = client.post(&url).timeout(VOICE_REQUEST_TIMEOUT).json(&body).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         let err_body: serde_json::Value = resp.json().await.unwrap_or(serde_json::json!({ "error": status.to_string() }));
@@ -515,7 +518,7 @@ async fn voice_tts(port: Option<u16>, text: String) -> Result<serde_json::Value,
     let url = format!("{}/api/voice/tts", daemon_base_url(port));
     let body = serde_json::json!({ "text": text.trim() });
     let client = http_client();
-    let resp = client.post(&url).json(&body).send().await.map_err(|e| e.to_string())?;
+    let resp = client.post(&url).timeout(VOICE_REQUEST_TIMEOUT).json(&body).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         let err_body: serde_json::Value = resp.json().await.unwrap_or(serde_json::json!({ "error": status.to_string() }));

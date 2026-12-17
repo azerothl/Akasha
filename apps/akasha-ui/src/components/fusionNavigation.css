@@ -1,0 +1,248 @@
+/* Keep the brand and connection controls in view while all shortcuts scroll together. */
+.app.fusion .sidebar-left {
+  --nav-row: clamp(32px, calc(30px + var(--akasha-space-sm)), 44px);
+  --nav-width: clamp(228px, 17.4vw, 285px);
+  width: var(--nav-width);
+  min-width: var(--nav-width);
+  background: var(--fusion-side, var(--akasha-bg-surface));
+  border-color: var(--fusion-line);
+  padding: 0;
+}
+
+.app.fusion .sidebar-left-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--fusion-header-height, 66px);
+  padding: 8px 14px 8px 22px;
+  margin: 0;
+  border: 0;
+}
+
+.app.fusion .sidebar-left-top .logo {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  margin-inline-end: auto;
+  font-weight: 680;
+  font-size: 1.375rem;
+  letter-spacing: -0.05em;
+}
+
+.app.fusion .sidebar-nav-collapse-btn,
+.app.fusion .sidebar-mobile-close {
+  align-self: center;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  min-width: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fusion-sub);
+  cursor: pointer;
+  opacity: 1;
+}
+
+.app.fusion .sidebar-nav-collapse-btn { display: inline-flex; }
+.app.fusion .fusion-nav-scroll {
+  padding: 10px 14px 20px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 6px;
+}
+
+.app.fusion .sidebar-nav-grouped {
+  display: block;
+  margin-top: 2px;
+  padding: 0;
+  overflow: visible;
+}
+
+.app.fusion .sidebar-nav-group { gap: 0; }
+.app.fusion .sidebar-nav-group-label,
+.app.fusion .fusion-threads h2 {
+  margin: 1.1rem 12px 0.4rem;
+  font-size: 0.75rem;
+  font-weight: 580;
+  line-height: 1.4;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--fusion-sub);
+}
+
+.app.fusion .fusion-nav-scroll :is([role="tab"], summary, .fusion-thread, .fusion-all-threads),
+.app.fusion .sidebar-resume-btn {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: start;
+  gap: 12px;
+  width: 100%;
+  min-height: var(--nav-row);
+  padding: 6px 12px;
+  text-align: start;
+  background: transparent;
+  color: var(--akasha-text);
+  border: none;
+  border-radius: 9px;
+  font: inherit;
+  font-size: 0.875rem;
+  line-height: 1.4;
+  font-weight: 460;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.app.fusion .fusion-nav-scroll :is([role="tab"], summary, .fusion-thread) svg {
+  color: var(--fusion-sub);
+  flex: none;
+}
+
+.app.fusion .sidebar-left :is([role="tab"], summary, .fusion-thread, .fusion-all-threads,
+  .sidebar-resume-btn:enabled, .sidebar-mobile-close, .sidebar-nav-collapse-btn):hover {
+  background: var(--fusion-hover);
+  color: var(--akasha-text);
+}
+
+.app.fusion .sidebar-nav-group button.active,
+.app.fusion .fusion-thread[aria-current] {
+  color: var(--fusion-accent);
+  background: var(--fusion-soft);
+  border: 0;
+  font-weight: 620;
+}
+
+.app.fusion .fusion-nav-scroll :is(.active, .fusion-thread[aria-current], .fusion-threads summary) svg {
+  color: var(--fusion-accent);
+}
+
+.app.fusion .fusion-nav-scroll summary { list-style: none; }
+.app.fusion .fusion-nav-scroll summary::-webkit-details-marker { display: none; }
+.app.fusion .fusion-nav-scroll summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  margin-inline-start: auto;
+  margin-inline-end: 4px;
+  border-right: 1.5px solid var(--fusion-sub);
+  border-bottom: 1.5px solid var(--fusion-sub);
+  transform: rotate(-45deg);
+}
+.app.fusion .fusion-nav-scroll details[open] > summary::after { transform: rotate(45deg); }
+.app.fusion .fusion-folder-threads,
+.app.fusion .sidebar-left:not(.sidebar-left--collapsed) .sidebar-nav-more .sidebar-nav-group {
+  margin-block: 3px;
+  margin-inline-start: 20px;
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--fusion-line);
+  width: auto;
+}
+
+.app.fusion .fusion-threads .fusion-thread { gap: 9px; font-size: 0.8125rem; }
+.app.fusion .fusion-threads :is(summary, .fusion-thread) span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.app.fusion .fusion-threads :is(summary, .fusion-thread):focus-visible span { white-space: normal; }
+.app.fusion .fusion-threads summary { font-weight: 580; }
+.app.fusion .fusion-threads .fusion-all-threads {
+  color: var(--fusion-sub);
+  font-size: 0.8125rem;
+  margin-top: 6px;
+}
+
+.app.fusion .sidebar-left-bottom {
+  flex: none;
+  border-color: var(--fusion-line);
+  margin-inline: 14px;
+  padding: 12px 0;
+}
+.app.fusion .sidebar-left-bottom .daemon-status {
+  color: var(--fusion-sub);
+  padding: 2px 0;
+  gap: 6px;
+  text-wrap: balance;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.app.fusion .sidebar-resume-btn { margin-top: 4px; padding-inline: 6px; }
+.app.fusion .sidebar-resume-btn:disabled { opacity: 0.65; cursor: default; }
+.app.fusion .sidebar-left-bottom .header-pending-actions { margin-inline: 0; }
+.app.fusion .sidebar-left-bottom .header-pending-actions-icon { color: inherit; }
+.app.fusion .sidebar-left-bottom .header-pending-actions-dropdown {
+  display: block;
+  top: auto;
+  bottom: calc(100% + 6px);
+  min-width: 0;
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.app.fusion .sidebar-left--collapsed { --nav-width: 66px; }
+.app.fusion .sidebar-left--collapsed .sidebar-left-top {
+  flex-direction: column;
+  padding: 14px 4px 4px;
+}
+.app.fusion .sidebar-left--collapsed .logo { margin: 0; }
+.app.fusion .sidebar-left--collapsed .fusion-nav-scroll { padding-inline: 8px; }
+.app.fusion .sidebar-left--collapsed .sidebar-left-bottom { margin-inline: 8px; }
+.app.fusion .sidebar-left--collapsed .fusion-nav-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.app.fusion .sidebar-left--collapsed :is(.fusion-threads, .fusion-search kbd),
+.app.fusion .sidebar-left--collapsed summary::after { display: none; }
+.app.fusion .sidebar-left--collapsed .sidebar-nav-group button { padding: 0; }
+.app.fusion .sidebar-left--collapsed .akasha-tooltip-trigger-host {
+  display: grid;
+  min-height: var(--nav-row);
+  place-items: center;
+}
+.app.fusion .sidebar-left--collapsed :is(.fusion-new, .fusion-search, .sidebar-resume-btn, summary,
+  .header-pending-actions-trigger, .sidebar-nav-group button) {
+  justify-content: center;
+  padding-inline: 0;
+  width: 100%;
+  height: auto;
+}
+.app.fusion .sidebar-left--collapsed .header-pending-actions-dropdown {
+  position: fixed;
+  width: min(280px, 90vw);
+  left: 8px;
+  bottom: 64px;
+}
+
+@media (max-width: 768px) {
+  .app.fusion .sidebar-left:not(.sidebar-left--collapsed) { --nav-width: min(300px, 94vw); }
+  .app.fusion .sidebar-left-top { padding-inline: 14px; }
+  .app.fusion .sidebar-left--open { transform: none; }
+}
+@media (max-height: 760px) {
+  .app.fusion .sidebar-left { --nav-row: 34px; }
+  .app.fusion .sidebar-left-bottom { padding-block: 7px; }
+  .app.fusion .fusion-nav-scroll { padding-block: 5px 12px; }
+}
+@media (pointer: coarse) {
+  .app.fusion .sidebar-left { --nav-row: 44px; }
+  .app.fusion .sidebar-left :is(.sidebar-nav-collapse-btn, .sidebar-mobile-close, .header-pending-actions-trigger) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+@media (max-height: 420px) {
+  .app.fusion .sidebar-left { overflow-y: auto; }
+  .app.fusion .fusion-nav-scroll { flex: none; overflow: visible; }
+}

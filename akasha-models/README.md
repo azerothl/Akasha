@@ -36,11 +36,38 @@ pip install huggingface_hub && huggingface-cli download microsoft/BitNet-b1.58-2
 docker compose --profile bitnet up -d
 ```
 
-**TTS** (`tts/`) : serveur Python (edge-tts + pydub) qui expose `POST /tts` avec `{"text": "..."}` et renvoie du WAV. Variable d’environnement `TTS_VOICE` (défaut : `fr-FR-DeniseNeural`).
+**Synthèse vocale** (`tts/`) — Edge TTS transmet le texte à Microsoft, même lorsque le serveur HTTP est installé sur ce PC. FFmpeg ou PyAV convertit le résultat en WAV. La variable `TTS_VOICE` vaut `fr-FR-DeniseNeural` par défaut.
 
-**STT** (`stt/`) : serveur Python (faster-whisper) qui expose `POST /stt` avec le corps audio WAV et renvoie `{"text": "..."}`. Variable `WHISPER_MODEL` (défaut : `base` ; mettre `tiny` pour un démarrage plus rapide).
+**Transcription** (`stt/`) — faster-whisper décode l’audio en mémoire, détecte la parole et transcrit sur le processeur du PC. `WHISPER_MODEL` vaut `base` par défaut.
 
-Sans Docker : lancer les binaires/serveurs manuellement et pointer les `base_url` vers les hôtes/ports utilisés.
+### Voix sous Windows sans Docker
+
+Depuis la racine du dépôt, préparer l’environnement Python 3.11 ou 3.12 une seule fois si nécessaire.
+
+```powershell
+py -3.12 -m venv akasha-models/.venv-voice
+akasha-models/.venv-voice/Scripts/python.exe -m pip install -r akasha-models/stt/requirements.txt -r akasha-models/tts/requirements.txt
+```
+
+Dans un premier terminal PowerShell, démarrer la transcription sur la boucle locale. Ces commandes utilisent le modèle déjà en cache. Sur un nouveau poste, omettre la ligne `HF_HUB_OFFLINE` lors du premier lancement pour autoriser son téléchargement. Le modèle `small` est une alternative plus légère.
+
+```powershell
+$env:HF_HUB_OFFLINE = '1'
+$env:WHISPER_MODEL = 'dropbox-dash/faster-whisper-large-v3-turbo'
+$env:STT_HOST = '127.0.0.1'
+akasha-models/.venv-voice/Scripts/python.exe akasha-models/stt/server.py
+```
+
+Pour la lecture des réponses, démarrer aussi la synthèse dans un second terminal à la racine du dépôt.
+
+```powershell
+$env:TTS_HOST = '127.0.0.1'
+akasha-models/.venv-voice/Scripts/python.exe akasha-models/tts/server.py
+```
+
+Ces commandes conservent le profil Akasha. Les adresses de `voice_router.yaml` doivent correspondre aux ports 8766 pour la transcription et 8765 pour la synthèse. Arrêter chaque serveur avec Ctrl+C dans son terminal.
+
+Dans le chat, autoriser le micro au premier enregistrement. Si plusieurs entrées sont disponibles, annuler puis utiliser la flèche à côté du micro pour en choisir une autre. Cocher la synthèse pendant un enregistrement autorise la lecture de cette seule réponse. La lecture reste désactivée pour le message suivant.
 
 ## Installation depuis le CLI Akasha
 
@@ -85,12 +112,19 @@ Si les services tournent sur une autre machine, remplacer `localhost` par l’IP
 
 Ce dépôt fournit des images Docker pour TTS et STT compatibles avec le daemon Akasha :
 
-- **TTS** (`./tts`) : edge-tts (Microsoft) + pydub → `POST /tts` avec `{"text": "..."}` → corps WAV.
-- **STT** (`./stt`) : faster-whisper → `POST /stt` avec corps audio WAV → `{"text": "..."}`.
+- **TTS** (`./tts`) utilise Edge TTS avec FFmpeg ou PyAV.
+- **STT** (`./stt`) utilise faster-whisper.
 
 Le daemon Akasha appelle :
 - **TTS** : `POST {tts.base_url}/tts` avec `{"text": "..."}`, réponse = corps binaire WAV.
-- **STT** : `POST {stt.base_url}/stt` avec corps = audio WAV, réponse JSON `{"text": "..."}`.
+- **STT** reçoit un `POST {stt.base_url}/stt` avec l’audio brut (WebM/Opus, WAV, Ogg…). La réponse JSON est de la forme `{"text": "..."}`. Une capture silencieuse renvoie un texte vide.
+
+Pour tester les deux services depuis le dossier `akasha-models`, dans un environnement virtuel Python, exécuter les commandes suivantes.
+
+```bash
+python -m pip install -r requirements-test.txt
+python -m unittest stt.test_server tts.test_tts
+```
 
 **Alternatives hors Docker** (Kyutai) :
 - **moshi-server** (Rust) : [kyutai-labs/moshi](https://github.com/kyutai-labs/moshi) — STT : `moshi-server worker --config configs/config-stt-en_fr-hf.toml` (8766), TTS : `moshi-server worker --config configs/config-tts.toml` (8765).

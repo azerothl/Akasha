@@ -50,8 +50,7 @@ export function buildMessageWithNoteContext(
     return `[User note — discussion context]
 ${instructions}
 
-Note id: ${ctx.noteId}
-Title: ${ctx.title}
+${ctx.noteId ? `Note id: ${ctx.noteId}\n` : ""}Title: ${ctx.title}
 --- Note ---
 ${note}
 --- End note ---
@@ -62,8 +61,7 @@ User message: ${userMessage}`;
   return `[Note utilisateur — contexte de discussion]
 ${instructions}
 
-Id note : ${ctx.noteId}
-Titre : ${ctx.title}
+${ctx.noteId ? `Id note : ${ctx.noteId}\n` : ""}Titre : ${ctx.title}
 --- Note ---
 ${note}
 --- Fin note ---

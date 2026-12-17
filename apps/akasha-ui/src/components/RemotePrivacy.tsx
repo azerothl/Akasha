@@ -34,15 +34,20 @@ function usePrivacy(fetchEndpoint: PrivacyFetch, refresh = 0) {
 }
 
 /** Never persisted: each outgoing task starts with unchecked remote permissions. */
-export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, locale }: {
+export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, locale, hasVoice }: {
   fetchEndpoint: PrivacyFetch; value: RemoteConsent[]; onChange: (value: RemoteConsent[]) => void;
-  disabled: boolean; locale: "fr" | "en";
+  disabled: boolean; locale: "fr" | "en"; hasVoice?: boolean;
 }) {
   const { state, error } = usePrivacy(fetchEndpoint);
   const en = locale === "en";
   const services = state ? [...state.services, ...(state.search_services ?? [])].filter((service) => !service.local) : [];
   return <details className="remote-privacy">
-    <summary>{value.length ? (en ? "Remote services allowed for this request" : "Services distants autorisés pour cette demande") : (en ? "Local models · remote services blocked" : "Modèles locaux · services distants bloqués")}</summary>
+    <summary>{value.length ? (en ? "Remote services allowed for this request" : "Services distants autorisés pour cette demande")
+      : hasVoice ? (en ? "Models and search · remote access blocked" : "Modèles et recherche · accès distant bloqué")
+      : (en ? "Local models · remote services blocked" : "Modèles locaux · services distants bloqués")}</summary>
+    {hasVoice && <p>{en
+      ? "Voice services are separate. A local speech synthesis server such as Edge TTS can forward the reply to Microsoft."
+      : "Ces réglages ne couvrent pas les services vocaux. Même installé localement, Edge TTS transmet le texte de la réponse à Microsoft."}</p>}
     {error ? <p role="alert">{en ? "Privacy status unavailable. Remote access stays blocked." : "État de confidentialité indisponible. Les envois distants restent bloqués."}</p> : null}
     {!state && !error ? <p role="status">{en ? "Checking permissions…" : "Vérification des autorisations…"}</p> : null}
     <p>{en ? "An API key is not permission. Choose each recipient for this task and its retries; this choice resets after sending." : "Une clé API ne vaut pas autorisation. Choisissez les destinataires pour cette tâche et ses tentatives. Ce choix est effacé après l’envoi."}</p>

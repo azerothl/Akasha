@@ -1,0 +1,357 @@
+/* The same chat can fill the window or share it with a document. Size controls
+   against its actual column, including when a second sidebar is open. */
+.app.fusion .fusion-chat {
+  container: fusion-chat / inline-size;
+  --chat-inset: clamp(14px, 5cqi, 28px);
+  --chat-target: 34px;
+  --chat-gap: 6px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.fusion-chat .chat-viewport {
+  container: chat-viewport / size;
+  min-height: 7rem;
+  margin: 0;
+}
+
+.fusion-chat .chat-area {
+  padding: clamp(16px, 3.5vh, 36px) var(--chat-inset) 14px;
+  overscroll-behavior: contain;
+}
+
+.fusion-chat .chat-area:focus-visible { outline-offset: -3px; }
+.fusion-chat .chat-jump-latest { border-radius: 22px; background: var(--fusion-surface); }
+
+.fusion-chat .chat-scroll-content:has(.chat-placeholder) { margin-block: auto; }
+.fusion-chat .chat-area .chat-placeholder {
+  padding: 1rem 0;
+  color: var(--fusion-sub);
+  text-align: center;
+  font-size: .9375rem;
+  line-height: 1.55;
+}
+.fusion-chat .chat-placeholder .fusion-mark { margin-inline: auto; }
+.fusion-chat .chat-placeholder h3 {
+  font-size: clamp(1.25rem, 4cqi, 1.85rem);
+  line-height: 1.24;
+  letter-spacing: -.035em;
+  margin: 14px 0 8px;
+}
+.fusion-chat .chat-placeholder p { margin: 8px 0; }
+.fusion-chat .chat-starters {
+  flex-flow: row wrap;
+  justify-content: center;
+  margin: 20px 0;
+}
+.fusion-chat .chat-starters button,
+.fusion-chat .chat-message-document-btn,
+.fusion-chat .chat-message-task-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  min-height: var(--chat-target);
+  border: 1px solid var(--fusion-line);
+  border-radius: 9px;
+  font: inherit;
+  font-size: .8125rem;
+  font-weight: 520;
+  background: var(--fusion-surface);
+  color: var(--akasha-text);
+  cursor: pointer;
+}
+.fusion-chat :is(.chat-starters button, .chat-message-document-btn, .chat-message-task-btn):hover {
+  border-color: var(--fusion-accent);
+  color: var(--fusion-accent);
+  background: var(--fusion-hover);
+}
+.fusion-chat .chat-message-document-btn svg { color: var(--fusion-accent); }
+
+.app.fusion .fusion-chat .message {
+  max-width: 100%;
+  margin-block-end: 1.65rem;
+  padding: 12px 16px;
+  --akasha-radius: 14px;
+  box-shadow: none;
+  overflow-wrap: anywhere;
+}
+.app.fusion .fusion-chat .message:last-child { margin-block-end: 4px; }
+.app.fusion .fusion-chat .message.user {
+  /* Anchor the visually hidden author inside the scrollable message list. */
+  position: relative;
+  width: fit-content;
+  max-width: 92%;
+  --akasha-radius: 18px 18px 4px 18px;
+  background: var(--fusion-soft);
+  border: 0;
+}
+.fusion-chat .message.user .message-head:not(:has(img)) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.app.fusion .fusion-chat .message.assistant:not(.error) {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+.fusion-chat .message.assistant .message-head { margin-bottom: 10px; }
+.fusion-chat .message.assistant .role {
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -.025em;
+  color: var(--akasha-text);
+}
+.fusion-chat .message-avatar { width: 26px; height: 26px; }
+.fusion-chat .message .text { line-height: 1.65; }
+.fusion-chat .message .markdown-rendered > :first-child { margin-top: 0; }
+.fusion-chat .message .markdown-rendered > :last-child { margin-bottom: 0; }
+.fusion-chat .markdown-rendered :is(img, audio, video, canvas, svg),
+.fusion-chat :is(.model-usage-badge, .model-usage-toggle) { max-width: 100%; }
+.fusion-chat .message .markdown-rendered table { display: block; overflow: auto; }
+.fusion-chat .message-footer { margin-top: 12px; }
+.fusion-chat .message-ask-user-card {
+  background: var(--fusion-surface);
+  padding: 16px;
+  border-radius: 15px;
+  border: 1px solid var(--fusion-line);
+}
+.fusion-chat .message-ask-user-card .message-ask-user-choice-tag,
+.fusion-chat .chat-inline-human-reply-choice-btn,
+.fusion-chat .chat-inline-human-reply-free button {
+  color: var(--akasha-on-accent);
+  background: var(--akasha-btn-primary-bg);
+  min-height: var(--chat-target);
+}
+.fusion-chat .message-ask-user-card span.message-ask-user-choice-tag {
+  background: var(--fusion-soft);
+  color: var(--akasha-text);
+  cursor: default;
+}
+
+/* Bound the optional drawers. If several are expanded at once, the column
+   itself can scroll without collapsing the conversation to zero height. */
+.fusion-chat > :is(.chat-inline-human-reply, .chat-subagents-panel, .chat-note-picker,
+  .chat-prompt-chips, .chat-attachments, .chat-note-context-banner, .chat-research-context-banner),
+.fusion-chat .remote-privacy,
+.fusion-chat .chat-send-hint {
+  flex: none;
+  width: min(var(--akasha-chat-max-width), 100% - 2 * var(--chat-inset));
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.fusion-chat > :is(.chat-inline-human-reply, .chat-note-picker, .chat-prompt-chips, .chat-attachments),
+.fusion-chat .remote-privacy[open] {
+  max-height: min(30vh, 18rem);
+  overflow: auto;
+}
+.fusion-chat .chat-inline-human-reply { padding: 14px; }
+.fusion-chat :is(.chat-task-summary-bar, .task-chip, .chat-inline-human-reply-free-row) {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+.fusion-chat .chat-inline-human-reply-free-row textarea { flex-basis: 12rem; }
+.fusion-chat .chat-subagents-detail { max-height: min(27vh, 18rem); }
+.fusion-chat .chat-footer-tools:empty { display: none; }
+.fusion-chat .chat-footer-tools { margin-block: 4px; }
+.fusion-chat .chat-attachment-chip { max-width: 100%; }
+.fusion-chat :is(.chat-attachment-chip button, .chat-research-context-dismiss) {
+  min-width: var(--chat-target);
+  min-height: var(--chat-target);
+}
+
+.fusion-chat .input-area { border: 0; padding: 10px var(--chat-inset) 4px; }
+.fusion-chat .input-area .input-group {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--chat-gap);
+  min-width: 0;
+  padding: 12px;
+  border-radius: 18px;
+  border: 1px solid var(--fusion-line);
+  background: var(--fusion-surface);
+  box-shadow: 0 3px 14px #2716460a, 0 1px 3px #302c4306;
+}
+.fusion-chat .input-area .input-group:focus-within {
+  outline: 2px solid var(--fusion-accent);
+  outline-offset: 1px;
+}
+.fusion-chat #chat-input {
+  flex: 0 0 100%;
+  order: -1;
+  min-height: 46px;
+  max-height: min(28vh, 200px);
+  padding: 1px 5px;
+  border: 0;
+  font-size: 1rem;
+}
+.fusion-chat #chat-input::placeholder { color: var(--fusion-sub); opacity: 1; }
+.fusion-chat .fusion-composer-options {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--chat-gap);
+  max-width: 100%;
+}
+.fusion-chat .input-group-append { margin-inline-start: auto; }
+.fusion-chat :is(.input-group-prepend, .chat-composition-bar) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  width: auto;
+  max-width: 100%;
+  gap: var(--chat-gap);
+  margin: 0;
+}
+.fusion-chat .chat-composition-bar .akasha-tooltip-trigger-host { display: flex; }
+.fusion-chat .input-area .input-group-btn,
+.fusion-chat .chat-composition-bar :is(button, select) {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  border: none;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: .8125rem;
+  min-width: var(--chat-target);
+  min-height: var(--chat-target);
+  padding: 5px 9px;
+}
+.fusion-chat .input-area .chat-voice-device {
+  appearance: auto;
+  width: var(--chat-target);
+  min-width: 24px;
+  min-height: var(--chat-target);
+  margin-inline-start: calc(-1 * var(--chat-gap));
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  color: var(--fusion-sub);
+  background: transparent;
+  text-indent: -100vw;
+  cursor: pointer;
+}
+.fusion-chat .chat-voice-device option {
+  text-indent: 0;
+  color: CanvasText;
+  background: Canvas;
+}
+.fusion-chat .chat-voice-device:hover { background: var(--fusion-hover); }
+.fusion-chat .chat-composition-bar select {
+  cursor: pointer;
+  color: var(--akasha-text);
+  background: var(--fusion-hover);
+}
+.fusion-chat .input-area .btn-secondary:not(.recording),
+.fusion-chat .chat-composition-bar button:not(.active) {
+  color: var(--fusion-sub);
+}
+.fusion-chat .input-area :is(.btn-secondary:not(.recording), .btn-group-item):hover:not(:disabled) {
+  color: var(--akasha-text);
+  background: var(--fusion-hover);
+}
+.fusion-chat .chat-composition-bar .active {
+  color: var(--fusion-accent);
+  background: var(--fusion-soft);
+  box-shadow: inset 0 0 0 1px var(--fusion-accent);
+}
+.fusion-chat .input-area .input-group-btn.btn-primary {
+  border-radius: 50%;
+  width: max(36px, var(--chat-target));
+  aspect-ratio: 1;
+  padding: 0;
+}
+.fusion-chat .input-area .btn-primary svg { width: 21px; height: 21px; }
+.fusion-chat .chat-voice-notice {
+  color: var(--fusion-sub);
+  font-size: .8125rem;
+  margin: 0 var(--chat-inset);
+  align-self: center;
+  max-width: var(--akasha-chat-max-width);
+}
+.fusion-chat .chat-voice-notice label {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  color: var(--akasha-text);
+  min-height: var(--chat-target);
+  cursor: pointer;
+}
+.fusion-chat .remote-privacy {
+  max-width: var(--akasha-chat-max-width);
+  margin-block: 0;
+  padding: 0 3px;
+  font-size: .8125rem;
+}
+.fusion-chat .remote-privacy summary {
+  width: fit-content;
+  min-height: var(--chat-target);
+  color: var(--fusion-sub);
+}
+.fusion-chat .chat-send-hint {
+  color: var(--fusion-sub);
+  padding-inline: 3px;
+  margin-block: 0 10px;
+  line-height: 1.45;
+}
+
+/* Expanded task details and the composer can leave little vertical room. */
+@container chat-viewport (max-height: 320px) or ((max-width: 530px) and (max-height: 420px)) {
+  .fusion-chat .chat-area:has(.chat-placeholder) { padding-block: 8px; }
+  .fusion-chat .chat-area .chat-placeholder { padding: 0; }
+  .fusion-chat .chat-placeholder .fusion-mark { display: none; }
+  .fusion-chat .chat-placeholder h3 { font-size: 1.25rem; margin-top: 0; }
+  .fusion-chat .chat-starters { margin-block: 10px; }
+}
+
+@container fusion-chat (max-width: 660px) {
+  .fusion-chat .chat-area { padding-top: 18px; }
+  .fusion-chat .message.user .text { font-size: .875rem; }
+  .fusion-chat .input-group-btn-label,
+  .fusion-chat .chat-composition-bar button span { display: none; }
+  .fusion-chat .input-area .input-group { padding: 9px; gap: 3px; }
+  .fusion-chat :is(.input-group-prepend, .chat-composition-bar, .fusion-composer-options) { gap: 2px; }
+  .fusion-chat .input-area .input-group-btn,
+  .fusion-chat .chat-composition-bar :is(button, select) { padding-inline: 6px; }
+  .fusion-chat .chat-voice-btn.recording { max-width: 8rem; white-space: normal; }
+  .fusion-chat .chat-send-hint { font-size: .75rem; }
+}
+
+@container fusion-chat (max-width: 375px) {
+  .fusion-chat .input-area { padding-inline: 9px; }
+  .fusion-chat .input-area .input-group { padding: 8px; }
+  .fusion-chat .chat-composition-bar select { padding-inline: 3px; }
+}
+
+/* Keep the privacy summary and send button in view at Tauri's minimum height.
+   The keyboard hint remains available to screen readers. */
+@media (max-height: 520px) {
+  .fusion-chat .chat-viewport { min-height: 4rem; }
+  .fusion-chat .input-area { padding-block: 4px; }
+  .fusion-chat .input-area .input-group { padding-block: 6px; }
+  .fusion-chat #chat-input { min-height: 38px; height: 40px; }
+  .fusion-chat .chat-send-hint {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    margin: 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .app.fusion .fusion-chat { --chat-target: 44px; }
+
+  @container fusion-chat (max-width: 420px) {
+    .fusion-chat .input-group-prepend:has(.chat-voice-btn:not(.recording)) .input-group-btn-label {
+      all: revert;
+    }
+  }
+}

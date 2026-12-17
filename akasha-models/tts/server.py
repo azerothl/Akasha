@@ -173,7 +173,10 @@ async def tts(request: TTSRequest):
         wav_bytes = _apply_gain_wav(wav_bytes, TTS_GAIN)
         return Response(content=wav_bytes, media_type="audio/wav")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        # A failed WebSocket handshake can include the complete provider URL.
+        status = getattr(e, "status", None)
+        detail = f"Edge TTS HTTP {status}" if isinstance(status, int) else type(e).__name__
+        raise HTTPException(status_code=502, detail=f"Voice synthesis failed ({detail})") from None
     finally:
         if tmp_mp3 and os.path.exists(tmp_mp3):
             try:

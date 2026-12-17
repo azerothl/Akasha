@@ -1179,6 +1179,9 @@ pre,
 
 .human-input-modal {
   background: var(--akasha-bg-elevated);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   border: 1px solid var(--akasha-border);
   border-radius: 12px;
   padding: 1.5rem;
@@ -2040,14 +2043,10 @@ pre,
   max-width: var(--akasha-chat-max-width);
 }
 
-.input-area .chat-voice-btn.recording {
+.input-area .chat-voice-btn.recording,
+.input-area .chat-voice-btn.recording:hover {
   color: #fff;
-  background: var(--akasha-error, #c53030);
-  animation: chat-voice-pulse 1s ease-in-out infinite;
-}
-
-@keyframes chat-voice-pulse {
-  50% { opacity: 0.85; }
+  background: #ad233d;
 }
 
 /* Router panel */

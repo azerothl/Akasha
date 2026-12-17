@@ -40,3 +40,14 @@ export function redactDisplaySecrets(text: string): string {
   }
   return out;
 }
+
+export function blurSecrets(text: string): string {
+  return text
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-••••••••")
+    .replace(/\bBearer\s+[A-Za-z0-9._-]{10,}\b/gi, "Bearer ••••••••")
+    .replace(/\bAKASHA_[A-Z0-9_]{4,}\b/g, "AKASHA_••••");
+}
+
+export function displayAssistantText(text: string): string {
+  return blurSecrets(redactDisplaySecrets(text));
+}
