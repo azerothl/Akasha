@@ -1,0 +1,58 @@
+name: Qualify installed Akasha 0.13.0 candidate 74 on Windows
+on:
+  push:
+    branches: [dots/akasha-q74-windows-qualification]
+    paths:
+      - .github/workflows/qualify-akasha-q74-windows.yml
+      - scripts/qualification/q74-*
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    if: github.repository == 'azerothl/Akasha' && github.ref == 'refs/heads/dots/akasha-q74-windows-qualification'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install locked Playwright client only
+        working-directory: apps/akasha-ui
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Fetch and authenticate the exact original candidate archive
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'akasha-q74-release-archives.zip'
+          $repo = 'azerothl/Akasha'
+          $sha = '52328c10323954a90b2f855e9cd50c4036e971d66406d41d95b169939f1915d2'
+          $run = gh api "repos/$repo/actions/runs/50022247366" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $run.event -cne 'workflow_dispatch' -or
+              $run.head_sha -cne 'f14732d89d96f5447b2443539f9a34da44215e39' -or
+              $run.head_branch -cne 'main' -or $run.conclusion -cne 'success') { throw 'Unexpected source run' }
+          $items = (gh api "repos/$repo/actions/runs/50022247366/artifacts?name=release-archives" | ConvertFrom-Json).artifacts
+          if ($LASTEXITCODE -ne 0 -or @($items).Count -ne 1 -or $items[0].id -ne 17103050635 -or
+              $items[0].expired -or $items[0].digest -cne "sha256:$sha") { throw 'Unexpected or expired source artifact' }
+          if ($PSVersionTable.PSVersion -lt [version]'7.4') { throw 'PowerShell binary streaming is required' }
+          gh api "repos/$repo/actions/artifacts/17103050635/zip" > $archive
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $archive).Length -ne 2757553640 -or
+              (Get-FileHash -LiteralPath $archive).Hash -ine $sha) { throw 'Original archive verification failed' }
+      - name: Install exact MSI and test the rendered first reply
+        shell: pwsh
+        run: ./scripts/qualification/q74-windows-native.ps1
+      - name: Preserve synthetic qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: akasha-q74-native-windows-evidence
+          path: ${{ runner.temp }}/akasha-q74-native/evidence
+          if-no-files-found: warn
+          retention-days: 7
