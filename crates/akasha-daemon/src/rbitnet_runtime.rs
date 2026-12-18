@@ -18,6 +18,8 @@ const CLI: &str = if cfg!(windows) {
     "rbitnet"
 };
 static SERVER: Mutex<Option<Child>> = Mutex::const_new(None);
+// A blocking extractor outlives its JoinHandle if the request is cancelled.
+static EXTRACTING: Mutex<()> = Mutex::const_new(());
 static STOPPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
 
@@ -29,11 +31,18 @@ pub async fn shutdown() {
     // Cancel downloads and readiness probes before waiting for the startup lock.
     STOPPING.send_replace(true);
     let mut server = SERVER.lock().await;
-    if let Some(mut child) = server.take() {
+    let _extraction = EXTRACTING.lock().await;
+    stop_child(&mut server).await;
+}
+
+async fn stop_child(server: &mut Option<Child>) {
+    if let Some(child) = server.as_mut() {
         // Tokio's kill() also waits for the child to exit.
         if let Err(error) = child.kill().await {
             tracing::warn!(%error, "Could not stop managed Rbitnet server");
+            return;
         }
+        *server = None;
     }
 }
 
@@ -740,7 +749,9 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
     let limit = if cuda() { 512 } else { 40 } * 1024 * 1024;
     let archive = download(dir, &url, digest, limit, false).await?;
     let mut bytes = archive.reopen().map_err(|e| e.to_string())?;
+    let extraction = EXTRACTING.lock().await;
     tokio::task::spawn_blocking(move || -> io::Result<PathBuf> {
+        let _extraction = extraction;
         bytes.rewind()?;
         let dir = path.parent().unwrap();
         if cuda() {
@@ -767,9 +778,12 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
 
 pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(), String> {
     let mut stopping = STOPPING.subscribe();
+    if *stopping.borrow() {
+        return Err("Daemon shutting down".into());
+    }
     tokio::select! {
         biased;
-        _ = stopping.wait_for(|stop| *stop) => Err("Daemon shutting down".into()),
+        _ = stopping.changed() => Err("Daemon shutting down".into()),
         result = start_inner(data, base, requested) => result,
     }
 }
@@ -789,6 +803,8 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
     let address = bind_address(base).ok_or("Expected a local Rbitnet URL with port")?;
     // A reopened WebView can rejoin a transfer still owned by the daemon.
     let mut server = SERVER.lock().await;
+    // A previous request may have been dropped during extraction.
+    drop(EXTRACTING.lock().await);
     RECEIVED.store(0, Ordering::Relaxed);
     TOTAL.store(0, Ordering::Relaxed);
     let client = reqwest::Client::builder()
@@ -831,24 +847,39 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
     } else if cuda() && std::env::var_os("RBITNET_BACKEND").is_none() {
         command.env("RBITNET_BACKEND", "cuda");
     }
-    let mut child = command
+    let child = command
         .arg("serve")
         .env("RBITNET_BIND", address.to_string())
         .stdin(Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
+    // Register the child before the first await so shutdown can reap it even
+    // when the readiness future is cancelled.
+    let child = server.insert(child);
+    let result = wait_until_ready(child, &client, base, selected.is_some()).await;
+    if result.is_err() {
+        stop_child(&mut server).await;
+    }
+    result
+}
+
+async fn wait_until_ready(
+    child: &mut Child,
+    client: &reqwest::Client,
+    base: &str,
+    needs_model: bool,
+) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return Err(format!("Rbitnet exited ({status})"));
         }
-        if crate::cookbook_models::probe_rbitnet(&client, base).await.0 {
-            if selected.is_some() && !model_ready(&client, base).await? {
+        if crate::cookbook_models::probe_rbitnet(client, base).await.0 {
+            if needs_model && !model_ready(client, base).await? {
                 continue;
             }
-            *server = Some(child);
             return Ok(());
         }
     }
@@ -1128,7 +1159,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(1), shutdown())
+        let extraction = EXTRACTING.lock().await;
+        let mut shutdown = Box::pin(shutdown());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+                .await
+                .is_err()
+        );
+        drop(extraction);
+        tokio::time::timeout(Duration::from_secs(1), shutdown)
             .await
             .unwrap();
         assert_eq!(task.await.unwrap().unwrap_err(), "Daemon shutting down");
