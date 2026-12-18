@@ -27,6 +27,16 @@ Vous pouvez modifier les fichiers suivants dans ce répertoire (avec un éditeur
 
 Le répertoire de données est créé automatiquement par `akasha init` ou `akasha doctor --fix` s'il est absent.
 
+### Choisir un modèle par usage
+
+Ouvrez **Paramètres → Modèle par usage**. Vous pouvez choisir un modèle pour les réponses rapides, la conversation, la programmation, la recherche, les documents, l’écriture créative et Code Studio. Chaque choix prend effet dès la demande suivante. Le sélecteur d’une tâche Code Studio reste prioritaire.
+
+En mode **Automatique**, Akasha tient compte de la demande, des pièces jointes et des modèles configurés. Pour une question courte, il privilégie un modèle Ollama déjà chargé, puis le plus léger parmi les candidats comparables. Pour un document ou une recherche, il privilégie une fenêtre de contexte plus grande. Certains calculs simples sur des entiers sont résolus directement.
+
+Le modèle choisi est essayé en priorité. S’il devient indisponible ou incompatible, Akasha peut utiliser les solutions de secours autorisées. Le mode gratuit et les règles de confidentialité restent actifs. Après l’installation d’un modèle local, cliquez sur **Actualiser les modèles** pour le voir dans la liste.
+
+Les choix sont enregistrés dans `usage-models.json` dans le répertoire de données. Le fichier `llm_router.yaml` est conservé. Pour annuler un choix, sélectionnez **Automatique** sur la ligne correspondante.
+
 ### Dossier `spec` à côté des binaires
 
 Les archives de release incluent un sous-dossier **`spec/`** avec des **fichiers d'exemple** (politique d'outils, routeur vocal, routeur LLM) utilisés par `akasha init` pour générer la configuration par défaut lorsque ces fichiers sont présents. Le daemon résout le dossier `spec` utilisé à l'exécution dans cet ordre : variable d'environnement **`AKASHA_SPEC_DIR`** (si elle pointe vers un répertoire existant) → **`spec/` à côté du binaire `akasha-daemon`** → **`data_dir/spec`** s'il existe → sinon le chemin relatif **`spec`** (installation depuis les sources). La commande **`akasha paths`** affiche le chemin retenu et la source (variable, binaire, données, ou relatif).

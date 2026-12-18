@@ -47,6 +47,7 @@ pub fn allowed(path: &str) -> bool {
     matches!(
         path,
         "/api/router/routes"
+            | "/api/router/usage-models"
             | "/api/router/metrics"
             | "/api/router/config"
             | "/api/router/route"

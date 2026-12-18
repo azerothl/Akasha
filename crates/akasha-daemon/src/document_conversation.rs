@@ -191,7 +191,8 @@ numéros dans citations. Par exemple, si la source de numéro 3 indique un total
 Cet exemple illustre le format. Utilise uniquement les faits et les numéros des sources reçues.
 Si aucune source ne répond à la question, retourne {"status":"not_found","answer":"Information introuvable","citations":[],"missing":["Information demandée"]}. Aucun numéro ne doit apparaître dans answer pour cette absence."#;
     let task_type = router.resolve_task_type_for_agent("conversation");
-    let context = router.primary_route_for_task_type(&task_type)
+    let plan = crate::usage_routing::plan(router, store.parent().unwrap_or(store), "document", &task_type).await;
+    let context = plan.target().or_else(|| router.primary_route_for_task_type(&task_type))
         .and_then(|(provider, model)| router.effective_context_window(&provider, &model));
     let fitted;
     let mut request = request;
@@ -207,7 +208,7 @@ Si aucune source ne répond à la question, retourne {"status":"not_found","answ
     let completion: akasha_llm::CompletionRequest = serde_json::from_value(
         json!({"prompt":prompt,"system_prompt":system_prompt,"max_tokens":1800,"temperature":0}),
     )?;
-    let response=crate::consumer_workflow::complete(bus,store,id,router,completion).await?;
+    let response=crate::consumer_workflow::complete_with_plan(bus,store,id,router,completion,Some(&plan)).await?;
     let _ = TaskStore::open(store).and_then(|store| store.insert_event(
         id, "document_retrieval_performance", Some(&json!({
             "retrieval_ms": request.retrieval_ms,

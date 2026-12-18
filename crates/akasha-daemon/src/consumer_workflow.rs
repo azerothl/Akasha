@@ -102,17 +102,24 @@ pub async fn complete(
     store: &Path,
     id: Uuid,
     router: &akasha_llm::LLMRouter,
-    mut request: akasha_llm::CompletionRequest,
+    request: akasha_llm::CompletionRequest,
+) -> Result<akasha_llm::CompletionResponse> {
+    complete_with_plan(bus, store, id, router, request, None).await
+}
+
+pub(crate) async fn complete_with_plan(
+    bus: &EventBus, store: &Path, id: Uuid, router: &akasha_llm::LLMRouter,
+    mut request: akasha_llm::CompletionRequest, plan: Option<&crate::usage_routing::Plan>,
 ) -> Result<akasha_llm::CompletionResponse> {
     let task_type = router.resolve_task_type_for_agent("conversation");
-    let primary = router.primary_route_for_task_type(&task_type);
+    let primary = plan.and_then(|plan|plan.target()).or_else(||router.primary_route_for_task_type(&task_type));
     request.preferred_task_type = Some(task_type);
     request.thinking_level = Some("off".into());
     let started = std::time::Instant::now();
     let startup = stream_startup(router, bus, store, id, primary.as_ref()).await;
     ensure!(crate::document_import::active(store, id), "workflow_cancelled");
     let allowance = primary.as_ref().and_then(|(_, model)| (!startup.is_zero()).then_some((model.as_str(), startup)));
-    let call = router.complete_with_startup(&request, allowance);
+    let call = router.complete_for_usage(&request, allowance, plan.and_then(|plan| plan.preference.as_ref()));
     tokio::pin!(call);
     let timeout = std::time::Duration::from_secs(180).saturating_add(startup);
     let deadline = tokio::time::sleep(timeout);
