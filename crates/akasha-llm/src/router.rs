@@ -211,6 +211,24 @@ fn tool_compatible_config(
     Ok(TaskTypeConfig { primary: routes.next(), fallback: routes.collect(), constraints: config.constraints })
 }
 
+// Checkpoints contain an identity only. Reattach the live configuration on
+// every turn, including profile choices that are absent from the Studio YAML.
+// Never promote a stale checkpoint to an unconfigured provider.
+fn studio_turn_preference(
+    configured: &[crate::config::RouteEntry],
+    preference: Option<&crate::config::RouteEntry>,
+    recovered: Option<&crate::config::RouteEntry>,
+) -> Option<crate::config::RouteEntry> {
+    recovered
+        .and_then(|last| {
+            preference.into_iter().chain(configured).find(|entry| {
+                entry.provider == last.provider && entry.model == last.model
+            })
+        })
+        .or(preference)
+        .cloned()
+}
+
 pub struct LLMRouter {
     free_catalog: crate::free_models::FreeCatalog,
     config: Arc<RwLock<RoutingConfig>>,
@@ -266,6 +284,10 @@ impl LLMRouter {
     /// Returns true if the given provider name is registered with the router.
     pub fn is_provider_registered(&self, provider: &str) -> bool {
         self.providers.contains_key(provider)
+    }
+
+    pub fn fallback_enabled(&self) -> bool {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).global.enable_fallback.unwrap_or(true)
     }
 
     pub fn metrics(&self) -> Arc<MetricsCollector> {
@@ -350,6 +372,21 @@ impl LLMRouter {
             .filter(|entry| entry.provider.eq_ignore_ascii_case(provider) && entry.model == model)
             .find_map(|entry| route_context(&entry));
         route_context.or_else(|| configured_ollama_num_ctx(provider, model, &config.model_options))
+    }
+
+    /// For an explicit local choice with no entry in the target category, keep
+    /// model-level settings first, then reuse a window configured for the same
+    /// model. Never import another category's sampling or tool settings.
+    pub fn window_for_new_ollama_route(&self, model: &str) -> Option<u32> {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        configured_ollama_num_ctx("ollama", model, &config.model_options).or_else(|| {
+            let fallback = config.free_models.enabled || config.global.enable_fallback.unwrap_or(true);
+            config.task_types.values()
+                .flat_map(|route| route.primary.iter().chain(route.fallback.iter().filter(|_| fallback)))
+                .filter(|entry| entry.provider == "ollama" && entry.model == model)
+                .filter_map(route_context)
+                .max()
+        })
     }
 
     /// Prompt planning only. Use this task's settings, even if Studio uses
@@ -780,6 +817,16 @@ impl LLMRouter {
         request: &CompletionRequest,
         startup: Option<(&str, std::time::Duration)>,
     ) -> Result<CompletionResponse, String> {
+        self.complete_for_usage(request, startup, None).await
+    }
+
+    /// Apply a per-request preference without rewriting the shared route table.
+    pub async fn complete_for_usage(
+        &self,
+        request: &CompletionRequest,
+        startup: Option<(&str, std::time::Duration)>,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<CompletionResponse, String> {
         let preferred = request
             .preferred_task_type
             .as_deref()
@@ -829,7 +876,7 @@ impl LLMRouter {
             .global
             .enable_fallback
             .unwrap_or(true);
-        let task_config = self.strict_task_config(request, &task_config).await?;
+        let task_config = self.strict_task_config(request, &task_config, preference).await?;
         let task_config = task_config_for_completion(&task_config, enable_fallback);
 
         let resolve = self.resolve();
@@ -865,7 +912,21 @@ impl LLMRouter {
         budget: std::time::Duration,
         observe: crate::AttemptObserver,
     ) -> Result<CompletionResponse, String> {
-        let (mut routes, options, allow_same_retry) = {
+        self.complete_stream_bounded_for_usage(request, selected, recovered, chunk_tx, budget, observe, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_stream_bounded_for_usage(
+        &self,
+        request: &CompletionRequest,
+        selected: Option<&crate::config::RouteEntry>,
+        recovered: Option<&crate::config::RouteEntry>,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        budget: std::time::Duration,
+        observe: crate::AttemptObserver,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<CompletionResponse, String> {
+        let (routes, options, allow_same_retry) = {
             let config = self.config.read().unwrap_or_else(|e|e.into_inner());
             let routes = if let Some(entry) = selected { vec![entry.clone()] } else {
                 let task_type = request.preferred_task_type.as_deref().map(|t|resolve_preferred_task_type(t, &config))
@@ -879,12 +940,12 @@ impl LLMRouter {
             };
             (routes, config.model_options.clone(), config.global.default_max_retries.unwrap_or(2)>0)
         };
-        if selected.is_none() {
-            if let Some(index)=recovered.and_then(|preferred|routes.iter().position(|entry|entry.provider==preferred.provider && entry.model==preferred.model)) {
-                let preferred=routes.remove(index);routes.insert(0,preferred);
-            }
-        }
-        let routes = self.strict_routes(request, routes, selected.is_some()).await?;
+        let routes = if selected.is_some() {
+            self.strict_routes(request, routes, true).await?
+        } else {
+            let priority = studio_turn_preference(&routes, preference, recovered);
+            self.preferred_routes(request, routes, priority.as_ref()).await?
+        };
         let resolve = self.resolve();
         let routes = routes.into_iter().filter(|entry| !self.degraded_mode || resolve(&entry.provider).is_some_and(|provider|provider.is_local())).collect();
         crate::bounded::complete_stream(request, routes, &resolve, &options, &self.metrics, chunk_tx, budget, allow_same_retry, &self.studio_health, selected.is_some(), observe).await
@@ -926,18 +987,22 @@ impl LLMRouter {
         startup: std::time::Duration,
         candle_prompt: Option<String>,
     ) -> Result<(CompletionResponse, bool), String> {
-        let preferred = request
-            .preferred_task_type
-            .as_deref()
-            .filter(|s| !s.is_empty());
-        let task_type_str = if let Some(p) = preferred {
-            let config = self.config.read().unwrap_or_else(|e| e.into_inner());
-            resolve_preferred_task_type(p, &config)
-        } else {
-            let (task_type, _) = classify_task_type(&request.prompt);
-            task_type.as_str().to_string()
+        self.complete_stream_for_usage(request, chunk_tx, startup, candle_prompt, None).await
+    }
+
+    pub async fn complete_stream_for_usage(
+        &self,
+        request: &CompletionRequest,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        startup: std::time::Duration,
+        candle_prompt: Option<String>,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<(CompletionResponse, bool), String> {
+        let task_type = match request.preferred_task_type.as_deref().filter(|s| !s.is_empty()) {
+            Some(p) => self.resolve_preferred_task_type(p),
+            None => classify_task_type(&request.prompt).0.as_str().to_owned(),
         };
-        let task_type_str = task_type_str.as_str();
+        let task_type_str = task_type.as_str();
         info!(task_type = task_type_str, "Router classify (stream)");
 
         let task_config = self
@@ -967,7 +1032,7 @@ impl LLMRouter {
             .global
             .enable_fallback
             .unwrap_or(true);
-        let task_config = self.strict_task_config(request, &task_config).await?;
+        let task_config = self.strict_task_config(request, &task_config, preference).await?;
         let task_config = task_config_for_completion(&task_config, enable_fallback);
 
         let resolve = self.resolve();
@@ -1034,6 +1099,7 @@ impl LLMRouter {
                             let _ = real_tx.send(chunk);
                         }
                     });
+                    let started = std::time::Instant::now();
                     match provider
                         .complete_stream(&stream_req, timeout, Some(&entry.model), proxy_tx)
                         .await
@@ -1043,6 +1109,16 @@ impl LLMRouter {
                             // Await the bridge so all queued chunks are forwarded before returning.
                             let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
+                            if let Some(usage) = resp.usage.as_ref() {
+                                resp.cost_usd.get_or_insert_with(|| provider.get_cost(usage));
+                            }
+                            self.metrics.record_success(
+                                &entry.provider,
+                                &entry.model,
+                                started.elapsed().as_millis() as u64,
+                                resp.usage.as_ref().map_or(0, |u| u.prompt_tokens + u.completion_tokens),
+                                resp.cost_usd.unwrap_or_default(),
+                            );
                             return Ok((resp, canonical_candle_turn));
                         }
                         Err(e) => {
@@ -1121,7 +1197,7 @@ impl LLMRouter {
         }
 
         // Primary does not support streaming: complete then send full text once
-        let response = self.complete(legacy_request).await?;
+        let response = self.complete_for_usage(legacy_request, None, preference).await?;
         let _ = chunk_tx.send(response.text.clone());
         Ok((response, false))
     }
@@ -1338,6 +1414,44 @@ mod tests {
             route,
             Some(("openrouter".to_string(), "qwen/test".to_string()))
         );
+    }
+
+    #[test]
+    fn studio_keeps_an_extra_usage_model_after_the_first_tool() {
+        let route = |model: &str, window| crate::config::RouteEntry {
+            provider: "ollama".into(),
+            model: model.into(),
+            config: Some(serde_json::json!({"num_ctx": window})),
+        };
+        let configured = [route("fallback", 16384)];
+        let choice = route("chosen", 32768);
+        let mut last = choice.clone();
+        last.config = None;
+        let next = studio_turn_preference(&configured, Some(&choice), Some(&last));
+        assert_eq!(next.as_ref(), Some(&choice));
+        last.model = "fallback".into();
+        let fallback = studio_turn_preference(&configured, Some(&choice), Some(&last));
+        assert_eq!(fallback.as_ref(), configured.first());
+        last.model = "removed".into();
+        assert_eq!(studio_turn_preference(&configured, None, Some(&last)), None);
+    }
+
+    #[test]
+    fn new_usage_keeps_the_same_models_configured_context() {
+        let mut config = RoutingConfig::default_config();
+        config.task_types.insert("code_generation".into(), serde_json::from_value(serde_json::json!({
+            "primary": {"provider":"ollama","model":"small","config":{"num_ctx":8192}}
+        })).unwrap());
+        config.task_types.insert("conversation".into(), serde_json::from_value(serde_json::json!({
+            "primary": {"provider":"ollama","model":"small","config":[{"num_ctx":32768}]},
+            "fallback": [{"provider":"other","model":"small","config":{"num_ctx":65536}}]
+        })).unwrap());
+        let router = LLMRouter::new(config.clone());
+        let expected = configured_ollama_num_ctx("ollama", "small", &config.model_options).unwrap_or(32768);
+        assert_eq!(router.window_for_new_ollama_route("small"), Some(expected));
+        assert_eq!(router.ollama_windows_for_task("code_generation"), [("small".into(), Some(8192))]);
+        config.model_options.insert("small".into(), serde_json::from_value(serde_json::json!({"num_ctx": 12288})).unwrap());
+        assert_eq!(LLMRouter::new(config).window_for_new_ollama_route("small"), Some(12288));
     }
 
     #[test]

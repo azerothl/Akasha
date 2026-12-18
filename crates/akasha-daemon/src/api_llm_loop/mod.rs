@@ -1,5 +1,6 @@
 //! LLM tool-loop entrypoints extracted from `api.rs` (P3 / v0.11).
 
+mod background_memory;
 mod chat_rounds;
 mod alternative_source;
 pub(crate) mod chat_context;

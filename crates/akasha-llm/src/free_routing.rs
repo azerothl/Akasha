@@ -75,10 +75,14 @@ impl LLMRouter {
         });
     }
     fn cost_safe_local(entry: &crate::config::RouteEntry) -> bool {
-        matches!(
-            entry.provider.as_str(),
-            "ollama" | "bitnet" | "akasha_core" | "akasha_embedded"
-        )
+        match entry.provider.as_str() {
+            "ollama" => {
+                let name = entry.model.to_ascii_lowercase();
+                !name.contains(":cloud") && !name.ends_with("-cloud")
+            }
+            "bitnet" | "akasha_core" | "akasha_embedded" => true,
+            _ => false,
+        }
     }
     pub(super) async fn strict_routes(
         &self,
@@ -93,6 +97,15 @@ impl LLMRouter {
             return Ok(configured);
         }
         self.refresh_free_models(false).await;
+        self.free_candidates(request, configured, explicit)
+    }
+
+    fn free_candidates(
+        &self,
+        request: &CompletionRequest,
+        configured: Vec<crate::config::RouteEntry>,
+        explicit: bool,
+    ) -> Result<Vec<crate::config::RouteEntry>, String> {
         let mut candidates =
             if !self.degraded_mode && self.is_provider_registered("openrouter_free") {
                 self.free_catalog.candidates(request)
@@ -156,13 +169,47 @@ impl LLMRouter {
             .next()
             .ok_or_else(|| free_models::BLOCKED.into())
     }
+    /// Order only this call. Recheck a preference against current cost policy,
+    /// even if it was valid when the user saved it. A stale preference leaves
+    /// the regular chain intact. Preserve alternate windows on the same model.
+    pub(super) async fn preferred_routes(
+        &self,
+        request: &CompletionRequest,
+        configured: Vec<crate::config::RouteEntry>,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<Vec<crate::config::RouteEntry>, String> {
+        let Some(preferred) =
+            preference.filter(|entry| self.is_provider_registered(&entry.provider))
+        else {
+            return self.strict_routes(request, configured, false).await;
+        };
+        let Ok(first) = self.strict_entry(request, preferred).await else {
+            return self.strict_routes(request, configured, false).await;
+        };
+        let mut routes = if self.free_mode_enabled() && Self::cost_safe_local(&first) {
+            // Do not block a local interactive request on refreshing the remote
+            // catalog. The normal background refresh keeps the snapshot current.
+            self.free_candidates(
+                request,
+                std::iter::once(first.clone()).chain(configured).collect(),
+                false,
+            )?
+        } else {
+            self.strict_routes(request, configured, false).await?
+        };
+        routes.retain(|route| route != &first);
+        routes.insert(0, first);
+        Ok(routes)
+    }
+
     pub(super) async fn strict_task_config(
         &self,
         request: &CompletionRequest,
         config: &TaskTypeConfig,
+        preference: Option<&crate::config::RouteEntry>,
     ) -> Result<TaskTypeConfig, String> {
         let mut routes = self
-            .strict_routes(
+            .preferred_routes(
                 request,
                 config
                     .primary
@@ -170,7 +217,7 @@ impl LLMRouter {
                     .chain(config.fallback.iter())
                     .cloned()
                     .collect(),
-                false,
+                preference,
             )
             .await?
             .into_iter();
@@ -225,6 +272,52 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn preference_is_per_call_and_cannot_override_free_mode() {
+        let (router, paid, _) = fixture();
+        let routes = router.routes_by_category()["conversation"].clone();
+        let local = crate::config::RouteEntry {
+            provider: "ollama".into(),
+            model: "quick".into(),
+            config: Some(json!({"num_ctx":8192})),
+        };
+        let req = request();
+        for alias in ["remote:cloud", "remote:20b-cloud"] {
+            let remote = crate::config::RouteEntry {
+                model: alias.into(),
+                ..local.clone()
+            };
+            assert!(router.strict_entry(&req, &remote).await.is_err());
+            let chain = router
+                .preferred_routes(&req, vec![remote], Some(&local))
+                .await
+                .unwrap();
+            assert!(chain.iter().all(|route| route.model != alias));
+        }
+        let (chosen, ordinary) = tokio::join!(
+            router.strict_task_config(&req, &routes, Some(&local)),
+            router.strict_task_config(&req, &routes, None)
+        );
+        let chosen = chosen.unwrap();
+        assert_eq!(chosen.primary, Some(local));
+        assert!(chosen.fallback.iter().any(|e| e.model == "local"));
+        assert_ne!(ordinary.unwrap().primary, chosen.primary);
+        let restricted = router
+            .strict_task_config(&req, &routes, routes.primary.as_ref())
+            .await
+            .unwrap();
+        assert!(restricted
+            .primary
+            .iter()
+            .chain(&restricted.fallback)
+            .all(|e| e.model != "paid"));
+        assert_eq!(
+            router.routes_by_category()["conversation"].primary,
+            routes.primary
+        );
+        assert_eq!(paid.load(Ordering::SeqCst), 0);
+    }
+
     fn consent_fixture() -> (tempfile::TempDir, akasha_core::privacy::Scope) {
         let dir=tempfile::tempdir().unwrap();
         let scope=akasha_core::privacy::Scope { data_dir:dir.path().into(), id:"price-filter-test".into() };

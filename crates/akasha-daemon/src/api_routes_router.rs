@@ -35,6 +35,9 @@ pub async fn try_handle(
     let llm_router = ctx.llm_router;
     let ollama_base_url = ctx.ollama_base_url;
     let task_usage_store = ctx.task_usage_store;
+    if path_only == "/api/router/usage-models" && matches!(method, "GET" | "POST") {
+        return Some(crate::usage_models::handle(method, body, data_dir, llm_router).await);
+    }
     if let Some(response)=crate::model_qualification::route(method,path_only,body,data_dir,store_path,llm_router){return Some(response);}
 if method == "GET" && path == "/api/router/free-models" {
     return Some(json_response("200 OK", &llm_router.free_models_status().to_string()));
