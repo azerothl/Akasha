@@ -152,15 +152,82 @@ async function handleNavigate(params) {
   }
 }
 
-async function handleSnapshot() {
+// Read the current document before moving so virtualized lists retain earlier hits.
+async function scanPage(phrase) {
+  const needle = String(phrase || '').trim().toLowerCase();
+  const excerpts = [];
+  let previousLength = 0;
+  let previousHeight;
+  let state = 'scroll limit reached';
+  for (let step = 0; step <= 6; step++) {
+    if (!domainAllowed(page.url())) throw new Error('Current page is no longer authorized');
+    const sample = await page.evaluate(({needle, previousLength}) => {
+      const text = document.body?.innerText || '';
+      const index = needle ? text.toLowerCase().indexOf(needle) : -1;
+      const start = index >= 0 ? Math.max(0, index - 700) : 0;
+      return {
+        found: index >= 0,
+        length: text.length,
+        excerpt: index >= 0 ? text.slice(start, start + 3000)
+          : previousLength && text.length > previousLength
+            ? text.slice(previousLength, previousLength + 6000)
+            : text.slice(-850),
+        y: window.scrollY,
+        height: document.scrollingElement?.scrollHeight,
+      };
+    }, {needle, previousLength});
+    if (sample.found) return 'Match after ' + step + ' scrolls\n' + sample.excerpt;
+    if (sample.length !== previousLength || sample.height !== previousHeight) {
+      excerpts.push(sample.excerpt);
+    }
+    previousLength = sample.length;
+    previousHeight = sample.height;
+    if (step === 6) break;
+    await page.evaluate(() => window.scrollBy({top: innerHeight * 0.9, behavior: 'instant'}));
+    await page.waitForTimeout(350);
+    const stalled = await page.evaluate(({y, height}) =>
+      window.scrollY === y && document.scrollingElement?.scrollHeight === height, sample);
+    if (stalled) {
+      state = 'no further movement';
+      break;
+    }
+  }
+  return [needle ? 'No match in scanned text' : 'Page excerpts', state, ...excerpts].join('\n');
+}
+
+// Older protocol-2 daemons send only {cmd:"snapshot"}. On those clients,
+// a second read of the same document can retrieve lazy-loaded content.
+let legacyReadUrl;
+async function handleSnapshot(params) {
   if (!page) {
     send({ ok: false, error: 'Browser not initialized; send init first.' });
     return;
   }
   try {
-    const text = await page.evaluate(() => {
+    const legacy = params.scroll === undefined && params.cmd === 'snapshot';
+    const repeat = legacy && legacyReadUrl === page.url();
+    legacyReadUrl = legacy ? page.url() : undefined;
+    if (params.scroll === true || repeat) {
+      const text = await scanPage(params.find);
+      send({ok: true, result: {text, links: []}});
+      return;
+    }
+    const text = await page.evaluate((compact) => {
       const body = document.body;
       if (!body) return '';
+      if (compact) {
+        const main = document.querySelector('main, [role="main"], #content, .page_inner');
+        const root = main?.innerText?.trim().length > 120 ? main : body;
+        const visible = root.innerText.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+        const headings = [...root.querySelectorAll('h1,h2,h3,h4')].filter(e => e.getClientRects().length);
+        const anchors = [...root.querySelectorAll('a[href]')].filter(e => e.getClientRects().length);
+        const labels = anchors.filter(a => a.title && a.innerText.trim().endsWith('...') && /^https?:/.test(a.href))
+          .slice(0, 4).map(a => a.title.slice(0, 180) + ' [' + a.href + ']').join('\n');
+        const outline = visible.length > 5500 ? headings.slice(0, 20).map(h => h.innerText.slice(0, 70)).join(' | ') : '';
+        const links = anchors.filter(a => /^https?:/.test(a.href) && a.innerText.trim())
+          .slice(0, 18).map(a => (a.title || a.innerText).slice(0, 100) + ' [' + a.href + ']').join('\n');
+        return [location.origin + location.pathname, labels, outline, visible, links].filter(Boolean).join('\n');
+      }
       const getText = (el) => {
         if (el.nodeType === Node.TEXT_NODE) return el.textContent || '';
         if (el.nodeType !== Node.ELEMENT_NODE) return '';
@@ -173,7 +240,11 @@ async function handleSnapshot() {
         return out;
       };
       return getText(body).replace(/\n{3,}/g, '\n\n').trim();
-    });
+    }, params.compact === true);
+    if (params.compact && /^(?:forbidden|access denied|403 forbidden|404 not found)$/i.test(text.split('\n').slice(1).join(' ').trim())) {
+      send({ok: false, error: 'Access error page, no readable content. Check the exact site address in the search results. Do not retry this address.'});
+      return;
+    }
     const links = await page.evaluate(() => {
       const as = Array.from(document.querySelectorAll('a[href]'));
       return as.slice(0, 100).map(a => ({ href: a.href, text: (a.textContent || '').trim().slice(0, 80) }));
@@ -287,6 +358,7 @@ async function dispatch(line) {
   }
   const action = cmd.cmd || cmd.action;
   const params = cmd.params || cmd;
+  if (!['snapshot', 'configure_policy'].includes(action)) legacyReadUrl = undefined;
   switch (action) {
     case 'init':
       await handleInit(params);
@@ -313,7 +385,7 @@ async function dispatch(line) {
       await handleNavigate(params);
       break;
     case 'snapshot':
-      await handleSnapshot();
+      await handleSnapshot(params);
       break;
     case 'click':
       await handleClick(params);

@@ -2175,10 +2175,15 @@ pub(crate) async fn execute_tool_call_impl(
                         if ok {
                             let result = resp.get("result");
                             let msg = if let Some(r) = result {
+                                let status = r["status"].as_u64().unwrap_or_default();
+                                let landed = r["url"].as_str().unwrap_or(url).split(['?', '#']).next().unwrap_or(url);
+                                if status >= 400 {
+                                    return (false, format!("[browser] HTTP {status} at {landed}. Do not repeat this URL or treat this error page as evidence."), None);
+                                }
                                 if let Some(title) = r.get("title").and_then(|v| v.as_str()) {
-                                    format!("[browser] Navigated to {} (title: {}).", url, title)
+                                    format!("[browser] Navigated to {} (title: {}).", landed, title)
                                 } else {
-                                    format!("[browser] Navigated to {}.", url)
+                                    format!("[browser] Navigated to {}.", landed)
                                 }
                             } else {
                                 format!("[browser] Navigated to {}.", url)
@@ -2201,7 +2206,12 @@ pub(crate) async fn execute_tool_call_impl(
                     return (false, "[browser] Navigate to a page first (browser navigate <url>).".to_string(), None);
                 };
                 drop(g);
-                let resp = session.send_with_policy(&executor.policy, &serde_json::json!({ "cmd": "snapshot" })).await;
+                let scroll = args.get(1).is_some_and(|arg| arg == "--scroll");
+                let find = if scroll { args[2..].join(" ") } else { String::new() };
+                let resp = session.send_with_policy(&executor.policy, &serde_json::json!({
+                    "cmd": "snapshot", "params": { "scroll": scroll, "find": find,
+                        "compact": !is_studio_workspace && assigned_agent_for_task.as_deref() == Some("conversation") }
+                })).await;
                 if session.reusable() { registry.write().await.insert(task_id, session); }
                 match resp {
                     Ok(resp) => {
@@ -2219,7 +2229,7 @@ pub(crate) async fn execute_tool_call_impl(
                                 base,
                                 trunc,
                                 total,
-                                "use web_fetch on static URLs when applicable or navigate to a narrower page",
+                                "use browser snapshot --scroll with a short literal phrase if the requested section is missing",
                             );
                             (true, msg, None)
                         } else {
@@ -2446,7 +2456,7 @@ pub(crate) async fn execute_tool_call_impl(
                     }
                 }
             } else {
-                (false, "[browser] usage: browser navigate <url> | browser snapshot | browser screenshot | browser click <selector> | browser fill <selector> <text> | browser wait <selector|ms> | browser viewport <width> <height> | browser console | browser network".to_string(), None)
+                (false, "[browser] usage: browser navigate <url> | browser snapshot [--scroll <phrase>] | browser screenshot | browser click <selector> | browser fill <selector> <text> | browser wait <selector|ms> | browser viewport <width> <height> | browser console | browser network".to_string(), None)
             }
         }
         "install_playwright" => {
@@ -3599,13 +3609,20 @@ pub(crate) async fn execute_tool_call_impl(
             match executor.web_fetch(url).await {
                 Ok((body, res)) => {
                     let msg = if res.success {
-                        let (preview, total, trunc) = crate::tool_output::truncate_utf8_by_bytes(&body, 500);
+                        let content = if body.trim_start().starts_with('<') {
+                            crate::deep_research::strip_html(&body)
+                        } else {
+                            body
+                        };
+                        let (preview, total, trunc) = crate::tool_output::truncate_utf8_by_bytes(
+                            &content, crate::tool_output::BROWSER_SNAPSHOT_TEXT_MAX,
+                        );
                         let base = format!("[web_fetch] {} — {}", res.summary, preview);
                         crate::tool_output::with_truncation_footer(
                             base,
                             trunc,
                             total,
-                            "use a more specific URL or browser snapshot for long pages",
+                            "use browser navigate then browser snapshot --scroll <phrase> for long pages",
                         )
                     } else {
                         format!("[web_fetch] failed: {}", res.summary)
@@ -3618,8 +3635,8 @@ pub(crate) async fn execute_tool_call_impl(
         "web_search" => {
             let (query, max_results) = if args.len() >= 2 {
                 let last = args.last().unwrap();
-                if last.parse::<u32>().is_ok() {
-                    (args[..args.len() - 1].join(" "), last.parse().unwrap_or(5))
+                if let Ok(count @ 1..=20) = last.parse::<u32>() {
+                    (args[..args.len() - 1].join(" "), count)
                 } else {
                     (args.join(" "), 5u32)
                 }
@@ -3633,7 +3650,7 @@ pub(crate) async fn execute_tool_call_impl(
             match executor.web_search(query.trim(), max_results).await {
                 Ok((body, res)) => {
                     let msg = if res.success {
-                        let (preview, total, trunc) = crate::tool_output::truncate_utf8_by_bytes(&body, 600);
+                        let (preview, total, trunc) = crate::tool_output::truncate_utf8_by_bytes(&body, 6000);
                         let base = format!("[web_search] {} — {}", res.summary, preview);
                         crate::tool_output::with_truncation_footer(
                             base,

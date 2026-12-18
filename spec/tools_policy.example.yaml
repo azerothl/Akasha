@@ -50,7 +50,17 @@ command_timeout_secs: 60
 # blocked_web_domains: []
 # Exemple : blocked_web_domains: ["evil.com", "tracker.example.org"]
 
-# Optionnel : recherche web multi-fournisseurs (style Odysseus). Sans clé API : SearXNG + DuckDuckGo.
+# Pour un usage régulier, choisir un moteur principal. Exemple sans clé externe
+# si une instance SearXNG avec sortie JSON tourne déjà sur ce port :
+# web_search_enabled: true
+# search_provider: searxng
+# searxng_url: http://127.0.0.1:8080
+# search_fallback_chain: []
+# Autre possibilité : search_provider: brave avec BRAVE_API_KEY dans l'environnement du daemon.
+# La chaîne explicite évite d'envoyer la requête à d'autres services en cas d'échec.
+# En mode auto sans clé, les services publics SearXNG et DuckDuckGo peuvent
+# demander une vérification humaine. Akasha suspend alors le service concerné
+# pendant cinq minutes dans le processus courant (verification_required).
 # Avec clés (vault ou env) : Brave, Tavily, Serper, Google PSE — voir search_provider / search_fallback_chain.
 # web_search_enabled: false
 # search_provider: auto          # auto | brave | searxng | duckduckgo | tavily | serper | google_pse | disabled
@@ -130,6 +140,9 @@ command_timeout_secs: 60
 # Les portails météo sont souvent riches en JS : après web_search, browser navigate + browser snapshot
 # récupère le texte visible là où web_fetch (HTML brut) est insuffisant.
 # Nécessite : npx playwright install chromium dans scripts/playwright-runner (ou AKASHA_PLAYWRIGHT_RUNNER).
+# Pour chercher dans une page dynamique autorisée, utiliser browser navigate <url>
+# puis browser snapshot --scroll <expression>. Recherche littérale sans distinction
+# de casse, avec six défilements au maximum par appel, sans clic automatique.
 # browser_enabled: false
 # browser_allowed_domains: []   # ex. ["*"] pour tout, ou ["meteofrance.com", "www.meteocity.com"]
 # browser_blocked_domains: []

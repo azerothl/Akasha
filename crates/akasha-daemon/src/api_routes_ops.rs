@@ -137,6 +137,12 @@ pub async fn try_handle(
             }
         }
         let fallback = fallback_title(message);
+        // A title generated before retrieval can invent prices, URLs or quotes.
+        // Avoid competing with the active web task for the local model, too.
+        if crate::api_llm_loop::chat_context::web_read_intent(message).0 {
+            let body = serde_json::json!({ "title": fallback });
+            return Some(json_response("200 OK", &body.to_string()));
+        }
         let prompt = format!(
         "Reply with ONLY a short conversation title (max 60 characters, no quotation marks, same language as the user message).\n\nUser message:\n{}",
         message

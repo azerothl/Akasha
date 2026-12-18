@@ -2,8 +2,10 @@
 
 mod background_memory;
 mod chat_rounds;
+mod alternative_source;
 pub(crate) mod chat_context;
 mod run_message;
+mod summit;
 mod studio_conversation;
 mod studio_completion;
 

@@ -23,12 +23,14 @@ pub(crate) fn chat_tools(policy: &ToolsPolicy, role: &str, concise: bool) -> Opt
         "run_command",
         "web_search",
         "web_fetch",
+        "browser",
     ]
     .into_iter()
     .filter(|name| policy.can_use_tool(name) && crate::studio_role_policy::allows_tool(role, name))
     .filter(|name| match *name {
         "web_search" => policy.web_search_enabled,
         "web_fetch" => !policy.allowed_web_domains.is_empty(),
+        "browser" => policy.browser_enabled && !policy.browser_allowed_domains.is_empty(),
         "read_file" | "list_dir" | "search_files" | "grep_content" => {
             !policy.allowed_read_paths.is_empty()
         }
@@ -44,7 +46,9 @@ pub(crate) fn chat_tools(policy: &ToolsPolicy, role: &str, concise: bool) -> Opt
         // Ordinary chat uses the global filesystem policy; Studio's versioned
         // transaction protocol belongs to registered project tasks only.
         if let Some(properties) = schema["properties"].as_object_mut() { properties.remove("expected_version"); }
-        let description = if name == "list_tools" {
+        let description = if name == "browser" {
+            r#"Read dynamic pages in the same browser session. Use argv ["navigate","https://..."], then ["snapshot"] or ["snapshot","--scroll","literal phrase"] to search while scrolling up to six screens. Use separate calls."#.into()
+        } else if name == "list_tools" {
             "Discover MCP tools: argv [] lists permitted tools, [\"search terms\"] filters them, and [\"mcp_server_tool\"] loads one schema.".into()
         } else {
             let usage = crate::api::AVAILABLE_TOOLS.iter().find(|(tool, _)| *tool == name)
@@ -509,6 +513,24 @@ mod tests {
         assert_eq!(visible_stream_prefix("<|tool_call_start|>[read_file("), "");
         assert_eq!(visible_stream_prefix("TOOL_JSON: {}"), "");
         assert_eq!(visible_stream_prefix("Bonjour !"), "Bonjour !");
+    }
+
+    #[test]
+    fn browser_requires_an_enabled_policy_and_an_authorized_role() {
+        let mut policy = ToolsPolicy {
+            browser_allowed_domains: vec!["example.org".into()],
+            browser_enabled: true,
+            ..Default::default()
+        };
+        let advertised = |p: &ToolsPolicy, role| native_tools(p, role).unwrap_or_default()
+            .iter().any(|tool| tool["function"]["name"] == "browser");
+        assert!(advertised(&policy, "agent"));
+        assert!(!advertised(&policy, "ask"));
+        policy.browser_enabled = false;
+        assert!(!advertised(&policy, "agent"));
+        policy.browser_enabled = true;
+        policy.browser_allowed_domains.clear();
+        assert!(!advertised(&policy, "agent"));
     }
 
     #[test]

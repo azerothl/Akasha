@@ -9,6 +9,9 @@ pub mod fs_ops;
 pub mod process_ops;
 pub mod web_device_memory_ops;
 
+#[cfg(test)]
+mod live_web;
+
 pub struct ToolCallContext<'a> {
     pub process_registry: Option<&'a ProcessRegistry>,
     pub long_term_client: Option<&'a LongTermMemoryClient>,

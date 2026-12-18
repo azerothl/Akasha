@@ -5,7 +5,13 @@ use crate::policy::ToolsPolicy;
 use crate::tools::ToolResult;
 use anyhow::Context;
 use serde::Deserialize;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+// Pause only the two shared public services, never a user's private instance.
+static PUBLIC_SEARX_PAUSE: Mutex<Option<Instant>> = Mutex::new(None);
+static DDG_PAUSE: Mutex<Option<Instant>> = Mutex::new(None);
+const PAUSE_DURATION: Duration = Duration::from_secs(300);
 
 const DEFAULT_SEARXNG_URL: &str = "https://searx.be";
 const REQUEST_TIMEOUT_SECS: u64 = 20;
@@ -199,6 +205,14 @@ fn searxng_base_url(policy: &ToolsPolicy) -> String {
         .unwrap_or_else(|| DEFAULT_SEARXNG_URL.to_string())
 }
 
+fn check_status(res: &reqwest::Response) -> anyhow::Result<()> {
+    res.error_for_status_ref()?;
+    if !res.status().is_success() {
+        anyhow::bail!("unexpected search redirect");
+    }
+    Ok(())
+}
+
 fn http_client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -260,6 +274,17 @@ pub async fn web_search_hits(
                 attempts.push(error);continue;
             }
         }
+        let pause = match provider {
+            ProviderId::Searxng if endpoint == DEFAULT_SEARXNG_URL => Some(&PUBLIC_SEARX_PAUSE),
+            ProviderId::DuckDuckGo => Some(&DDG_PAUSE),
+            _ => None,
+        };
+        if let Some(timer) = pause {
+            if timer.lock().unwrap().is_some_and(|start| start.elapsed() < PAUSE_DURATION) {
+                attempts.push(format!("{}:verification_required", provider.as_str()));
+                continue;
+            }
+        }
         match search_with_provider(provider, query, count, policy).await {
             Ok(hits) if !hits.is_empty() => {
                 let total=hits.len();
@@ -277,7 +302,25 @@ pub async fn web_search_hits(
             }
             Ok(_) => attempts.push(format!("{}:empty", provider.as_str())),
             // Transport errors may contain an URL with a provider API key.
-            Err(_) => attempts.push(format!("{}:request_failed", provider.as_str())),
+            Err(error) => {
+                let reason = if error.is::<SearchChallenge>() {
+                    if let Some(timer) = pause {
+                        *timer.lock().unwrap() = Some(Instant::now());
+                    }
+                    "verification_required"
+                } else if let Some(err) = error.downcast_ref::<reqwest::Error>() {
+                    match err.status().map(|status| status.as_u16()) {
+                        Some(401 | 403) => "access_denied",
+                        Some(429) => "rate_limited",
+                        _ if err.is_timeout() => "timeout",
+                        _ if err.is_decode() => "invalid_response",
+                        _ => "request_failed",
+                    }
+                } else {
+                    "request_failed"
+                };
+                attempts.push(format!("{}:{reason}", provider.as_str()));
+            }
         }
     }
 
@@ -337,9 +380,7 @@ async fn brave_search(
         .send()
         .await
         .context("brave send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("brave HTTP {}", res.status());
-    }
+    check_status(&res)?;
     let json: serde_json::Value = res.json().await.context("brave json")?;
     let results = json
         .get("web")
@@ -397,15 +438,14 @@ async fn searxng_search(
         .query(&[
             ("q", query),
             ("format", "json"),
-            ("language", "en"),
         ])
         .send()
         .await
         .context("searxng send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("searxng HTTP {}", res.status());
-    }
-    let body: SearxngResponse = res.json().await.context("searxng json")?;
+    check_status(&res)?;
+    let raw = res.text().await.context("searxng body")?;
+    check_challenge(&raw)?;
+    let body: SearxngResponse = serde_json::from_str(&raw).context("searxng json")?;
     Ok(body
         .results
         .unwrap_or_default()
@@ -434,7 +474,7 @@ fn resolve_ddg_href(raw: &str) -> String {
         resolved = format!("https://html.duckduckgo.com{resolved}");
     }
     if let Ok(parsed) = url::Url::parse(&resolved) {
-        if parsed.host_str() == Some("duckduckgo.com")
+        if matches!(parsed.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com"))
             && parsed.path().trim_end_matches('/') == "/l"
         {
             for (k, v) in parsed.query_pairs() {
@@ -455,54 +495,51 @@ async fn duckduckgo_search(query: &str, count: u32) -> anyhow::Result<Vec<WebSea
         .send()
         .await
         .context("duckduckgo send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("duckduckgo HTTP {}", res.status());
-    }
+    check_status(&res)?;
     let html = res.text().await.context("duckduckgo body")?;
     parse_duckduckgo_html(&html, count)
 }
 
 fn parse_duckduckgo_html(html: &str, count: u32) -> anyhow::Result<Vec<WebSearchHit>> {
-    let link_re = regex::Regex::new(
-        r#"(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]*)"[^>]*>(.*?)</a>"#,
-    )
-    .context("ddg link re")?;
-    let snippet_re = regex::Regex::new(r#"(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>"#)
-        .context("ddg snippet re")?;
-
-    let mut hits: Vec<WebSearchHit> = Vec::new();
-    let snippets: Vec<String> = snippet_re
-        .captures_iter(html)
-        .map(|c| strip_html_tags(c.get(1).map(|m| m.as_str()).unwrap_or("")))
-        .collect();
-
-    for (i, cap) in link_re.captures_iter(html).enumerate() {
-        if hits.len() >= count as usize {
-            break;
+    check_challenge(html)?;
+    let document = scraper::Html::parse_document(html);
+    let cards = scraper::Selector::parse(".result").unwrap();
+    let link = scraper::Selector::parse("a.result__a[href]").unwrap();
+    let snippet = scraper::Selector::parse(".result__snippet").unwrap();
+    let text = |el: scraper::ElementRef<'_>| {
+        el.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    Ok(document.select(&cards).filter_map(|card| {
+        let anchor = card.select(&link).next()?;
+        let url = resolve_ddg_href(anchor.value().attr("href")?);
+        let parsed = url::Url::parse(&url).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return None;
         }
-        let href = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let title_raw = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let url = resolve_ddg_href(href);
-        if url.is_empty() || !url.starts_with("http") {
-            continue;
-        }
-        hits.push(WebSearchHit {
-            title: strip_html_tags(title_raw),
+        Some(WebSearchHit {
+            title: text(anchor),
             url,
-            snippet: snippets.get(i).cloned().unwrap_or_default(),
-        });
-    }
-    Ok(hits)
+            snippet: card.select(&snippet).next().map(text).unwrap_or_default(),
+        })
+    }).take(count as usize).collect())
 }
 
-fn strip_html_tags(s: &str) -> String {
-    let re = regex::Regex::new(r"<[^>]+>").unwrap();
-    let t = re.replace_all(s, " ");
-    regex::Regex::new(r"\s+")
-        .unwrap()
-        .replace_all(t.trim(), " ")
-        .trim()
-        .to_string()
+#[derive(Debug)]
+struct SearchChallenge;
+
+impl std::fmt::Display for SearchChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("search provider requires human verification")
+    }
+}
+impl std::error::Error for SearchChallenge {}
+
+fn check_challenge(body: &str) -> anyhow::Result<()> {
+    if body.trim_start().starts_with('<') && (body.contains("/antibot/captcha")
+        || body.contains("challenge-form") || body.contains("anomaly.js")) {
+        return Err(SearchChallenge.into());
+    }
+    Ok(())
 }
 
 async fn tavily_search(
@@ -530,9 +567,7 @@ async fn tavily_search(
         .send()
         .await
         .context("tavily send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("tavily HTTP {}", res.status());
-    }
+    check_status(&res)?;
     let json: serde_json::Value = res.json().await.context("tavily json")?;
     let arr = json
         .get("results")
@@ -585,9 +620,7 @@ async fn serper_search(
         .send()
         .await
         .context("serper send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("serper HTTP {}", res.status());
-    }
+    check_status(&res)?;
     let json: serde_json::Value = res.json().await.context("serper json")?;
     let arr = json
         .get("organic")
@@ -649,9 +682,7 @@ async fn google_pse_search(
         .send()
         .await
         .context("google_pse send")?;
-    if !res.status().is_success() {
-        anyhow::bail!("google_pse HTTP {}", res.status());
-    }
+    check_status(&res)?;
     let json: serde_json::Value = res.json().await.context("google_pse json")?;
     let arr = json
         .get("items")
@@ -708,6 +739,26 @@ mod tests {
         };
         let chain = build_provider_chain(&p);
         assert_eq!(chain.first(), Some(&ProviderId::Brave));
+    }
+
+    #[test]
+    fn search_challenges_are_not_empty_results() {
+        for page in [r#"<form id="challenge-form">"#, "<meta content='/antibot/captcha'>"] {
+            assert!(check_challenge(page).unwrap_err().is::<SearchChallenge>());
+        }
+        assert!(parse_duckduckgo_html("<html></html>", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn result_cards_keep_their_own_snippets() {
+        let hits = parse_duckduckgo_html(r#"
+            <div class="result"><a href='/l/?uddg=https%3A%2F%2Fa.fr' class='result__a'>A &amp; B</a></div>
+            <div class="result"><a href='https://b.fr' class='result__a'>B</a>
+            <div class="result__snippet">Only B</div></div>"#, 5).unwrap();
+        assert_eq!(hits[0].url, "https://a.fr");
+        assert_eq!(hits[0].title, "A & B");
+        assert!(hits[0].snippet.is_empty());
+        assert_eq!(hits[1].snippet, "Only B");
     }
 
     #[test]
