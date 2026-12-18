@@ -556,7 +556,7 @@ User message:\n{}",
             crate::short_answer::session_route_reason(
                 short_request, session_id, self.short_term.as_deref().filter(|_| !incognito),
             ).await.filter(|reason| *reason == "clarify_target"
-                || (studio_forced_agent.is_none() && short_request == message))
+                || crate::short_answer::plain_chat(message, studio_forced_agent.as_deref(), short_request))
         } else {
             None
         };

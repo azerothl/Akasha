@@ -107,6 +107,7 @@ const ToolsPolicyPanel = deferPanel(() => import("./components/ToolsPolicyPanel"
 const ConnectorsPanel = deferPanel(() => import("./components/ConnectorsPanel").then(m => ({ default: m.ConnectorsPanel })));
 const LifeLayerPanel = deferPanel(() => import("./components/LifeLayerPanel").then(m => ({ default: m.LifeLayerPanel })));
 const EmbeddedLocalModelSettings = deferPanel(() => import("./components/EmbeddedLocalModelSettings").then(m => ({ default: m.EmbeddedLocalModelSettings })));
+const UsageModelsPanel = deferPanel(() => import("./components/UsageModelsPanel").then(m => ({ default: m.UsageModelsPanel })));
 const UsageDashboardPanel = deferPanel(() => import("./components/UsageDashboardPanel").then(m => ({ default: m.UsageDashboardPanel })));
 const ComparePanel = deferPanel(() => import("./panels/ComparePanel").then(m => ({ default: m.ComparePanel })));
 const CookbookPanel = deferPanel(() => import("./panels/CookbookPanel").then(m => ({ default: m.CookbookPanel })));
@@ -1347,7 +1348,7 @@ function isDeterministicAutoToolEvent(eventType?: string | null): boolean {
 
 type UiMode = "simple" | "expert";
 type UiDensity = "compact" | "comfortable" | "spacious";
-type SettingsSection = "display" | "system" | "agent" | "user" | "data";
+type SettingsSection = "display" | "system" | "agent" | "user" | "data" | "models";
 type AgentProfileSubTab = "identity" | "personality" | "traits" | "rules" | "can_do" | "cannot_do";
 
 const TRAIT_KEYS = ["verbosity", "warmth", "pedagogy", "rigor", "humor", "proactivity", "cautiousness", "initiative"] as const;
@@ -10225,8 +10226,17 @@ function App() {
                 <button role="tab" aria-selected={settingsSection === "agent"} className={settingsSection === "agent" ? "active" : ""} onClick={() => setSettingsSection("agent")}>{t("settings.section_agent")}</button>
                 <button role="tab" aria-selected={settingsSection === "user"} className={settingsSection === "user" ? "active" : ""} onClick={() => setSettingsSection("user")}>{t("settings.section_user")}</button>
                 <button role="tab" aria-selected={settingsSection === "data"} className={settingsSection === "data" ? "active" : ""} onClick={() => setSettingsSection("data")}>{t("settings.section_data")}</button>
+                <button type="button" role="tab" id="settings-models-tab"
+                  aria-controls={settingsSection === "models" ? "settings-models-panel" : undefined}
+                  aria-selected={settingsSection === "models"} className={settingsSection === "models" ? "active" : ""}
+                  onClick={() => setSettingsSection("models")}>{t("settings.usage_models.title")}</button>
               </nav>
             </div>
+            {settingsSection === "models" && (
+              <div id="settings-models-panel" className="settings-section-content" role="tabpanel" aria-labelledby="settings-models-tab">
+                <UsageModelsPanel fetchEndpoint={fetchSystemEndpoint} />
+              </div>
+            )}
             {settingsSection === "display" && (
               <div className="settings-section-content">
             <dl className="settings-list">

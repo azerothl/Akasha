@@ -132,6 +132,8 @@ mod logistics_workflow;
 mod orchestration_acceptance;
 mod reconciliation;
 mod short_answer;
+mod usage_models;
+mod usage_routing;
 mod session_fact;
 pub mod dashboards;
 pub mod inter_agent;
