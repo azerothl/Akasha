@@ -39,6 +39,9 @@ fn request_timeout_for_path(path: &str, method: &str) -> std::time::Duration {
             || p.starts_with("/api/voice/stt")
             || p.starts_with("/api/voice/tts"));
     let long_get = m == "GET" && p.starts_with("/api/first-message");
+    if m == "POST" && p == "/api/cookbook/local/rbitnet/start" {
+        return std::time::Duration::from_secs(7200);
+    }
     if m == "POST" && p == "/api/compare" {
         return std::time::Duration::from_secs(LONG_COMPARE_REQUEST_TIMEOUT_SECS);
     }

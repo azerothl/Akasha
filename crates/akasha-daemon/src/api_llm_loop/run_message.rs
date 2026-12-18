@@ -234,6 +234,29 @@ fn sanitized_tool_transport_error(error: &str, provider_parse_error: bool) -> St
 
 const TOOL_TRANSPORT: &str = "\n[Tool transport] Prefer the advertised native functions. Text fallback is one TOOL: line per call, or TOOL_JSON: followed by a complete object with schema_version:1, tool and arguments. Never put proposed calls in code fences or invent tool_use JSON wrappers. A call is complete only after the runtime returns its result.\n";
 
+fn rbitnet_general_question(request: &str) -> bool {
+    let text = request.trim().to_lowercase();
+    let (question, suffix) = text.split_once('?').unwrap_or((&text, ""));
+    let suffix = suffix.trim();
+    (suffix.is_empty() || suffix.starts_with("réponds en ") || suffix.starts_with("answer in "))
+        && ["quel est ", "quelle est ", "quels sont ", "quelles sont ", "pourquoi ",
+            "comment fonctionne ", "what is ", "what are ", "why ", "how does "]
+            .iter().any(|prefix| question.starts_with(prefix))
+        && !question.contains(['/', '\\', ':', '\n', ';'])
+        && !question.split_whitespace().any(|word| matches!(word,
+            "mon"|"ma"|"mes"|"notre"|"nos"|"ton"|"ta"|"tes"|"my"|"our"|"your"|
+            "actuel"|"actuelle"|"dernier"|"dernière"|"aujourd'hui"|"current"|"latest"|
+            "fichier"|"file"|"agenda"|"calendrier"|"dossier"|"projet"|"repo"))
+}
+
+#[test]
+fn rbitnet_questions_keep_action_and_personal_context() {
+    assert!(rbitnet_general_question("Comment fonctionne un aimant ?"));
+    assert!(!rbitnet_general_question("Quelle est ma prochaine réunion ?"));
+    assert!(!rbitnet_general_question("What is gravity? Save the answer."));
+    assert!(!rbitnet_general_question("Lis le fichier."));
+}
+
 fn compact_tool_hint(
     policy: &akasha_tools::ToolsPolicy,
     role: &str,
@@ -1410,6 +1433,10 @@ pub(crate) async fn run_message_via_llm(
             .unwrap_or(default_cap);
         completion_max_tokens = completion_max_tokens.min(cap);
     }
+    // Qwen4's sparse indexer has a 2048-token budget including the reply.
+    if planned_primary.as_ref().is_some_and(|(p, m)| p == "bitnet" && m == "rbitnet-qwen4exp") {
+        completion_max_tokens = completion_max_tokens.min(512);
+    }
     // Prefer a visible answer over long silent reasoning on local/Ollama compact paths.
     let completion_thinking_level: Option<String> = if embedded_compact {
         Some("off".to_string())
@@ -1437,8 +1464,16 @@ pub(crate) async fn run_message_via_llm(
         memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(4_000);
     }
     let mut code_studio_system_tools_block = String::new();
-    let mut compact_text_only = false;
-    let tool_instruction = if is_small_talk_fast_lane {
+    // Small Llama chat models can copy the ask_user example verbatim even
+    // when the user asks a self-contained question. Keep action turns intact.
+    let local_question = embedded_compact && assigned_agent == "conversation"
+        && planned_primary.as_ref().is_some_and(|(p, m)| p == "bitnet" && matches!(m.as_str(), "rbitnet-llama" | "rbitnet-qwen4exp"))
+        && usage == "conversation" && !is_subagent && !is_session_recall
+        && !durable_tool_task && !web_read && input.source.is_none()
+        && crate::api::active_intents_from_flags(&intent_flags).is_empty()
+        && rbitnet_general_question(user_request);
+    let mut compact_text_only = local_question;
+    let tool_instruction = if is_small_talk_fast_lane || local_question {
         String::new()
     } else if web_account_task && tools_executor_snapshot.is_some() {
         crate::web_account_task::tools(&tools_executor_snapshot.as_ref().unwrap().policy)

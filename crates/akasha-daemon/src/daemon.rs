@@ -375,7 +375,10 @@ impl Daemon {
         let anthropic_cfg = router_config.providers.get("anthropic").cloned();
         let azure_openai_cfg = router_config.providers.get("azure_openai").cloned();
         let google_cfg = router_config.providers.get("google").cloned();
-        let bitnet_url = router_config.providers.get("bitnet").and_then(|c| c.base_url.clone());
+        let bitnet_url = router_config.providers.get("bitnet").and_then(|c| c.base_url.clone())
+            .or_else(|| crate::cookbook_models::rbitnet_env_url().filter(|url| {
+                crate::rbitnet_runtime::bind_address(url).is_some()
+            }));
         let metrics_persistence: Option<Arc<dyn akasha_llm::MetricsPersistence>> = match MetricsStore::open(&db_path) {
             Ok(store) => {
                 info!("LLM metrics persistence enabled (akasha.db)");

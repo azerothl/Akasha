@@ -165,6 +165,73 @@ Feuille de route agents/outils/skills : [spec/33_agents_tools_orchestrator_skill
 
 ---
 
+### Démarrer Rbitnet depuis Akasha
+
+Dans **Plus d’outils → Cookbook → Modèles**, cliquez sur **Télécharger et démarrer Rbitnet**.
+Akasha vérifie le SHA-256 de l’archive [v0.3.2](https://github.com/azerothl/Rbitnet/releases/tag/v0.3.2)
+et réutilise ensuite le moteur installé dans `~/akasha/runtimes/rbitnet/v0.3.2/`.
+
+- **Windows x64 avec NVIDIA**. Akasha sélectionne le paquet CUDA (474 Mo) si `nvidia-smi`
+  indique une capacité de calcul d’au moins 7.5 sur le premier GPU et un pilote compatible
+  CUDA 13.3 ou ultérieur. Les DLL accompagnent le moteur dans `cuda-win64/`.
+  Voir les [prérequis Windows](https://github.com/azerothl/Rbitnet/blob/v0.3.2/docs/WINDOWS_CUDA.md).
+- **CPU**. Akasha utilise la commande installée ou celle du `PATH` si la détection échoue
+  ou si vous lancez le démon avec `RBITNET_BACKEND=cpu`. Le téléchargement CPU est disponible
+  sous Windows et Linux x86-64 et macOS Apple Silicon.
+
+Laissez **Utiliser pour le chat** coché pour télécharger le modèle et son tokenizer depuis
+Hugging Face. Akasha vérifie leurs empreintes SHA-256, puis réutilise les fichiers sous
+`models/rbitnet/`. La sélection dépend de la VRAM libre du premier GPU CUDA au lancement.
+
+| Ressources disponibles | Modèle | Téléchargement | Calcul |
+| --- | --- | --- | --- |
+| Au moins 12 Gio de VRAM libre et 32 Gio de RAM totale | [Qwen4 35B A3B UD-IQ2_XXS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 23,41 Go | CUDA hybride |
+| Sinon, au moins 8 Gio de VRAM libre | [Llama 3.2 3B Instruct Q4_K_M](https://huggingface.co/unsloth/Llama-3.2-3B-Instruct-GGUF) | 2,04 Go | CUDA |
+| 4 à moins de 8 Gio de VRAM libre | [Llama 3.2 1B Instruct Q4_K_M](https://huggingface.co/unsloth/Llama-3.2-1B-Instruct-GGUF) | 825 Mo | CUDA |
+| Moins de 4 Gio de VRAM libre ou CUDA indisponible | Llama 3.2 1B Instruct Q4_K_M | 825 Mo | CPU |
+
+Ces seuils sont des estimations. Vous pouvez choisir un modèle plus léger avant le démarrage.
+Pour Qwen4, Akasha vérifie l’espace disque, télécharge les deux parties GGUF et le
+[tokenizer compatible](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main/tokenizer-compat),
+puis vérifie à nouveau la VRAM libre. Le Cookbook affiche la progression du transfert.
+En cas de coupure pendant le téléchargement d’un modèle, Akasha tente jusqu’à dix
+reprises par fichier pendant la même installation. Le serveur doit confirmer la
+plage d’octets demandée. Le délai total reste limité à 90 minutes par fichier.
+
+Si vous fermez Akasha pendant le transfert, relancez l’application avec le même
+profil. Le Cookbook se rouvre et reprend automatiquement l’installation avec le
+modèle choisi. Les fichiers `.part` sous `models/rbitnet/` conservent les octets
+déjà écrits. Akasha les relit pour reconstruire le calcul SHA-256 avant de demander
+la suite à Hugging Face. Le compteur peut donc progresser pendant cette relecture.
+Seuls les fichiers complets dont l’empreinte est correcte sont installés.
+Si le stockage local de l’interface a été effacé, relancez le même modèle depuis
+le Cookbook pour réutiliser les fragments présents sur disque.
+
+Pendant le téléchargement, Akasha enregistre une empreinte SHA-256 tous les 16 Mio
+dans un fichier `.part.sha256`. Au redémarrage, si un bloc a changé, Akasha conserve
+les blocs précédents et reprend au début du premier bloc endommagé.
+Le dernier bloc incomplet et les anciens fragments sans empreinte sont couverts par
+la vérification finale du fichier. Si celle-ci échoue, Akasha retélécharge une fois
+le fichier concerné depuis le début. Un second échec bloque son installation.
+Akasha utilise un format compact pour respecter la limite de 8 192 tokens de Rbitnet pour Llama.
+Une fois le serveur prêt, Akasha définit Rbitnet comme modèle principal de
+`conversation` dans `llm_router.yaml`. Sur un profil neuf, vous pouvez décocher
+**Utiliser aussi pour les tâches système** pour conserver le modèle interne du sélecteur.
+Cliquez sur **Ouvrir le chat** et envoyez votre premier message.
+
+Pour utiliser vos propres poids, configurez `RBITNET_MODEL` et `RBITNET_TOKENIZER`
+avant de lancer le démon. La présence de `RBITNET_MODEL` ou de `RBITNET_MODEL_REGISTRY`
+désactive la proposition automatique. Le bouton de démarrage utilise l’adresse locale
+de `providers.bitnet.base_url` (par défaut `http://127.0.0.1:8080`) et reste masqué
+pour un serveur distant.
+
+Pour configurer Qwen4 35B A3B manuellement, placez les deux fichiers GGUF UD-IQ2_XXS dans le même dossier.
+Définissez `RBITNET_MODEL` sur le premier fichier et `RBITNET_TOKENIZER` sur
+`tokenizer-compat/tokenizer.json`. Choisissez `RBITNET_BACKEND=cpu` ou
+`RBITNET_BACKEND=hybrid` pour le [profil CUDA hybride de la v0.3.2](https://github.com/azerothl/Rbitnet/blob/v0.3.2/docs/WINDOWS_CUDA.md#qwen4-35b-a3b).
+Le modèle Qwen4 dispose
+de 2 048 tokens de contexte dans ce moteur. Akasha limite la réponse du chat à 512 tokens.
+
 ## Configuration
 
 | Variable | Description | Défaut |

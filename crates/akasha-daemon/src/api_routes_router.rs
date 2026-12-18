@@ -728,6 +728,12 @@ if method == "GET" && path == "/api/router/models" {
             }
         }
     }
+    let base = crate::cookbook_models::resolve_rbitnet_base_url(llm_router);
+    if crate::rbitnet_runtime::bind_address(&base).is_some() {
+        let client = crate::cookbook_models::http_client();
+        let (_, models) = crate::cookbook_models::probe_rbitnet(&client, &base).await;
+        crate::cookbook_models::inject_live_local_models(&mut providers, &[], &models);
+    }
     let body = serde_json::json!({ "providers": providers });
     let body_str = body.to_string();
     crate::http_get_cache::cache_put_router_models(&body_str);

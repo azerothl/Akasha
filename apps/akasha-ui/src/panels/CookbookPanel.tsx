@@ -1,9 +1,11 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { InfoTip } from "../components/Tooltip";
 import { useNotifyOnMessage } from "../notifications/useNotifyOnMessage";
 import { useI18n } from "../useI18n";
 import {
   DEFAULT_COOKBOOK_FILTERS,
+  PENDING_RBITNET,
+  type pendingRbitnet,
   filterCookbookItems,
   uniqueProviders,
   type CookbookFilters,
@@ -24,10 +26,12 @@ import {
 import { CookbookRecipesView, type CookbookRecipeHandlers } from "./CookbookRecipesView";
 
 type Props = {
+  pendingInstall?: ReturnType<typeof pendingRbitnet>;
   fetchEndpoint: (path: string, init?: RequestInit) => Promise<{ ok: boolean; status: number; text: string }>;
   locale: "fr" | "en";
   subView?: "models" | "recipes";
   onSubViewChange?: (view: "models" | "recipes") => void;
+  onOpenChat?: () => void;
   recipeHandlers?: CookbookRecipeHandlers;
 };
 
@@ -56,8 +60,26 @@ const SOURCE_OPTIONS = [
 ] as const;
 const LOCAL_INSTALL_OPTIONS = ["all", "local", "installed", "missing"] as const;
 
-function RuntimeStatus({ runtimes, en }: { runtimes: LocalRuntimes | null; en: boolean }) {
+function RuntimeStatus({ runtimes, en, onStart, busy, progress, resume }: {
+  resume?: ReturnType<typeof pendingRbitnet>;
+  progress: { received: number; total: number } | null;
+  runtimes: LocalRuntimes | null;
+  en: boolean;
+  onStart: (size?: string, useSystem?: boolean, useConfigured?: boolean) => void;
+  busy: boolean;
+}) {
+  const [useModel, setUseModel] = useState(true);
+  const [useSystem, setUseSystem] = useState(resume?.useSystem ?? true);
+  const [choice, setChoice] = useState(resume?.size ?? "");
   if (!runtimes) return null;
+  const plan = runtimes.rbitnet?.auto_model;
+  const selectedSize = plan ? choice || plan.size : undefined;
+  const qwen = selectedSize === "35B-A3B";
+  const hybrid = runtimes.rbitnet?.hybrid || (qwen && useModel);
+  const remaining = selectedSize && plan?.remaining?.[selectedSize];
+  const configured = runtimes.rbitnet?.configured_model;
+  const cached = remaining === 0 || (plan?.cached && selectedSize === plan.size);
+  const gb = (bytes: number) => (bytes / 1e9).toLocaleString(en ? "en-US" : "fr-FR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   return (
     <div className="cookbook-runtime-status" role="status">
       {(["ollama", "rbitnet"] as const).map((key) => {
@@ -73,10 +95,56 @@ function RuntimeStatus({ runtimes, en }: { runtimes: LocalRuntimes | null; en: b
           >
             <span className="cookbook-runtime-dot" aria-hidden />
             {label}
-            {running ? ` · ${count}` : en ? " · off" : " · arrêté"}
+            {running && rt?.ready === false
+              ? (en ? " · server running, model unavailable" : " · serveur actif, modèle indisponible")
+              : running ? ` · ${count}` : en ? " · off" : " · arrêté"}
           </span>
         );
       })}
+      {runtimes.rbitnet?.can_start && !runtimes.rbitnet.running && (
+        <>
+        {(plan || configured) && (
+          <label>
+            <input type="checkbox" checked={useModel} disabled={busy} onChange={e => setUseModel(e.target.checked)} />
+            {en ? "Use for chat" : "Utiliser pour le chat"} · {configured ?? (qwen ? "Qwen4 35B A3B" : `Llama 3.2 ${selectedSize} Instruct`)}
+            {plan && !qwen && (plan.cuda ? " · CUDA" : " · CPU")}
+            {plan && !busy && !cached && (remaining ? ` · ${gb(remaining)} ${en ? "GB" : "Go"}` : selectedSize === "3B" ? (en ? " · 2.04 GB" : " · 2,04 Go") : (en ? " · 825 MB" : " · 825 Mo"))}
+          </label>
+        )}
+        {plan && plan.size !== "1B" && useModel && (
+          <select aria-label={en ? "Rbitnet model" : "Modèle Rbitnet"} disabled={busy}
+            value={selectedSize} onChange={e => setChoice(e.target.value)}>
+            {plan.size === "35B-A3B" && <option value="35B-A3B">Qwen4 35B A3B (auto)</option>}
+            <option value="3B">Llama 3B{plan.size === "3B" ? " (auto)" : ""}</option>
+            <option value="1B">Llama 1B</option>
+          </select>
+        )}
+        {(plan || configured) && useModel && runtimes.rbitnet.default_system && (
+          <label>
+            <input type="checkbox" checked={useSystem} disabled={busy} onChange={e => setUseSystem(e.target.checked)} />
+            {en ? "Also use for system tasks" : "Utiliser aussi pour les tâches système"}
+          </label>
+        )}
+        <button className="btn-primary" type="button" disabled={busy} onClick={() => onStart(useModel ? selectedSize : undefined, useSystem && runtimes.rbitnet?.default_system, useModel && !!configured)}>
+          {busy
+            ? (runtimes.rbitnet.cli_installed && !(plan && useModel && !cached)
+              ? (en ? "Starting Rbitnet…" : "Démarrage de Rbitnet…")
+              : (en ? "Downloading and starting Rbitnet…" : "Téléchargement et démarrage de Rbitnet…"))
+            : runtimes.rbitnet.cli_installed
+              ? (en ? "Start Rbitnet" : "Démarrer Rbitnet")
+              : (en ? "Download and start Rbitnet" : "Télécharger et démarrer Rbitnet")}
+          {runtimes.rbitnet.cuda_selected
+            ? ` (${hybrid ? (en ? "Hybrid CUDA" : "CUDA hybride") : "CUDA"}${runtimes.rbitnet.cli_installed ? "" : en ? " · 474 MB" : " · 474 Mo"})`
+            : !runtimes.rbitnet.cli_installed && " (CPU)"}
+        </button>
+        {busy && progress && progress.total > 0 && (
+          <label>
+            {en ? "Model" : "Modèle"} · {gb(progress.received)} / {gb(progress.total)} {en ? "GB" : "Go"}{" "}
+            <progress value={progress.received} max={progress.total} />
+          </label>
+        )}
+        </>
+      )}
     </div>
   );
 }
@@ -236,7 +304,7 @@ function AddRouteForm({
       {showRbitnetPull && (isHf ? routeVia === "bitnet" : true) ? (
         <label className="cookbook-add-check">
           <input type="checkbox" checked={pullRbitnet} onChange={(e) => setPullRbitnet(e.target.checked)} />
-          {en ? `Install on Rbitnet: ${rbitnetPullName}` : `Installer Rbitnet : ${rbitnetPullName}`}
+          {en ? `Install on Rbitnet: ${rbitnetPullName}` : `Installer sur Rbitnet : ${rbitnetPullName}`}
         </label>
       ) : null}
       <button
@@ -262,6 +330,8 @@ function AddRouteForm({
 }
 
 export function CookbookPanel({
+  pendingInstall,
+  onOpenChat,
   fetchEndpoint,
   locale,
   subView = "models",
@@ -305,6 +375,7 @@ export function CookbookPanel({
       ...(j.huggingface_local ?? []),
     ];
     setAllItems(sortByFitDesc(merged));
+    return j.local_runtimes;
   }, [fetchEndpoint]);
 
   useEffect(() => {
@@ -320,6 +391,72 @@ export function CookbookPanel({
   const providers = useMemo(() => uniqueProviders(allItems), [allItems]);
   const filtered = useMemo(() => sortByFitDesc(filterCookbookItems(allItems, filters)), [allItems, filters]);
 
+  const [starting, setStarting] = useState(false);
+  const [progress, setProgress] = useState<{ received: number; total: number } | null>(null);
+  useEffect(() => {
+    if (!starting) return;
+    let active = true;
+    const timer = window.setInterval(async () => {
+      try {
+        const res = await fetchEndpoint("/api/cookbook/local/rbitnet/progress");
+        if (active && res.ok) setProgress(JSON.parse(res.text));
+      } catch { /* The start request reports installation errors. */ }
+    }, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [starting, fetchEndpoint]);
+  const [chatReady, setChatReady] = useState(false);
+  const resumed = useRef(false);
+  const resume = pendingInstall && pendingInstall.profile === localRuntimes?.rbitnet?.profile_id
+    ? pendingInstall : null;
+  const startRbitnet = async (size?: string, useSystem?: boolean, useConfigured?: boolean) => {
+    setStarting(true);
+    setProgress(null);
+    setChatReady(false);
+    setRouteMsg(null);
+    setErr(null);
+    const profile = localRuntimes?.rbitnet?.profile_id;
+    const intent = size && profile ? JSON.stringify({ profile, size, useSystem }) : null;
+    if (intent) {
+      try { localStorage.setItem(PENDING_RBITNET, intent); } catch { /* Manual restart remains available. */ }
+    }
+    try {
+      const res = await fetchEndpoint("/api/cookbook/local/rbitnet/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auto_model: size }),
+      });
+      const result = JSON.parse(res.text);
+      if (!res.ok || !result.ok) throw new Error(result.error ?? `HTTP ${res.status}`);
+      const runtime = (await loadData())?.rbitnet;
+      if (size || useConfigured) {
+        const model = runtime?.models?.[0];
+        if (!runtime?.ready || !model) throw new Error(en ? "Model unavailable" : "Modèle indisponible");
+        await saveRoute({ category: "conversation", provider: "bitnet", model, role: "primary" });
+        if (useSystem) {
+          await saveRoute({ category: "system", provider: "bitnet", model, role: "primary" });
+        }
+        setRouteMsg(en ? "Rbitnet is ready for chat." : "Rbitnet est prêt pour le chat.");
+        setChatReady(true);
+        await loadData();
+      }
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (intent) {
+        try {
+          if (localStorage.getItem(PENDING_RBITNET) === intent) localStorage.removeItem(PENDING_RBITNET);
+        } catch { /* Storage may be unavailable. */ }
+      }
+      setStarting(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!resume || resumed.current || starting) return;
+    resumed.current = true;
+    void startRbitnet(resume.size, resume.useSystem && localRuntimes?.rbitnet?.default_system);
+  }, [resume, starting, localRuntimes]);
+
   const pullLocalModel = async (runtime: "ollama" | "rbitnet", model: string) => {
     const res = await fetchEndpoint("/api/cookbook/local/pull", {
       method: "POST",
@@ -331,7 +468,7 @@ export function CookbookPanel({
     return j.message ?? "";
   };
 
-  const addRouteDirect = async (opts: {
+  const saveRoute = async (opts: {
     category: string;
     provider: string;
     model: string;
@@ -344,8 +481,13 @@ export function CookbookPanel({
     });
     const j = JSON.parse(res.text) as { ok?: boolean; error?: string; message?: string };
     if (!res.ok || !j.ok) throw new Error(j.error ?? `HTTP ${res.status}`);
-    await loadData();
     return j.message ?? (en ? "Route saved." : "Route enregistrée.");
+  };
+
+  const addRouteDirect = async (opts: Parameters<typeof saveRoute>[0]) => {
+    const message = await saveRoute(opts);
+    await loadData();
+    return message;
   };
 
   const installSkillDirect = async (url: string) => {
@@ -486,7 +628,9 @@ export function CookbookPanel({
           ) : null}
         </dl>
       ) : null}
-      <RuntimeStatus runtimes={localRuntimes} en={en} />
+      {starting && resume && <p role="status">{en ? "Resuming Rbitnet installation…" : "Reprise de l’installation de Rbitnet…"}</p>}
+      <RuntimeStatus key={resume?.profile} resume={resume} runtimes={localRuntimes} en={en} onStart={startRbitnet} busy={starting} progress={progress} />
+      {chatReady && onOpenChat && <button className="btn-primary" type="button" onClick={onOpenChat}>{en ? "Open chat" : "Ouvrir le chat"}</button>}
 
       <div className="cookbook-filters" role="search">
         <label className="cookbook-filter-field">

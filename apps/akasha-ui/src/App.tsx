@@ -50,6 +50,7 @@ import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
 
 import { MonoIcon } from "./components/MonoIcon";
 import { useHashRoute } from "./hooks/useHashRoute";
+import { pendingRbitnet } from "./cookbookFilters";
 import { NAV_ITEMS } from "./navigation/types";
 
 
@@ -1799,6 +1800,15 @@ function App() {
   const [messages, setMessages] = useState<ChatMessageRow[]>([]);
   const [modelPricingLookup, setModelPricingLookup] = useState<Map<string, ModelPriceRates>>(new Map());
   const [cookbookSubView, setCookbookSubView] = useState<"models" | "recipes">("models");
+  const [pendingInstall] = useState(pendingRbitnet);
+  const openedPendingInstall = useRef(false);
+  useEffect(() => {
+    if (health?.ok && pendingInstall && !openedPendingInstall.current) {
+      openedPendingInstall.current = true;
+      setCookbookSubView("models");
+      setTab("cookbook");
+    }
+  }, [health?.ok, pendingInstall, setTab]);
   const [comparePrefill, setComparePrefill] = useState<ComparePrefill | null>(null);
 
   const enrichUsageWithPricing = useCallback(
@@ -7643,10 +7653,12 @@ function App() {
         {(tab === "cookbook" || visitedTabs.has("cookbook")) && (
           <section id="panel-cookbook" role="tabpanel" aria-labelledby="tab-cookbook" className="panel cookbook-panel-wrap" hidden={tab !== "cookbook"}>
             <CookbookPanel
+              pendingInstall={pendingInstall}
               fetchEndpoint={fetchSystemEndpoint}
               locale={locale}
               subView={cookbookSubView}
               onSubViewChange={setCookbookSubView}
+              onOpenChat={() => setTab("chat")}
               recipeHandlers={cookbookRecipeHandlers}
             />
           </section>
