@@ -62,6 +62,27 @@ export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, 
   </details>;
 }
 
+export function ResumeTask({ id, fetchEndpoint, en, onResume }: {
+  id: string; fetchEndpoint: PrivacyFetch; en: boolean; onResume?: () => void;
+}) {
+  const [state, setState] = useState<"idle" | "busy" | "done" | "failed">("idle");
+  async function resume() {
+    setState("busy");
+    try {
+      const result = await fetchEndpoint(`/api/tasks/${encodeURIComponent(id)}/resume`, { method: "POST" });
+      if (!result.ok) throw new Error();
+      setState("done");
+      onResume?.();
+    } catch { setState("failed"); }
+  }
+  return <>
+    <button type="button" className="btn-secondary" disabled={state === "busy" || state === "done"} onClick={() => void resume()}>
+      {state === "done" ? (en ? "Task resumed" : "Tâche reprise") : (en ? "Resume this task" : "Reprendre cette tâche")}
+    </button>
+    {state === "failed" && <span role="alert">{en ? "Could not resume. Check the task status." : "Reprise impossible. Vérifiez l’état de la tâche."}</span>}
+  </>;
+}
+
 export function RemotePermissions({ fetchEndpoint, locale }: { fetchEndpoint: PrivacyFetch; locale: "fr" | "en" }) {
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -85,15 +106,17 @@ export function RemotePermissions({ fetchEndpoint, locale }: { fetchEndpoint: Pr
       <p>{state.memory.encrypted_at_rest ? (en ? "Long-term memory encrypted." : "Mémoire long terme chiffrée.") : state.memory.state === "locked" ? (en ? "Memory locked: key unavailable." : "Mémoire verrouillée : clé indisponible.") : (en ? "Long-term memory is not protected yet." : "La mémoire long terme doit encore être protégée.")}</p>
       <p>{en ? "During the beta, conversations, notes and imported documents are not encrypted by Akasha. Your Windows account protects these files." : "Pendant la bêta, Akasha ne chiffre pas les conversations, notes et documents importés. Votre compte Windows protège ces fichiers."}</p>
       <h4>{en ? "Remote permissions" : "Autorisations distantes"}</h4>
-      {(state.requests ?? []).map((request) => <div className="remote-privacy-grant" key={`request:${request.scope}:${request.recipient}`}>
+      {[...(state.requests ?? [])].reverse().map((request) => <div className="remote-privacy-grant" key={`request:${request.scope}:${request.recipient}`}>
         <p>{en ? "Blocked recipient" : "Destinataire bloqué"} : {request.recipient}<br />
           {dataDescription(request.data_classes, en)}<br />
-          <small>{en ? "After approval, resume the task from Tasks." : "Après autorisation, reprenez la tâche depuis Tâches."}</small></p>
+          <small>{request.scope.slice(-8)} · {en ? "After approval, resume the task from Tasks." : "Après autorisation, reprenez la tâche depuis Tâches."}</small></p>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void decide(request, true)}>{en ? "Allow for this task" : "Autoriser pour cette tâche"}</button>
       </div>)}
       {grants.length === 0 ? <p>{en ? "No active permission." : "Aucune autorisation active."}</p> : grants.map((grant) => <div key={`${grant.scope}:${grant.recipient}`} className="remote-privacy-grant">
         <p>{grant.recipient}<br /><small>{grant.scope.startsWith("schedule:") ? (en ? "Recurring task" : "Récurrence") : (en ? "Task" : "Tâche")} · {grant.scope.split(":")[1]?.slice(-8)} · {new Date(grant.expires_at).toLocaleString(locale)}</small></p>
         <button type="button" className="btn-secondary" disabled={busy} onClick={() => void decide(grant, false)}>{en ? "Revoke" : "Révoquer"}</button>
+        {grant.scope.startsWith("task:") && grant.data_classes.includes("web_url") &&
+          <ResumeTask id={grant.scope.slice(5)} fetchEndpoint={fetchEndpoint} en={en} />}
       </div>)}
     </> : null}
     {error ? <p role="alert">{error}</p> : null}

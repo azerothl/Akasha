@@ -4,6 +4,18 @@ import { afterEach, expect, it, vi } from "vitest";
 import { RemoteConsentPicker, RemotePermissions } from "./RemotePrivacy";
 
 afterEach(cleanup);
+
+it("resumes only the original web task on explicit click", async () => {
+  const grant = { scope: "task:abc", recipient: "web:https://example.org", data_classes: ["web_url"],
+    expires_at: new Date(Date.now() + 60000).toISOString(), revoked: false };
+  const fetchEndpoint = vi.fn().mockResolvedValue({ ok: true, status: 200, text: JSON.stringify({ ...privacy, grants: [grant] }) });
+  render(<RemotePermissions fetchEndpoint={fetchEndpoint} locale="fr" />);
+  const resume = await screen.findByRole("button", { name: "Reprendre cette tâche" });
+  expect(fetchEndpoint).toHaveBeenCalledTimes(1);
+  fireEvent.click(resume);
+  await screen.findByRole("button", { name: "Tâche reprise" });
+  expect(fetchEndpoint).toHaveBeenCalledWith("/api/tasks/abc/resume", { method: "POST" });
+});
 const remote = { name: "Example", endpoint: "https://model.example/v1", recipient: "model:example", local: false, data_classes: ["message", "documents"] };
 const privacy = { services: [remote, { ...remote, recipient: "local", local: true }], search_services: [], memory: { state: "locked", encrypted_at_rest: false }, grants: [{ ...remote, scope: "task:sample", revoked: false, expires_at: "2099-01-01T00:00:00Z" }] };
 it("requires a separate unchecked choice and displays the recipient and data scope", async () => {

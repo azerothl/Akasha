@@ -3,6 +3,7 @@
 mod engine;
 mod grounding;
 mod parse;
+pub(crate) use parse::strip_html;
 mod prompts;
 mod queries;
 mod store;

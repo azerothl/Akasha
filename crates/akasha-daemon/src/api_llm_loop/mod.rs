@@ -2,6 +2,7 @@
 
 mod background_memory;
 mod chat_rounds;
+mod alternative_source;
 pub(crate) mod chat_context;
 mod run_message;
 mod studio_conversation;
