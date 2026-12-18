@@ -178,9 +178,21 @@ pub fn prepare_ollama_request(
     request: &mut crate::provider::CompletionRequest,
     model_options: &HashMap<String, ModelOption>,
 ) {
+    let caller_budget = request.max_tokens;
     let caller_thinking = request.thinking_level.clone();
     let caller_num_ctx = request.num_ctx;
     entry.apply_config_to_request(request);
+    // Respect explicit budgets on background work and short, tool-free answers.
+    // This runs for each candidate, including non-streaming fallbacks.
+    let short_answer = request.preferred_task_type.as_deref() == Some("conversation")
+        && caller_budget.is_some_and(|budget| budget <= 256)
+        && caller_thinking.as_deref() == Some("off")
+        && request.tools.as_ref().is_none_or(Vec::is_empty);
+    if short_answer || request.preferred_task_type.as_deref() == Some("system") {
+        if let Some(limit) = caller_budget {
+            request.max_tokens = Some(request.max_tokens.unwrap_or(limit).min(limit));
+        }
+    }
     let route_window = request.num_ctx;
     if let Some(t) = caller_thinking {
         request.thinking_level = Some(t);
@@ -512,6 +524,27 @@ mod tests {
         );
         assert_eq!(resolve_ollama_num_ctx("ollama", "tinyllama", &opts), None);
         assert_eq!(resolve_ollama_num_ctx("openai", "gpt-4o", &opts), None);
+    }
+
+    #[test]
+    fn background_model_budget_is_a_ceiling() {
+        let mut req = empty_request();
+        req.preferred_task_type = Some("system".into());
+        req.max_tokens = Some(256);
+        let mut entry = RouteEntry {
+            provider: "ollama".into(),
+            model: "test".into(),
+            config: Some(serde_json::json!({"max_tokens": 2048})),
+        };
+        prepare_ollama_request(&entry, &mut req, &HashMap::new());
+        assert_eq!(req.max_tokens, Some(256));
+        req.preferred_task_type = Some("conversation".into());
+        req.thinking_level = Some("off".into());
+        prepare_ollama_request(&entry, &mut req, &HashMap::new());
+        assert_eq!(req.max_tokens, Some(256));
+        entry.config = Some(serde_json::json!({"max_tokens": 64}));
+        prepare_ollama_request(&entry, &mut req, &HashMap::new());
+        assert_eq!(req.max_tokens, Some(64));
     }
 
     #[test]

@@ -208,14 +208,91 @@ pub(crate) async fn session_route_reason(
     multiple_targets(subject.trim().trim_end_matches(['.', '?', '!'])).then_some("clarify_target")
 }
 
+// Constrain local arithmetic to one unambiguous operation. Never evaluate
+// arbitrary input or silently change precision, units or formatting requests.
+fn arithmetic(message: &str) -> Option<String> {
+    static BINARY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)^(?:(?:combien (?:font|fait|vaut)|calcule|quel est le résultat de|what is|how much is|calculate)\s+)?",
+        r"(-?[0-9]{1,12})\s*([+*×x/÷−-])\s*(-?[0-9]{1,12})\s*[=?!.]?",
+        r"(?:\s*(?:donne|réponds|affiche|give|answer|reply|return)\s+(?:juste|uniquement|seulement|just|only)",
+        r"\s+(?:(?:par|avec|with)\s+)?(?:(?:le|la|the)\s+)?(?:nombre|résultat|réponse|number|result|answer)[.!]?)?$"
+    )).expect("one integer operation")
+    });
+    let c = BINARY.captures(message.trim())?;
+    let a = c[1].parse::<i128>().ok()?;
+    let b = c[3].parse::<i128>().ok()?;
+    let result = match &c[2] {
+        "+" => a + b,
+        "-" | "−" => a - b,
+        "*" | "×" | "x" | "X" => a * b,
+        "/" | "÷" if b != 0 && a % b == 0 => a / b,
+        _ => return None,
+    };
+    Some(result.to_string())
+}
+
+fn simple_question(message: &str) -> bool {
+    static GREETING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)^(?:bonjour|bonsoir|salut|coucou|hello|hi|merci(?: beaucoup)?|thank you|thanks|ça va|comment vas-tu|how are you)[ !?.]*$"
+    ).unwrap()
+    });
+    static QUESTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)^(?:quelle est la capitale (?:de |du |des |d['’])|what is the capital of |",
+        r"qui (?:a inventé|a écrit|était) |who (?:wrote|invented|was) |",
+        r"comment (?:dit-on|écrit-on) |traduis en \p{L}{2,20}\s*[: ]\s*|translate (?:into|to) \p{L}{2,20}\s*[: ]\s*|",
+        r"explique(?:-moi)? (?:simplement |en une phrase )?|explain (?:briefly )?)",
+        r"[\p{L}\p{N} '’«»()-]{2,130}[?.!]?$"
+    )).unwrap()
+    });
+    static NEEDS_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:ça|cela|celui|celle|lui|précédent|précédente|modifier|supprimer|remplacer|corriger|ouvrir|lire|écrire|fais|recommence|renommer|déplacer|ci-dessus|mémoire|note|notes|code|script|it|that|previous|repeat|again|modify|delete|edit|run)\b"
+    ).unwrap()
+    });
+    let text = message.trim();
+    GREETING.is_match(text)
+        || (QUESTION.is_match(text)
+            && !EXCLUSION.is_match(text)
+            && !CONCRETE_CONTEXT.is_match(text)
+            && !NEEDS_CONTEXT.is_match(text))
+}
+
+// Keep non-default composer instructions on the full path, even if the user's
+// last sentence looks like a standalone question.
+pub(crate) fn plain_chat(message: &str, mode: Option<&str>, request: &str) -> bool {
+    let raw = crate::api_llm_loop::chat_context::without_web_preference(message);
+    if raw == request {
+        return true;
+    }
+    if mode != Some("ask") {
+        return false;
+    }
+    [
+        crate::agent_profiles::ASK_DEFAULT,
+        crate::api::agent_role_system_prompt("ask").unwrap_or_default(),
+    ]
+    .iter()
+    .any(|prompt| {
+        raw == format!(
+            "[Composer mode: ask; prompt_bytes: {}]\n{prompt}\n\n{request}",
+            prompt.len()
+        )
+    })
+}
+
 pub(crate) fn route_reason(message: &str) -> Option<&'static str> {
     if missing_target(message).is_some() {
         Some("clarify_target")
+    } else if arithmetic(message).is_some() {
+        Some("local_arithmetic")
     } else if DISCOUNT.is_match(message) {
         Some("local_discount_calculation")
     } else if CONCEPT_QUESTION.is_match(message.trim()) && !CONCRETE_CONTEXT.is_match(message) {
         Some("general_explanation")
-    } else if AUTONOMOUS.is_match(message.trim()) && !EXCLUSION.is_match(message) {
+    } else if simple_question(message) || (AUTONOMOUS.is_match(message.trim()) && !EXCLUSION.is_match(message)) {
         Some("autonomous_conversation")
     } else {
         None
@@ -253,6 +330,9 @@ fn local_answer(message: &str) -> Option<(String, bool)> {
     }
     if let Some((_, question)) = singular_action(crate::api_llm_loop::chat_context::without_web_preference(message)) {
         return Some((question.to_owned(), false));
+    }
+    if let Some(value) = arithmetic(message) {
+        return Some((value,true));
     }
     let captures = DISCOUNT.captures(message)?;
     let Some(discount) = captures
@@ -315,6 +395,7 @@ fn stream_delta(bus: &EventBus, path: &Path, task_id: Uuid, delta: &str, text: &
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     bus: &EventBus,
     router: &LLMRouter,
@@ -323,18 +404,34 @@ pub(crate) async fn run(
     message: &str,
     session_id: &str,
     memory: Option<&ShortTermStore>,
+    usage_store: Option<&crate::api::TaskUsageStore>,
 ) {
     if !crate::document_import::active(path, task_id) {
         return;
     }
-    let message = crate::consumer_workflow::user_text(message);
-    let local = local_answer(message);
+    let original = message;
+    let message = crate::consumer_workflow::user_text(original);
+    let question = crate::api_llm_loop::chat_context::without_web_preference(message);
+    let data = path.parent().unwrap_or(path);
+    // A user-selected model can still be evaluated on simple calculations.
+    // Deterministic clarification and write guards always take precedence.
+    let local = local_answer(question).filter(|_| {
+        arithmetic(question).is_none() || crate::usage_models::selection(data, "quick").is_none()
+    });
     let verified = local.as_ref().is_some_and(|(_, verified)| *verified);
     let mut model_turns = 0;
+    // Local answers consume no model budget. Check before even probing a route.
+    let budget_error = match (local.is_none(), usage_store) {
+        (true, Some(store)) => store.session_budget_error(session_id).await,
+        _ => None,
+    };
     let result = if let Some((answer, _)) = local {
         stream_delta(bus, path, task_id, &answer, &answer);
         Ok(answer)
+    } else if let Some(reason) = budget_error {
+        Err(reason.to_owned())
     } else {
+        let plan = crate::usage_routing::plan(router,data,"quick","conversation").await;
         let turns = match memory {
             Some(memory) => memory.get_turns(session_id).await,
             None => Vec::new(),
@@ -344,7 +441,7 @@ pub(crate) async fn run(
             require_tool: false,
             conversation: (!history.is_empty()).then(|| vec![ConversationMessage::context_data(history)]),
             tools: None,
-            prompt: message.into(),
+            prompt: original.into(),
             max_tokens: Some(256),
             temperature: None,
             top_p: None,
@@ -356,7 +453,11 @@ pub(crate) async fn run(
             num_gpu: None,
             thinking_level: Some("off".into()),
             preferred_task_type: Some("conversation".into()),
-            system_prompt: None,
+            system_prompt: Some(concat!(
+                "Answer the request directly in the user's language. For a simple fact, give only ",
+                "the requested fact. Keep explanations brief, omit speculation and unrelated details. ",
+                "Follow any specific language or format requested by the user."
+            ).into()),
             image_data_urls: None,
         };
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -383,22 +484,27 @@ pub(crate) async fn run(
             let _ = store.insert_event(
                 task_id,
                 "llm_call_started",
-                Some(&json!({"route":"short_answer","round":1})),
+                Some(&json!({"route":"short_answer","round":1,"usage":plan.usage,
+                    "manual":plan.manual,"model":plan.preference.as_ref().map(|r|&r.model)})),
                 &Utc::now().to_rfc3339(),
             );
         }
-        let route = request.preferred_task_type.as_deref()
-            .and_then(|task_type| router.primary_route_for_task_type(task_type));
+        let route = plan.target().or_else(||router.primary_route_for_task_type("conversation"));
         let startup = crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await;
         let completion = tokio::time::timeout(
             Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup),
-            router.complete_stream_with_startup(&request, tx, startup),
+            router.complete_stream_for_usage(&request, tx, startup, None, plan.preference.as_ref()),
         );
         tokio::pin!(completion);
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         let response = loop {
             tokio::select! {
                 result = &mut completion => {
+                    // A completed call is billable even if the answer is unusable
+                    // or cancellation arrived while the provider was finishing.
+                    if let (Some(store), Ok(Ok((reply, _)))) = (usage_store, &result) {
+                        store.record_completion(task_id, session_id, reply).await;
+                    }
                     if !crate::document_import::active(path, task_id) { return; }
                     drain();
                     break result;
@@ -410,16 +516,22 @@ pub(crate) async fn run(
             }
         };
         if let Ok(store) = TaskStore::open(path) {
-            let performance = response.as_ref().ok().and_then(|result| result.as_ref().ok())
-                .map(akasha_llm::CompletionResponse::performance);
+            let finished = response.as_ref().ok().and_then(|result| result.as_ref().ok()).map(|r|&r.0);
+            let performance = finished.map(akasha_llm::CompletionResponse::performance);
+            let usage = finished.and_then(|r| r.usage.as_ref());
             let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({
                 "route": "short_answer", "round": 1, "success": performance.is_some(),
+                "model_used": finished.map(|r|&r.model_used), "provider_used":finished.map(|r|&r.provider_used),
+                "prompt_tokens": usage.map(|u| u.prompt_tokens),
+                "completion_tokens": usage.map(|u| u.completion_tokens),
+                "cost_usd": finished.and_then(|r| r.cost_usd),
+                "latency_ms": finished.and_then(|r| r.total_duration_ns).map(|t| t / 1_000_000),
                 "wall_ms": call_started.elapsed().as_millis() as u64,
                 "first_visible_text_ms": first_visible_text_ms, "performance": performance,
             })), &Utc::now().to_rfc3339());
         }
         match response {
-            Ok(Ok(response)) => {
+            Ok(Ok((response, _))) => {
                 let answer =
                     crate::api_tool_parser::strip_redacted_reasoning_blocks(&response.text);
                 let answer = answer.trim();
@@ -440,6 +552,11 @@ pub(crate) async fn run(
             Err(_) => Err("Le délai de réponse du modèle est dépassé.".into()),
         }
     };
+    let failure_reason = if budget_error.is_some() {
+        "budget_exhausted"
+    } else {
+        "generation_failed"
+    };
     let (status, outcome) = match result {
         Ok(response) => (
             TaskStatus::Completed,
@@ -447,7 +564,7 @@ pub(crate) async fn run(
         ),
         Err(error) => (
             TaskStatus::Failed,
-            json!({"response":error,"reason":error,"result":"failed","termination_reason":"generation_failed","acceptance_verified":false,"model_turns":model_turns}),
+            json!({"response":error,"reason":error,"result":"failed","termination_reason":failure_reason,"acceptance_verified":false,"model_turns":model_turns}),
         ),
     };
     let finalized =
@@ -472,18 +589,67 @@ pub(crate) async fn run(
         TaskStatus::Failed => EventType::TaskFailed,
         _ => return,
     };
-    let _ = bus.send(
-        EventEnvelope::new(
-            event,
-            Some(json!({"task_id":task_id,"response":outcome["response"],"outcome":outcome})),
-        )
-        .with_correlation(task_id),
-    );
+    let mut payload = json!({"task_id":task_id,"response":outcome["response"],"outcome":outcome});
+    if let Some(store) = usage_store {
+        if let Some(usage) = store.get_last_turn(task_id).await {
+            payload["model_used"] = json!(store.get_last_model(task_id).await);
+            payload["prompt_tokens"] = json!(usage.prompt_tokens);
+            payload["completion_tokens"] = json!(usage.completion_tokens);
+            payload["cost_usd"] = json!(usage.cost_usd);
+            payload["latency_ms"] = json!(usage.latency_ms);
+        }
+    }
+    let _ = bus.send(EventEnvelope::new(event, Some(payload)).with_correlation(task_id));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_turns_allow_standard_ask_but_preserve_custom_instructions() {
+        let prompt = crate::agent_profiles::ASK_DEFAULT;
+        let q = "Combien font 17 + 8 ? Donne uniquement le nombre.";
+        let wrapped = format!(
+            "[Composer mode: ask; prompt_bytes: {}]\n{prompt}\n\n{q}",
+            prompt.len()
+        );
+        assert!(plain_chat(&wrapped, Some("ask"), q));
+        assert!(!plain_chat(
+            &wrapped.replace(prompt, "Answer in hex"),
+            Some("ask"),
+            q
+        ));
+        assert_eq!(route_reason(q), Some("local_arithmetic"));
+        assert_eq!(local_answer(q), Some(("25".into(), true)));
+        for (msg, n) in [
+            ("101 - 207 ?", "-106"),
+            ("12 × 15", "180"),
+            ("What is 66 / 3?", "22"),
+        ] {
+            assert_eq!(arithmetic(msg).as_deref(), Some(n));
+        }
+        for msg in [
+            "Calcule 4 / 0",
+            "4 / 3",
+            "1 + 2 * 3",
+            "5 + 2 puis lis le fichier",
+            "Lis ma note",
+            "Explique mon dossier",
+            "Explique ce que tu as lu",
+            "Traduis en anglais le fichier",
+        ] {
+            assert_eq!(route_reason(msg), None, "{msg}");
+        }
+        for msg in [
+            "Bonjour !",
+            "Quelle est la capitale du Japon ?",
+            "Explique le cycle de l’eau",
+            "Traduis en anglais : Bonjour",
+        ] {
+            assert_eq!(route_reason(msg), Some("autonomous_conversation"), "{msg}");
+        }
+    }
 
     #[test]
     fn ambiguous_mutation_requires_a_target_before_planning() {

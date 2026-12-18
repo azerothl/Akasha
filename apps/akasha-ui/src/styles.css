@@ -2597,6 +2597,10 @@ pre,
   font-size: 1rem;
   margin: 0;
 }
+.settings-panel-header .settings-tabs {
+  flex-wrap: wrap;
+  min-width: 0;
+}
 .settings-tabs {
   display: flex;
   gap: 0.25rem;

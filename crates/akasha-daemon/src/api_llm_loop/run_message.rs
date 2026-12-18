@@ -623,6 +623,76 @@ mod duplicate_read_loop_tests {
     }
 }
 
+// The ordinary conversation loop and the short-answer worker share one ledger
+// and the same session ceilings, including when a fallback answers the request.
+fn session_limit_error(
+    (tokens, cost): (u64, f64),
+    max_tokens: Option<u64>,
+    max_cost: Option<f64>,
+) -> Option<&'static str> {
+    if max_cost.is_some_and(|max| max > 0.0 && cost >= max) {
+        Some("Budget dépassé pour cette session (AKASHA_MAX_COST_PER_SESSION_USD). Démarrez une nouvelle session ou augmentez le plafond.")
+    } else if max_tokens.is_some_and(|max| max > 0 && tokens >= max) {
+        Some("Quota de tokens dépassé pour cette session (AKASHA_MAX_TOKENS_PER_SESSION). Démarrez une nouvelle session ou augmentez le plafond.")
+    } else {
+        None
+    }
+}
+
+impl TaskUsageStore {
+    pub(crate) async fn session_budget_error(&self, session_id: &str) -> Option<&'static str> {
+        session_limit_error(
+            self.get_session(session_id).await?,
+            std::env::var("AKASHA_MAX_TOKENS_PER_SESSION").ok().and_then(|s| s.parse().ok()),
+            std::env::var("AKASHA_MAX_COST_PER_SESSION_USD").ok().and_then(|s| s.parse().ok()),
+        )
+    }
+
+    pub(crate) async fn record_completion(
+        &self,
+        task_id: Uuid,
+        session_id: &str,
+        response: &akasha_llm::CompletionResponse,
+    ) {
+        self.add(
+            task_id,
+            session_id,
+            response.usage.as_ref().map_or(0, |u| u.prompt_tokens),
+            response.usage.as_ref().map_or(0, |u| u.completion_tokens),
+            response.cost_usd.unwrap_or(0.0),
+            response.total_duration_ns.unwrap_or(0) / 1_000_000,
+            Some(response.model_used.as_str()),
+        ).await;
+    }
+}
+
+#[cfg(test)]
+mod session_budget_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn quick_and_regular_turns_share_limits_and_charge_the_actual_model() {
+        let ledger = TaskUsageStore::new();
+        let completion: akasha_llm::CompletionResponse = serde_json::from_value(serde_json::json!({
+            "text":"answer", "model_used":"fallback", "cost_usd":0.25, "total_duration_ns":3_500_000,
+            "usage":{"prompt_tokens":12, "completion_tokens":8}
+        })).unwrap();
+        let id = Uuid::new_v4();
+        ledger.record_completion(id, "chat", &completion).await;
+        assert_eq!(ledger.get_task(id).await, Some((20, 0.25)));
+        assert_eq!(ledger.get_last_model(id).await.as_deref(), Some("fallback"));
+        assert_eq!(ledger.get_last_turn(id).await.unwrap().latency_ms, 3);
+        assert_eq!(ledger.get_session("other").await, None);
+        let before = ledger.get_session("chat").await.unwrap();
+        assert!(session_limit_error(before, Some(40), Some(0.5)).is_none());
+        ledger.record_completion(Uuid::new_v4(), "chat", &completion).await;
+        let after = ledger.get_session("chat").await.unwrap();
+        assert!(session_limit_error(after, Some(40), None).unwrap().contains("TOKENS"));
+        assert!(session_limit_error(after, None, Some(0.5)).unwrap().contains("COST"));
+        assert!(session_limit_error(after, Some(0), Some(0.0)).is_none());
+    }
+}
+
 /// Run LLM completion for a user message, with short-term + long-term memory (and compaction), optional tool-use loop. Push reply as progress, mark task completed.
 /// image_data_urls: optional list of data URLs (data:image/...;base64,...) for vision-capable models.
 /// preferred_task_type_override: when set (e.g. system selector task_type), overrides routing/reminders vs. assigned_agent alone.
@@ -690,7 +760,7 @@ pub(crate) async fn run_message_via_llm(
         serde_json::json!({"dispatch_ms": dispatch_ms, "queued_ms": queued_ms}));
     if crate::short_answer::selected(&store_path, task_id) {
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
-            short_term.as_deref().filter(|_| !incognito)).await;
+            short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref()).await;
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }
@@ -1029,6 +1099,30 @@ pub(crate) async fn run_message_via_llm(
         } else {
             assigned_agent.as_str()
         };
+    // When main_agent prepends a guardrail block on selector timeout, extract the real user message.
+    // Format: "[Guardrail: …]\n\n<actual message>"
+    const GUARDRAIL_MARKER: &str = "[Guardrail:";
+    const GUARDRAIL_END: &str = "]\n\n";
+    let (guardrail_reminder_block, clean_message): (String, &str) =
+        if message.starts_with(GUARDRAIL_MARKER) {
+            if let Some(end) = message.find(GUARDRAIL_END) {
+                let block = format!("{}\n\n", &message[..end + 1]);
+                let actual = message[end + GUARDRAIL_END.len()..].trim_start();
+                (block, actual)
+            } else {
+                (String::new(), message.as_str())
+            }
+        } else {
+            (String::new(), message.as_str())
+        };
+    // Whether this is an orchestrated subtask message (starts with "[Task]\n").
+    // These messages must not pollute session goals, short-term history, or trigger full
+    // memory context — they are internal planner artefacts, not real user messages.
+    let input = super::chat_context::split_input(clean_message, !code_studio_disk_task && !is_subagent);
+    let user_request = input.request;
+    let clean_message = input.prompt.as_ref();
+    let is_orchestrated_task_msg = user_request.starts_with("[Task]\n");
+
     let router_task_type_early = if code_studio_disk_task && llm_router.primary_route_for_task_type("studio").is_some() {
         "studio".to_string()
     } else if preferred_task_type_override.as_deref()
@@ -1041,9 +1135,23 @@ pub(crate) async fn run_message_via_llm(
             .clone()
             .unwrap_or_else(|| llm_router.resolve_task_type_for_agent(&assigned_agent))
     };
-    if let Some((provider, model)) =
-        llm_router.primary_route_for_task_type(&router_task_type_early)
+    let usage = crate::usage_routing::classify(
+        &assigned_agent, &router_task_type_early, user_request, input.source.is_some(), code_studio_disk_task,
+    );
+    // A project delegation is still Studio work. Keep its explicit task picker
+    // first and its Studio preference next, without rerouting internal workers.
+    let usage_plan = if selected_model_route.is_none()
+        && (code_studio_disk_task || (!is_subagent && !is_orchestrated_task_msg))
+        && image_data_urls.as_ref().is_none_or(Vec::is_empty)
+        && role_agent_for_system_prompt != "image_generation"
     {
+        Some(crate::usage_routing::plan(&llm_router, data_dir_for_studio_flags, usage, &router_task_type_early).await)
+    } else { None };
+    let usage_preference = usage_plan.as_ref().and_then(|plan| plan.preference.clone());
+    let planned_primary = selected_model_route.as_ref().or(usage_preference.as_ref())
+        .map(|r| (r.provider.clone(), r.model.clone()))
+        .or_else(|| llm_router.primary_route_for_task_type(&router_task_type_early));
+    if let Some((provider, model)) = planned_primary.as_ref() {
         insert_task_tracking_event(
             store_path.as_path(),
             task_id,
@@ -1053,12 +1161,13 @@ pub(crate) async fn run_message_via_llm(
                 "provider": provider,
                 "model": model,
                 "phase": "pre_context",
+                "usage": usage_plan.as_ref().map(|plan| plan.usage),
+                "manual": usage_plan.as_ref().is_some_and(|plan| plan.manual),
             }),
         );
     }
-    let embedded_primary_route = llm_router
-        .primary_route_for_task_type(&router_task_type_early)
-        .map(|(p, m)| should_use_compact_local_prompt(&p, &m))
+    let embedded_primary_route = planned_primary.as_ref()
+        .map(|(p, m)| should_use_compact_local_prompt(p, m))
         .unwrap_or(false);
     if let Some(ref sq) = steering_queue {
         sq.register_active(task_id, session_id.clone(), !is_subagent)
@@ -1088,30 +1197,6 @@ pub(crate) async fn run_message_via_llm(
             Err(_) => tracing::warn!(task_id = %tid, "studio task snapshot timed out"),
         }
     }
-    // When main_agent prepends a guardrail block on selector timeout, extract the real user message.
-    // Format: "[Guardrail: …]\n\n<actual message>"
-    const GUARDRAIL_MARKER: &str = "[Guardrail:";
-    const GUARDRAIL_END: &str = "]\n\n";
-    let (guardrail_reminder_block, clean_message): (String, &str) =
-        if message.starts_with(GUARDRAIL_MARKER) {
-            if let Some(end) = message.find(GUARDRAIL_END) {
-                let block = format!("{}\n\n", &message[..end + 1]);
-                let actual = message[end + GUARDRAIL_END.len()..].trim_start();
-                (block, actual)
-            } else {
-                (String::new(), message.as_str())
-            }
-        } else {
-            (String::new(), message.as_str())
-        };
-    // Whether this is an orchestrated subtask message (starts with "[Task]\n").
-    // These messages must not pollute session goals, short-term history, or trigger full
-    // memory context — they are internal planner artefacts, not real user messages.
-    let input = super::chat_context::split_input(clean_message, !code_studio_disk_task && !is_subagent);
-    let user_request = input.request;
-    let clean_message = input.prompt.as_ref();
-    let is_orchestrated_task_msg = user_request.starts_with("[Task]\n");
-
     // Anchor the CLEAN user goal (without guardrail prefix) in session state at task start.
     // Skip for orchestrated task messages — their [Task]\nObjective text is not a user goal.
     if !is_subagent && !is_orchestrated_task_msg && !user_request.trim().is_empty() {
@@ -1293,8 +1378,7 @@ pub(crate) async fn run_message_via_llm(
     };
     // Compact prompt ≠ tiny completion budget. Ollama mid-size (e.g. qwen3.5:9b) with
     // thinking enabled can burn 512 tokens on reasoning and return an empty `response`.
-    let compact_is_embedded_provider = llm_router
-        .primary_route_for_task_type(&router_task_type_early)
+    let compact_is_embedded_provider = planned_primary.as_ref()
         .map(|(p, _)| p == "akasha_embedded" || p == "akasha_core")
         .unwrap_or(false);
     if embedded_compact {
@@ -1677,6 +1761,12 @@ pub(crate) async fn run_message_via_llm(
             - Fichiers : respecter les règles Code Studio du préfixe message (pas de prose dans le source ; pas de barres markdown ``` autour du contenu write_file).\n\
             - Corrections : quand tu corriges du code, le résultat doit passer par les outils sur le dépôt ; ne pas renvoyer l’utilisateur vers un copier-coller manuel comme action principale sans avoir tenté (et documenté) les outils.\n\n",
         );
+    } else if embedded_compact && usage == "creative_writing" {
+        // Small completion models may copy a final checklist verbatim.
+        system_prompt.push_str(
+            "\n\nWrite the requested text directly, in the requested language, length and format. \
+             Use the user's language by default.\n\n",
+        );
     } else if embedded_compact {
         system_prompt.push_str(
             "\n\n[Response]\n\
@@ -2002,18 +2092,7 @@ pub(crate) async fn run_message_via_llm(
             "To fetch more symbols or files from the index, call: workspace_graph_search <keywords> [--workspace <id>]\n\n",
         );
     }
-    let router_task_type_for_compact = if preferred_task_type_override.as_deref()
-        == Some("image_generation")
-        || assigned_agent == "image_generation"
-    {
-        llm_router.resolve_task_type_for_agent("conversation")
-    } else {
-        preferred_task_type_override
-            .clone()
-            .unwrap_or_else(|| llm_router.resolve_task_type_for_agent(&assigned_agent))
-    };
-    let (tok_prov, tok_model) = llm_router
-        .primary_route_for_task_type(&router_task_type_for_compact)
+    let (tok_prov, tok_model) = planned_primary.clone()
         .unwrap_or_else(|| ("default".to_string(), "default".to_string()));
     if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
         if memory_profile.compact_before_prompt {
@@ -2685,27 +2764,10 @@ pub(crate) async fn run_message_via_llm(
             }
             // Quota: stop task if session cost or tokens exceed configured limits (Phase 2.3).
             if let Some(ref store) = task_usage_store {
-                let (session_tokens, session_cost) =
-                    store.get_session(&session_id).await.unwrap_or((0, 0.0));
-                if let Some(max_cost) = std::env::var("AKASHA_MAX_COST_PER_SESSION_USD")
-                    .ok()
-                    .and_then(|s| s.parse::<f64>().ok())
-                {
-                    if max_cost > 0.0 && session_cost >= max_cost {
-                        run_outcome.termination = TerminationReason::BudgetExhausted;
-                        reply_text = "Budget dépassé pour cette session (AKASHA_MAX_COST_PER_SESSION_USD). Démarrez une nouvelle session ou augmentez le plafond.".to_string();
-                        break 'tool_rounds;
-                    }
-                }
-                if let Some(max_tokens) = std::env::var("AKASHA_MAX_TOKENS_PER_SESSION")
-                    .ok()
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    if max_tokens > 0 && session_tokens >= max_tokens {
-                        run_outcome.termination = TerminationReason::BudgetExhausted;
-                        reply_text = "Quota de tokens dépassé pour cette session (AKASHA_MAX_TOKENS_PER_SESSION). Démarrez une nouvelle session ou augmentez le plafond.".to_string();
-                        break 'tool_rounds;
-                    }
+                if let Some(reason) = store.session_budget_error(&session_id).await {
+                    run_outcome.termination = TerminationReason::BudgetExhausted;
+                    reply_text = reason.to_owned();
+                    break 'tool_rounds;
                 }
             }
             // `task_types.image_generation` in llm_router.yaml configures the *pixel backend* for the
@@ -2996,6 +3058,7 @@ pub(crate) async fn run_message_via_llm(
             let mut first_visible_text_ms = None;
             let planned_route = selected_model_route.as_ref()
                 .or(recovered_model_route.as_ref())
+                .or(usage_preference.as_ref())
                 .map(|route|(route.provider.clone(),route.model.clone()))
                 .or_else(||request.preferred_task_type.as_deref().and_then(|tt|llm_router.primary_route_for_task_type(tt)));
             let startup = if code_studio_disk_task || selected_model_route.is_some() {
@@ -3008,6 +3071,8 @@ pub(crate) async fn run_message_via_llm(
                 &store_path, task_id, "llm_call_started",
                 serde_json::json!({
                     "round": round + 1, "task_type": request.preferred_task_type,
+                    "usage": usage_plan.as_ref().map(|plan| plan.usage),
+                    "manual": usage_plan.as_ref().is_some_and(|plan| plan.manual),
                     "system_bytes": request.system_prompt.as_deref().map_or(0, str::len),
                     "prompt_bytes": request.prompt.len(),
                     "history_bytes": request.conversation.iter().flatten().map(|m| m.content.len()).sum::<usize>(),
@@ -3048,6 +3113,7 @@ pub(crate) async fn run_message_via_llm(
                 .ok();
             let router = llm_router.clone();
             let selected_route = selected_model_route.clone();
+            let preference = usage_preference.clone();
             let recovered_route = recovered_model_route.clone();
             let turn_budget = std::time::Duration::from_secs(goal_tracker.as_ref().map(|goal|llm_timeout_secs.min(goal.goal.max_seconds.saturating_sub(goal.state.elapsed_ms/1000).max(1))).unwrap_or(llm_timeout_secs)).saturating_add(startup);
             let attempt_state = std::sync::Arc::new(std::sync::Mutex::new((serde_json::Value::Null, std::time::Instant::now())));
@@ -3069,9 +3135,9 @@ pub(crate) async fn run_message_via_llm(
             let privacy_scope = crate::privacy::task_scope(&store_path,task_id);
             let mut stream_join = tokio::spawn(akasha_core::privacy::scoped(privacy_scope, async move {
                 if code_studio_disk_task {
-                    router.complete_stream_bounded(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer).await.map(|response| (response, false))
+                    router.complete_stream_bounded_for_usage(&request,selected_route.as_ref(),recovered_route.as_ref(),stream_tx,turn_budget.saturating_sub(std::time::Duration::from_millis(100)),observer,preference.as_ref()).await.map(|response| (response, false))
                 } else if let Some(route) = selected_route { router.complete_stream_for_entry(&request, &route, stream_tx).await.map(|response| (response, false)) }
-                else { router.complete_stream_with_candle_prompt(&request, stream_tx, startup, candle_prompt).await }
+                else { router.complete_stream_for_usage(&request, stream_tx, startup, candle_prompt, preference.as_ref()).await }
             }));
             let mut accumulated = String::new();
             let mut visible_stream_bytes = 0usize;
@@ -3301,29 +3367,7 @@ pub(crate) async fn run_message_via_llm(
                             }),
                         );
                         if let Some(ref store) = task_usage_store {
-                            let prompt_tokens =
-                                resp.usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
-                            let completion_tokens = resp
-                                .usage
-                                .as_ref()
-                                .map(|u| u.completion_tokens)
-                                .unwrap_or(0);
-                            let cost = resp.cost_usd.unwrap_or(0.0);
-                            let latency_ms = resp
-                                .total_duration_ns
-                                .map(|ns| ns / 1_000_000)
-                                .unwrap_or(0);
-                            store
-                                .add(
-                                    task_id,
-                                    &session_id,
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    cost,
-                                    latency_ms,
-                                    Some(resp.model_used.as_str()),
-                                )
-                                .await;
+                            store.record_completion(task_id, &session_id, &resp).await;
                         }
                         resp.text.trim().to_string()
                     }
@@ -6465,7 +6509,9 @@ pub(crate) async fn run_message_via_llm(
     }
 
     // Extract and promote personal facts to long-term memory (spec 06: nom, préférences, décisions).
-    if !run_outcome.failed() && !incognito && !is_small_talk_fast_lane && !crate::session_fact::is_session_scoped(user_request) {
+    if !run_outcome.failed() && !incognito && !is_small_talk_fast_lane
+        && !is_subagent && !is_orchestrated_task_msg && !crate::session_fact::is_session_scoped(user_request)
+    {
         if let Some(ref long_term) = long_term_client {
             // Heuristic: capture obvious name/intro from user message. Promote these *immediately* so they appear in Memory tab right away.
             // Case-insensitive matching on lowercased text, but extract from original message to preserve casing.
@@ -6543,7 +6589,8 @@ pub(crate) async fn run_message_via_llm(
                 }
             }
 
-            // Then spawn LLM extraction for projects, interests, important info, personal facts, and agent profile (async).
+            // Keep the immediate name capture above independent of optional LLM work.
+            let activity = bus.subscribe();
             let msg = user_request.to_owned();
             let capture_session = session_id.clone();
             let reply = reply_text.clone();
@@ -6556,6 +6603,9 @@ pub(crate) async fn run_message_via_llm(
             let agent_profile_cache_for_extract = agent_profile_cache.clone();
             let extraction_scope = akasha_core::privacy::current();
             tokio::spawn(akasha_core::privacy::scoped_optional(extraction_scope, async move {
+                if !super::background_memory::useful(&msg, is_session_recall) {
+                    return;
+                }
                 let _permit = match sem.try_acquire() {
                     Ok(p) => p,
                     Err(_) => {
@@ -6587,14 +6637,13 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
             );
                 let extract_max_tokens = std::env::var("AKASHA_SYSTEM_TASK_MAX_TOKENS")
                     .ok()
-                    .and_then(|s| s.parse::<u32>().ok())
-                    .unwrap_or(2048);
+                    .and_then(|s| s.parse::<u32>().ok());
                 let req = CompletionRequest {
                     require_tool: false,
                     conversation: None,
                     tools: None,
                     prompt: extract_prompt,
-                    max_tokens: Some(extract_max_tokens),
+                    max_tokens: Some(super::background_memory::token_budget(extract_max_tokens)),
                     temperature: Some(0.1),
                     preferred_task_type: Some("system".to_string()),
                     system_prompt: None,
@@ -6606,12 +6655,12 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                     repeat_penalty: None,
                     num_ctx: None,
                     num_gpu: None,
-                    thinking_level: None,
+                    thinking_level: Some("off".into()),
                 };
                 let mut to_promote: Vec<(String, String)> = Vec::new();
                 let mut agent_updates: Vec<(String, String)> = Vec::new();
-                if let Ok(Ok(resp)) =
-                    tokio::time::timeout(std::time::Duration::from_secs(30), router.complete(&req))
+                if let Some(Ok(resp)) =
+                    super::background_memory::when_idle(activity, task_id, router.complete(&req))
                         .await
                 {
                     for line in resp.text.lines() {

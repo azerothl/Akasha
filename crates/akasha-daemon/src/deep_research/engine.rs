@@ -1702,7 +1702,11 @@ async fn llm_complete(
         num_gpu: None,
         thinking_level: None,
     };
-    ctx.llm_router.complete(&req).await.ok().map(|r| r.text)
+    let plan = if task_type == "research" {
+        Some(crate::usage_routing::plan(&ctx.llm_router, &ctx.data_dir, "research", task_type).await)
+    } else { None };
+    ctx.llm_router.complete_for_usage(&req, None, plan.as_ref().and_then(|p| p.preference.as_ref()))
+        .await.ok().map(|r| r.text)
 }
 
 // --- Store helpers for branches / sub-agents ---

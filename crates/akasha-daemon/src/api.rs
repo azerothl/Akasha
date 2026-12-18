@@ -1689,107 +1689,31 @@ pub(crate) fn classify_small_talk_message(message: &str) -> Option<SmallTalkInte
         .replace(['!', '?', '.', ',', ';', ':'], " ");
     let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
 
-    // Reject messages that mingle small-talk with "real request" keywords
-    let real_request_keywords = [
-        "peux tu",
-        "peux-tu",
-        "peut tu",
-        "peut-tu",
-        "pouvez vous",
-        "pouvez-vous",
-        "tu peux",
-        "peux me",
-        "peux nous",
-        "could you",
-        "can you",
-        "would you",
-        "can you help",
-        "can you tell",
-        "me rappeler",
-        "me rappelle",
-        "help me",
-        "show me",
-        "tell me",
-        "lire",
-        "read",
-        "fichier",
-        "file",
-        "faire",
-        "do",
-        "créer",
-        "create",
-        "écrire",
-        "write",
-        "générer",
-        "generate",
-        "projet",
-        "project",
-        "avait",
-        "avaient",
-        "avez",
-        "have",
-        "has",
-        "fait",
-        "done",
-        "hier",
-        "yesterday",
-        "dernier",
-        "last",
-    ];
-    for keyword in real_request_keywords {
-        if collapsed.contains(keyword) {
-            return None;
-        }
-    }
-
-    let has_french = [
-        "salut",
-        "bonjour",
-        "bonsoir",
-        "coucou",
-        "ca va",
-        "ça va",
-        "comment ca va",
-        "comment ça va",
-    ]
-    .iter()
-    .any(|k| collapsed.contains(k));
-    let has_english = [
-        "hello",
-        "hi",
-        "hey",
-        "good morning",
-        "good evening",
-        "how are you",
-        "hows it going",
-        "how's it going",
-    ]
-    .iter()
-    .any(|k| collapsed.contains(k));
-    let asks_status = [
-        "ca va",
-        "ça va",
-        "comment ca va",
-        "comment ça va",
-        "how are you",
-        "hows it going",
-        "how's it going",
-    ]
-    .iter()
-    .any(|k| collapsed.contains(k));
-    if has_french {
-        Some(SmallTalkIntent {
-            language: SmallTalkLanguage::French,
-            asks_status,
-        })
-    } else if has_english {
-        Some(SmallTalkIntent {
-            language: SmallTalkLanguage::English,
-            asks_status,
-        })
+    // Only whole greetings can replace a generated answer. Substrings such
+    // as "hi" in "bibliographique" must never trigger the greeting repair.
+    static GREETING: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:akasha )?(?:(?P<fr>salut|bonjour|bonsoir|coucou)\b|",
+            r"(?P<en>hello|hi|hey|good morning|good evening)\b)?",
+            r"(?: ?(?:akasha|there)\b)? ?",
+            r"(?:(?P<fr_status>(?:comment )?[cç]a va(?: bien)?|comment vas-tu)|",
+            r"(?P<en_status>how are you|how'?s it going))?",
+            r"(?: ?\b(?:akasha|merci|thanks))?$"
+        )).expect("greeting grammar")
+    });
+    let text = collapsed.trim_matches(|c: char| !c.is_alphanumeric());
+    let captures = GREETING.captures(text)?;
+    let language = if captures.name("fr").is_some() || captures.name("fr_status").is_some() {
+        SmallTalkLanguage::French
+    } else if captures.name("en").is_some() || captures.name("en_status").is_some() {
+        SmallTalkLanguage::English
     } else {
-        None
-    }
+        return None;
+    };
+    Some(SmallTalkIntent {
+        language,
+        asks_status: captures.name("fr_status").is_some() || captures.name("en_status").is_some(),
+    })
 }
 
 pub(crate) fn small_talk_fast_lane(message: &str) -> Option<SmallTalkIntent> {
@@ -5639,6 +5563,23 @@ mod tests {
 
         // But "salut, ça va ?" should still pass
         assert!(classify_small_talk_message("salut, ça va ?").is_some());
+    }
+
+    #[test]
+    fn small_talk_repair_requires_a_standalone_greeting() {
+        for request in [
+            "Sans accès Internet et sans utiliser d’outil, propose une stratégie de recherche bibliographique sur le volcanisme en une phrase.",
+            "Explique la géographie de la Chine.",
+            "Bonjour, quelle est la capitale du Japon ?",
+            "Translate hi into French",
+            "Which option is best?",
+        ] {
+            assert!(classify_small_talk_message(request).is_none(), "{request}");
+        }
+        let english = classify_small_talk_message("Hi Akasha, how are you? 👋").unwrap();
+        assert_eq!(english.language, SmallTalkLanguage::English);
+        assert!(english.asks_status);
+        assert!(classify_small_talk_message("Coucou Akasha !").is_some());
     }
 
     #[test]

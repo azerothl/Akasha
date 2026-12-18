@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) const ASK_DEFAULT: &str = "You are in Ask mode. Answer questions using read-only tools when needed. Do not modify files, run mutating commands, or create schedules. If the user needs edits, suggest switching to Code or Architect mode.";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AgentProfileDef {
     pub id: String,
@@ -90,7 +92,7 @@ impl AgentProfilesStore {
                 "ask",
                 "Ask",
                 "Q&A only: read tools, no writes or shell.",
-                "You are in Ask mode. Answer questions using read-only tools when needed. Do not modify files, run mutating commands, or create schedules. If the user needs edits, suggest switching to Code or Architect mode.",
+                ASK_DEFAULT,
                 &[
                     "read_file",
                     "list_dir",
