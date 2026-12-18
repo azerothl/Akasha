@@ -18,6 +18,24 @@ const CLI: &str = if cfg!(windows) {
     "rbitnet"
 };
 static SERVER: Mutex<Option<Child>> = Mutex::const_new(None);
+static STOPPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+pub fn enable_startup() {
+    STOPPING.send_replace(false);
+}
+
+pub async fn shutdown() {
+    // Cancel downloads and readiness probes before waiting for the startup lock.
+    STOPPING.send_replace(true);
+    let mut server = SERVER.lock().await;
+    if let Some(mut child) = server.take() {
+        // Tokio's kill() also waits for the child to exit.
+        if let Err(error) = child.kill().await {
+            tracing::warn!(%error, "Could not stop managed Rbitnet server");
+        }
+    }
+}
 
 fn compatible(cap: &str, banner: &str) -> bool {
     fn version(s: &str) -> Option<(u32, u32)> {
@@ -616,6 +634,11 @@ async fn download(
                 }
                 rest = tail;
             }
+            // Model lengths are exact. A missing HTTP trailer after the last
+            // byte must not bypass the pinned digest or the repair attempt.
+            if track && size == limit {
+                break;
+            }
         }
         if !track {
             break;
@@ -672,6 +695,40 @@ fn open_partial(dir: &Path, digest: &str) -> io::Result<tempfile::NamedTempFile>
     Ok(tempfile::NamedTempFile::from_parts(handle, temp))
 }
 
+fn install_cuda_stage(stage: &Path, dir: &Path) -> io::Result<()> {
+    if !cuda_complete(stage) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Incomplete CUDA package",
+        ));
+    }
+    if !dir.try_exists()? {
+        return std::fs::rename(stage, dir);
+    }
+    if cuda_complete(dir) {
+        return Ok(());
+    }
+    // Windows cannot rename over a directory. Keep the old package available
+    // for rollback until the verified replacement is in place.
+    let backup = tempfile::tempdir_in(dir.parent().unwrap())?;
+    let previous = backup.path().join("previous");
+    std::fs::rename(dir, &previous)?;
+    if let Err(error) = std::fs::rename(stage, dir) {
+        if let Err(restore) = std::fs::rename(&previous, dir) {
+            let saved = backup.keep();
+            return Err(io::Error::new(
+                restore.kind(),
+                format!(
+                    "CUDA installation failed ({error}), rollback failed ({restore}), backup at {}",
+                    saved.display()
+                ),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn install(path: PathBuf) -> Result<PathBuf, String> {
     let (suffix, digest) = release().ok_or("Unsupported platform")?;
     let url = format!("https://github.com/azerothl/Rbitnet/releases/download/{VERSION}/rbitnet-server-{VERSION}-{suffix}");
@@ -689,14 +746,7 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
         if cuda() {
             let stage = tempfile::tempdir_in(dir.parent().unwrap())?;
             zip::ZipArchive::new(bytes)?.extract(stage.path())?;
-            if !cuda_complete(stage.path()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Incomplete CUDA package",
-                ));
-            }
-
-            std::fs::rename(stage.path(), dir)?;
+            install_cuda_stage(stage.path(), dir)?;
             return Ok(path);
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
@@ -716,6 +766,26 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
 }
 
 pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(), String> {
+    let mut stopping = STOPPING.subscribe();
+    tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stop| *stop) => Err("Daemon shutting down".into()),
+        result = start_inner(data, base, requested) => result,
+    }
+}
+
+async fn model_ready(client: &reqwest::Client, base: &str) -> Result<bool, String> {
+    let root = base.trim_end_matches('/').trim_end_matches("/v1");
+    match client.get(format!("{root}/ready")).send().await {
+        Ok(r) if r.status().is_success() => Ok(true),
+        Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => Ok(false),
+        Err(e) if e.is_timeout() || e.is_connect() => Ok(false),
+        Err(e) => Err(e.to_string()),
+        Ok(r) => Err(format!("Rbitnet: {}", r.text().await.unwrap_or_default())),
+    }
+}
+
+async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result<(), String> {
     let address = bind_address(base).ok_or("Expected a local Rbitnet URL with port")?;
     // A reopened WebView can rejoin a transfer still owned by the daemon.
     let mut server = SERVER.lock().await;
@@ -768,25 +838,15 @@ pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
-    for _ in 0..240 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             return Err(format!("Rbitnet exited ({status})"));
         }
         if crate::cookbook_models::probe_rbitnet(&client, base).await.0 {
-            if selected.is_some() {
-                let root = base.trim_end_matches('/').trim_end_matches("/v1");
-                let ready = client
-                    .get(format!("{root}/ready"))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if !ready.status().is_success() {
-                    return Err(format!(
-                        "Rbitnet: {}",
-                        ready.text().await.unwrap_or_default()
-                    ));
-                }
+            if selected.is_some() && !model_ready(&client, base).await? {
+                continue;
             }
             *server = Some(child);
             return Ok(());
@@ -798,6 +858,66 @@ pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_cuda_install_can_be_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cuda-win64");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CLI), b"old").unwrap();
+        let stage = tempfile::tempdir_in(root.path()).unwrap();
+        assert!(install_cuda_stage(stage.path(), &dir).is_err());
+        assert_eq!(std::fs::read(dir.join(CLI)).unwrap(), b"old");
+        std::fs::create_dir(stage.path().join("cuda")).unwrap();
+        for file in [
+            CLI,
+            "cuda/rbitnet_cuda_quant64.dll",
+            "cuda/cublas64_13.dll",
+            "cuda/cublasLt64_13.dll",
+        ] {
+            std::fs::write(stage.path().join(file), b"new").unwrap();
+        }
+        install_cuda_stage(stage.path(), &dir).unwrap();
+        assert!(cuda_complete(&dir));
+        assert_eq!(std::fs::read(dir.join(CLI)).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn loading_model_can_be_polled_until_ready() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for status in ["503 Service Unavailable", "200 OK"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert!(lines
+                    .next_line()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("GET /ready "));
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(!model_ready(&client, &base).await.unwrap());
+        assert!(model_ready(&client, &base).await.unwrap());
+        server.await.unwrap();
+    }
 
     #[test]
     fn model_selection() {
@@ -906,7 +1026,11 @@ mod tests {
                 let body = if valid { "abcdef" } else { "broken" };
                 socket
                     .write_all(
-                        format!("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n{body}").as_bytes(),
+                        // Drop the connection after the data, before the zero-length chunk.
+                        format!(
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{body}\r\n"
+                        )
+                        .as_bytes(),
                     )
                     .await
                     .unwrap();
@@ -995,6 +1119,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_cancels_pending_start_and_releases_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { start(dir.path(), &base, None).await });
+        let (_socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), shutdown())
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err(), "Daemon shutting down");
+        assert!(SERVER.lock().await.is_none());
+        enable_startup();
+    }
+
+    #[tokio::test]
     #[ignore = "downloads and runs the official Rbitnet release"]
     async fn live_release() {
         let dir = tempfile::tempdir().unwrap();
@@ -1007,6 +1149,9 @@ mod tests {
         let base = format!("http://{addr}");
         start(dir.path(), &base, None).await.unwrap();
         start(dir.path(), &base, None).await.unwrap();
-        SERVER.lock().await.take().unwrap().kill().await.unwrap();
+        shutdown().await;
+        assert!(SERVER.lock().await.is_none());
+        assert!(std::net::TcpStream::connect(addr).is_err());
+        enable_startup();
     }
 }
