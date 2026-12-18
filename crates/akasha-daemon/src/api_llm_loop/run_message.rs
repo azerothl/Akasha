@@ -2648,6 +2648,8 @@ pub(crate) async fn run_message_via_llm(
         let mut chat_search_succeeded = false;
         let mut consecutive_searches = 0usize;
         let mut page_links = Vec::new();
+        let summit_request = public_web && super::summit::requested(user_request);
+        let mut summit = None;
         let mut denied_pages = std::collections::HashSet::<String>::new();
         let mut recovery = super::alternative_source::Recovery::default();
         let mut last_public_page = None;
@@ -2667,8 +2669,16 @@ pub(crate) async fn run_message_via_llm(
         let named_feed = allow_recovery && scroll_query.is_some() && !user_request.contains("://")
             && !user_request.contains("site:") && !user_request.contains('"');
         let mut feed_open = false;
+        let mut live_home_retried = false;
+        let mut homepage = (allow_recovery && !named_feed)
+            .then(|| super::chat_context::homepage_query(user_request)).flatten();
         let mut feed_step = scroll_query.as_ref().filter(|_| named_feed)
-            .map(|q| ("web_search".to_string(), vec![q.clone(), "10".to_string()]));
+            .map(|q| ("web_search".to_string(), vec![q.clone(), "10".to_string()]))
+            .or_else(|| homepage.as_ref().map(|(name, french)| {
+                let query = if *french { format!("{name} site officiel français") }
+                    else { format!("{name} official homepage") };
+                ("web_search".to_owned(), vec![query, "10".to_owned()])
+            }));
         let mut chat_literal_rejections = 0u32;
         let mut studio_pm_mandatory_delegate_nags = 0u32;
         let mut physical_completion_retries=0u32;
@@ -5793,6 +5803,33 @@ pub(crate) async fn run_message_via_llm(
                         if named_feed && feed_open && scroll_match {
                             scroll_observed = true;
                         }
+                        if summit_request && scope_unchanged && success && actual_tool == "browser"
+                            && tool_args.first().is_some_and(|a| a == "snapshot") {
+                            summit = super::summit::Elevation::from_snapshot(&res);
+                            if let Some(elevation) = &summit {
+                                tool_results.push(format!(
+                                    "Calculated from this page. Give this estimate first, cite the source URL and distinguish the calculation from quoted data. A floor is not the summit. {}",
+                                    elevation.explanation()
+                                ));
+                            }
+                        }
+                        if scope_unchanged && actual_tool == "web_search" && !automatic_read {
+                            if let Some((name, french)) = homepage.take() {
+                                if success {
+                                    if let Some(page) = super::chat_context::homepage_result(&res, &name, french) {
+                                        feed_step = Some(("browser".into(), vec!["navigate".into(), page]));
+                                    }
+                                }
+                            }
+                        }
+                        if site_read && scope_unchanged && !automatic_read && !live_home_retried
+                            && !scrolling && requested_page.is_some() && success && !chat_source_fetched {
+                            if let Some(home) = super::chat_context::live_front_page(user_request, &res) {
+                                live_home_retried = true;
+                                feed_step = Some(("browser".into(), vec!["navigate".into(), home]));
+                                tool_results.push("The opened page is a historical listing. Read the current homepage instead.".into());
+                            }
+                        }
                         tool_results.push(res);
                         if automatic_read && recovery.source.is_some() {
                             tool_results.push("The original site denied access. Answer from this alternative page and cite its actual URL. For releases use the highest stable version with a matching installer. Do not retry the denied site.".into());
@@ -6497,6 +6534,11 @@ pub(crate) async fn run_message_via_llm(
             } else {
                 format!("{}{}{}", response_clean, studio_no_tool_warning, image_md)
             };
+            if scope_unchanged {
+                if let Some(elevation) = summit.as_ref().filter(|e| !e.mentioned_in(&reply_text)) {
+                    reply_text.insert_str(0, &format!("{}\n\n", elevation.explanation()));
+                }
+            }
             if scope_unchanged && !page_links.is_empty() {
                 reply_text = super::chat_context::restore_catalogue_links(&reply_text, &page_links);
             }

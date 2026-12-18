@@ -246,6 +246,71 @@ pub(super) fn feed_matches(landed: &str, expected: Option<&url::Url>) -> bool {
     })
 }
 
+/// Resolve an explicitly named homepage before the model guesses a subpage.
+/// Only accept a URL returned by search, with a matching domain label and locale.
+pub(super) fn homepage_query(question: &str) -> Option<(String, bool)> {
+    let lower = question.to_lowercase().replace('’', "'");
+    if !lower.contains("page d'accueil") || lower.contains("://") || lower.contains("site:") {
+        return None;
+    }
+    let (_, tail) = lower.split_once("site officiel de ")?;
+    let (label, _) = tail.split_once(',')?;
+    let name = label.strip_suffix(" en français").unwrap_or(label).trim();
+    if !(2..=48).contains(&name.len()) || name.contains(" en ")
+        || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-')) {
+        return None;
+    }
+    Some((name.to_owned(), label.ends_with(" en français")))
+}
+
+pub(super) fn homepage_result(result: &str, name: &str, french: bool) -> Option<String> {
+    let key = name.replace([' ', '-'], "");
+    result.lines().find_map(|line| {
+        let (_, tail) = line.split_once(" | https://")?;
+        let page = url::Url::parse(&format!("https://{}", tail.split(" | ").next()?.trim())).ok()?;
+        let host = page.domain()?;
+        let label = host.strip_prefix("www.").unwrap_or(host).split('.').next()?;
+        let locale = page.path().trim_matches('/');
+        let matching = if french {
+            matches!(locale, "fr" | "fr-fr" | "fr-FR") || (locale.is_empty() && host.ends_with(".fr"))
+        } else { locale.is_empty() };
+        (matching && label.split('-').next() == Some(key.as_str())
+            && page.username().is_empty() && page.password().is_none()
+            && page.query().is_none() && page.fragment().is_none() && page.port().is_none())
+            .then(|| page.to_string())
+    })
+}
+
+/// A dated front page can load successfully while answering the wrong day.
+/// Retry the same origin only for an unqualified request for the live lead.
+pub(super) fn live_front_page(question: &str, receipt: &str) -> Option<String> {
+    let q = question.to_lowercase();
+    if q.contains("://") || q.contains("site:")
+        || !["actuellement", "en ce moment", "right now", "currently"].iter().any(|w| q.contains(w))
+        || !["premier article", "premier lien", "first article", "top story"].iter().any(|w| q.contains(w))
+        || ["hier", "yesterday", "archive", "24 h", "meilleurs", "best of"].iter().any(|w| q.contains(w))
+    {
+        return None;
+    }
+    let (address, title) = receipt.strip_prefix("[browser] Navigated to ")?.split_once(" (title: ")?;
+    let mut page = url::Url::parse(address).ok()?;
+    if !matches!(page.scheme(), "http" | "https") || !page.username().is_empty()
+        || page.password().is_some() || page.path() == "/" {
+        return None;
+    }
+    let path = page.path().trim_end_matches('/');
+    let dated = title.split_whitespace().next().is_some_and(|s|
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+    if !(matches!(path, "/front" | "/frontpage") && dated)
+        && !matches!(path, "/archive" | "/archives" | "/past" | "/best" | "/top/week" | "/top/month") {
+        return None;
+    }
+    page.set_path("/");
+    page.set_query(None);
+    page.set_fragment(None);
+    Some(page.to_string())
+}
+
 pub(super) fn dynamic_navigation(page: &url::Url, args: &[String]) -> Option<Vec<String>> {
     let [action, target] = args else { return None };
     let url = url::Url::parse(target).ok()?;
@@ -551,6 +616,29 @@ mod tests {
         let mut ambiguous = sources;
         ambiguous.push("Another [https://example.org/items/article_42/index.html]".into());
         assert_eq!(restore_catalogue_links(guessed, &ambiguous), guessed);
+    }
+
+    #[test]
+    fn homepage_selection_distinguishes_language_and_deep_links() {
+        let q = "Sur le site officiel de Projet en français, descends dans la page d’accueil.";
+        let (name, fr) = homepage_query(q).unwrap();
+        let hits = "1. News | https://projet.org/news/ | Text\n2. Docs | https://doc.projet.org/fr/ | Text\n3. Main | https://projet.org/ | Text\n4. Accueil | https://projet.org/fr/ | Text";
+        assert_eq!(homepage_result(hits, &name, fr).unwrap(), "https://projet.org/fr/");
+        assert_eq!(homepage_result(hits, &name, false).unwrap(), "https://projet.org/");
+        assert!(homepage_result(hits, "autre", true).is_none());
+        assert!(homepage_query(&format!("{q} https://projet.org/news")).is_none());
+        assert!(homepage_query("Sur le site officiel de Projet, quel est le prix ?").is_none());
+    }
+
+    #[test]
+    fn live_lead_ignores_dated_front_but_respects_explicit_pages() {
+        let q = "Quel est le premier article actuellement ?";
+        let dated = "[browser] Navigated to https://news.example.org/front (title: 2026-12-17 front | News).";
+        assert_eq!(live_front_page(q, dated).as_deref(), Some("https://news.example.org/"));
+        assert!(live_front_page("Le premier article d’hier ?", dated).is_none());
+        assert!(live_front_page(&format!("{q} https://news.example.org/front"), dated).is_none());
+        assert!(live_front_page(q, &dated.replace("2026-12-17 ", "")).is_none());
+        assert!(live_front_page(q, &dated.replace("/front", "/")).is_none());
     }
 
     #[test]
