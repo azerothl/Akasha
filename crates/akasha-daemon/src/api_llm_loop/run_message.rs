@@ -887,7 +887,7 @@ pub(crate) async fn run_message_via_llm(
         return;
     }
     if !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
-        && crate::session_fact::is_query(original)
+        && crate::session_fact::is_chat_query(original, personal.is_some())
     {
         // A miss or ambiguity must never fall back to global recall, tools or generation.
         let history = short_term.as_ref().filter(|_| !incognito);
@@ -1289,7 +1289,7 @@ pub(crate) async fn run_message_via_llm(
     };
     // Never treat Code Studio disk tasks as « session recap » — injected prefixes can contain
     // words like « rappellent » (substring « rappel » used to trigger the recap fast path).
-    let session_recall_intent = if code_studio_disk_task || incognito {
+    let session_recall_intent = if personal.is_some() || code_studio_disk_task || incognito {
         None
     } else {
         detect_session_recall_intent(user_request)
@@ -1298,7 +1298,7 @@ pub(crate) async fn run_message_via_llm(
         ?session_recall_intent,
         "[RECALL_DEBUG] session_recall_intent"
     );
-    let is_small_talk_fast_lane = if code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
+    let is_small_talk_fast_lane = if personal.is_some() || code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
         false
     } else {
         small_talk_fast_lane(user_request).is_some()
@@ -2003,7 +2003,7 @@ pub(crate) async fn run_message_via_llm(
         },
         ..Default::default()
     };
-    if memory_profile.semantic_top_k > 0
+    if personal.is_none() && memory_profile.semantic_top_k > 0
         && !is_small_talk_fast_lane
         && !code_studio_disk_task
     {
@@ -2050,12 +2050,12 @@ pub(crate) async fn run_message_via_llm(
             recall_params.workspace_graph_lines = graph_lines;
         }
     }
-    if memory_profile.semantic_top_k > 0
+    if personal.is_none() && (memory_profile.semantic_top_k > 0
         || memory_profile.episodic_limit > 0
         || memory_profile.facts_limit > 0
         || recall_params.user_identity_prefix.is_some()
         || recall_params.task_outcomes_limit > 0
-        || !recall_params.workspace_graph_lines.is_empty()
+        || !recall_params.workspace_graph_lines.is_empty())
     {
         let _ = bus.send(
             EventEnvelope::new(
@@ -2169,7 +2169,7 @@ pub(crate) async fn run_message_via_llm(
     let (tok_prov, tok_model) = planned_primary.clone()
         .unwrap_or_else(|| ("default".to_string(), "default".to_string()));
     if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
-        if memory_profile.compact_before_prompt {
+        if personal.is_none() && memory_profile.compact_before_prompt {
             let new_msg_tokens = ShortTermStore::estimate_tokens_calibrated(
                 tok_prov.as_str(),
                 tok_model.as_str(),
@@ -6851,7 +6851,7 @@ pub(crate) async fn run_message_via_llm(
     }
 
     // Extract and promote personal facts to long-term memory (spec 06: nom, préférences, décisions).
-    if !run_outcome.failed() && !incognito && !is_small_talk_fast_lane
+    if personal.is_none() && !run_outcome.failed() && !incognito && !is_small_talk_fast_lane
         && !is_subagent && !is_orchestrated_task_msg && !crate::session_fact::is_session_scoped(user_request)
     {
         if let Some(ref long_term) = long_term_client {
@@ -7466,7 +7466,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                 );
             }
         }
-        if !is_small_talk_fast_lane {
+        if personal.is_none() && !is_small_talk_fast_lane {
             let outcome_label = final_status.as_str();
             let summary_preview: String = if let Some(ref m) = studio_verify_display_message {
                 m.chars().take(300).collect()

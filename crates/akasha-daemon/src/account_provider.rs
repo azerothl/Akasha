@@ -107,13 +107,9 @@ impl LLMProvider for Account {
         cmd.current_dir(dir.path()).stdin(Stdio::piped());
         match self {
             Self::Codex => cmd.args([
-                "exec",
-                "--ephemeral",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
+                "app-server",
+                "--listen",
+                "stdio://",
                 "-c",
                 "approval_policy=\"never\"",
                 "-c",
@@ -167,31 +163,47 @@ impl LLMProvider for Account {
                 "--disable-slash-commands",
             ]),
         };
-        if model != "default" {
-            cmd.args(["--model", model]);
-        }
-        if matches!(self, Self::Codex) {
-            cmd.arg("-");
-        }
         let input = serde_json::json!({"instructions":req.system_prompt,"history":req.conversation,"request":req.prompt,"akasha_tools":req.tools});
         let prompt=format!("Answer the request using the instructions and history below. Never execute operations yourself. If an Akasha tool is needed, output only its TOOL: line for Akasha to process.\n{input}");
-        let mut child = cmd.spawn().map_err(|_| ProviderError::Unavailable)?;
-        let out = tokio::time::timeout(timeout, async {
-            let mut stdin = child.stdin.take().ok_or(ProviderError::Unavailable)?;
-            stdin
-                .write_all(prompt.as_bytes())
+        let (text, model_used) = if matches!(self, Self::Codex) {
+            tokio::time::timeout(timeout, codex_text(cmd, dir.path(), model, &prompt))
                 .await
-                .map_err(|_| ProviderError::Unavailable)?;
-            drop(stdin);
-            child
-                .wait_with_output()
-                .await
-                .map_err(|_| ProviderError::Unavailable)
-        })
-        .await
-        .map_err(|_| ProviderError::Timeout)??;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !out.status.success() || text.is_empty() {
+                .map_err(|_| ProviderError::Timeout)?
+                .map_err(|_| {
+                    ProviderError::Api(
+                        "Codex: check CLI version, environment isolation, account and model".into(),
+                    )
+                })?
+        } else {
+            if model != "default" {
+                cmd.args(["--model", model]);
+            }
+            let mut child = cmd.spawn().map_err(|_| ProviderError::Unavailable)?;
+            let out = tokio::time::timeout(timeout, async {
+                let mut stdin = child.stdin.take().ok_or(ProviderError::Unavailable)?;
+                stdin
+                    .write_all(prompt.as_bytes())
+                    .await
+                    .map_err(|_| ProviderError::Unavailable)?;
+                drop(stdin);
+                child
+                    .wait_with_output()
+                    .await
+                    .map_err(|_| ProviderError::Unavailable)
+            })
+            .await
+            .map_err(|_| ProviderError::Timeout)??;
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            (
+                if out.status.success() {
+                    text
+                } else {
+                    String::new()
+                },
+                model.to_owned(),
+            )
+        };
+        if text.trim().is_empty() {
             return Err(ProviderError::Api(format!(
                 "{} : vérifiez la version du CLI, la connexion, le modèle et le quota.",
                 self.binary()
@@ -200,7 +212,7 @@ impl LLMProvider for Account {
         Ok(CompletionResponse {
             text,
             usage: None,
-            model_used: model.into(),
+            model_used,
             provider_used: Some(self.name().into()),
             cost_usd: None,
             thinking: None,
@@ -222,4 +234,144 @@ pub fn valid_model(model: &str) -> bool {
         && model
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+}
+
+// Codex exec's read-only sandbox still exposes the user's files. Require a CLI
+// that supports explicitly empty environments, including on the individual turn.
+async fn codex_text(
+    mut cmd: Command,
+    root: &std::path::Path,
+    model: &str,
+    prompt: &str,
+) -> anyhow::Result<(String, String)> {
+    use anyhow::{ensure, Context};
+    use serde_json::{json, Value};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let schema = root.join("schema");
+    let status = Account::Codex
+        .command()?
+        .current_dir(root)
+        .args([
+            "app-server",
+            "generate-json-schema",
+            "--experimental",
+            "--out",
+        ])
+        .arg(&schema)
+        .stdout(Stdio::null())
+        .status()
+        .await?;
+    ensure!(status.success(), "Unsupported Codex");
+    for name in ["ThreadStartParams", "TurnStartParams"] {
+        let doc: Value = serde_json::from_slice(
+            &tokio::fs::read(schema.join(format!("v2/{name}.json"))).await?,
+        )?;
+        ensure!(
+            doc.pointer("/properties/environments").is_some(),
+            "Codex lacks environment isolation"
+        );
+    }
+    let mut child = cmd.spawn()?;
+    let mut input = child.stdin.take().context("missing input")?;
+    let mut lines = BufReader::new(child.stdout.take().context("missing output")?).lines();
+    let mut selected = model.to_string();
+    let mut answer = None;
+    let mut thread = None;
+    let mut next = json!({"id":1,"method":"initialize","params":{
+        "clientInfo":{"name":"akasha","version":env!("CARGO_PKG_VERSION")},
+        "capabilities":{"experimentalApi":true}
+    }});
+    loop {
+        if !next.is_null() {
+            input.write_all(format!("{next}\n").as_bytes()).await?;
+            next = Value::Null;
+        }
+        let line = lines.next_line().await?.context("Codex disconnected")?;
+        let event: Value = serde_json::from_str(&line)?;
+        let result = &event["result"];
+        let params = &event["params"];
+        let method = event["method"].as_str().unwrap_or_default();
+        ensure!(event["error"].is_null() && method != "error", "Codex error");
+        // Server requests (including approvals) are never accepted.
+        ensure!(
+            method.is_empty() || event["id"].is_null(),
+            "unexpected server request"
+        );
+        match event["id"].as_u64() {
+            Some(1) => {
+                input
+                    .write_all(b"{\"method\":\"initialized\",\"params\":{}}\n")
+                    .await?;
+                next = json!({"id":2,"method":"model/list","params":{}});
+            }
+            Some(2) => {
+                if selected == "default" {
+                    selected = result["data"]
+                        .as_array()
+                        .context("models")?
+                        .iter()
+                        .find(|m| m["isDefault"] == true)
+                        .and_then(|m| m["model"].as_str())
+                        .context("default model")?
+                        .to_owned();
+                }
+                next = json!({"id":3,"method":"config/read","params":{}});
+            }
+            Some(3) => {
+                let mut config = json!({});
+                let settings = result["config"].as_object().context("config")?;
+                if let Some(servers) = settings.get("mcp_servers").filter(|v| !v.is_null()) {
+                    for key in servers.as_object().context("servers")?.keys() {
+                        ensure!(
+                            key.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+                            "unsupported MCP key"
+                        );
+                        config[format!("mcp_servers.{key}.enabled")] = json!(false);
+                    }
+                }
+                next = json!({"id":4,"method":"thread/start","params":{
+                    "ephemeral":true,"model":selected,"modelProvider":"openai",
+                    "approvalPolicy":"never","sandbox":"read-only","environments":[],
+                    "selectedCapabilityRoots":[],"config":config
+                }});
+            }
+            Some(4) => {
+                let id = result
+                    .pointer("/thread/id")
+                    .and_then(Value::as_str)
+                    .context("thread")?;
+                thread = Some(id.to_owned());
+                next = json!({"id":5,"method":"turn/start","params":{
+                    "threadId":id,"environments":[],"input":[{"type":"text","text":prompt}]
+                }});
+            }
+            _ if method == "item/started" || method == "item/completed" => {
+                let item = &params["item"];
+                match item["type"].as_str() {
+                    Some("userMessage" | "reasoning" | "contextCompaction") => {}
+                    Some("agentMessage") => {
+                        if method == "item/completed"
+                            && params["threadId"].as_str() == thread.as_deref()
+                        {
+                            answer = item["text"].as_str().map(str::to_owned);
+                        }
+                    }
+                    _ => anyhow::bail!("unexpected non-text item"),
+                }
+            }
+            _ if method == "turn/completed" => {
+                ensure!(
+                    thread.is_some()
+                        && params["threadId"].as_str() == thread.as_deref()
+                        && params["turn"]["status"] == "completed",
+                    "incomplete turn"
+                );
+                drop(input);
+                let _ = child.kill().await;
+                return Ok((answer.context("empty Codex reply")?, selected));
+            }
+            _ => {}
+        }
+    }
 }
