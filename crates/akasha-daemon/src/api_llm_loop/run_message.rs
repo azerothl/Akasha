@@ -2393,6 +2393,7 @@ pub(crate) async fn run_message_via_llm(
         .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
         .map(|_| super::studio_turn::Review::default());
     let mut last_prompt_tokens = 0u64;
+    let mut scheduled_review_reads = std::collections::HashSet::new();
     let retry_review = |prompt: &mut String, outcome: &mut crate::task_outcome::RunOutcome| {
         let Some(id) = scheduled_review.as_ref() else { return false };
         let retries = outcome.checks.iter().filter(|c| c["kind"] == "review_retry").count();
@@ -2963,6 +2964,9 @@ pub(crate) async fn run_message_via_llm(
                     if local_review.as_ref().and_then(|r| r.next()).is_some() && names.iter().any(|n| n == "read_file") {
                         names.retain(|n| n == "read_file");
                     }
+                    if local_review.as_ref().is_some_and(|r| r.next().is_none()) {
+                        names.retain(|n| matches!(n.as_str(), "read_file" | "studio_review_ticket"));
+                    }
                     if repair_focus_this_turn && !literal_only {
                         names=crate::studio_capabilities::select_repair_names(names);
                         if build_repair_focus {
@@ -3167,13 +3171,23 @@ pub(crate) async fn run_message_via_llm(
                 recovery.take(max_tool_rounds.saturating_sub(round))
             } else { None };
             let automatic_read = recovery_call.is_some();
-            let scheduled_read = recovery_call.or_else(|| {
+            // Known review inputs need no model round to discover. Dispatch them
+            // through the normal permission, execution and observation path.
+            let review_read = local_review.as_ref().and_then(|r| r.next()).filter(|path| {
+                scope_unchanged && literal_file_call.is_none() && recovery_call.is_none()
+                    && round < max_tool_rounds && tools_executor_snapshot.is_some()
+                    && turn_tool_names.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "read_file"))
+                    && scheduled_review_reads.insert(*path)
+            });
+            let scheduled_read = recovery_call.or_else(|| review_read.map(|path| {
+                ("read_file".to_string(), vec![path.to_string(), "--full".to_string()])
+            })).or_else(|| {
                 if scope_unchanged && literal_file_call.is_none() && round < max_tool_rounds {
                     feed_step.take()
                 } else { None }
             });
             let response = if let Some((name, args)) = &scheduled_read {
-                let event = if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
+                let event = if review_read.is_some() { "studio_review_read" } else if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
                 insert_task_tracking_event(&store_path, task_id, event,
                     serde_json::json!({"tool": name, "round": round}));
                 format!("TOOL_JSON: {}", serde_json::json!({"schema_version":1,"tool":name,"arguments":{"argv":args}}))
@@ -3223,6 +3237,23 @@ pub(crate) async fn run_message_via_llm(
                         .with_correlation(task_id),
                     );
                 }
+            }
+            if local_review.is_some() {
+                // Scheduled review is a separate task, with no GoalTracker. Record
+                // receipts in checkpointed checks so recovery cannot reset usage.
+                let mut left = crate::studio_execution::default_goal_tokens();
+                let mut reserve = 0;
+                for check in run_outcome.checks.iter().filter(|c| c["kind"] == "review_usage") {
+                    left = left.saturating_sub(check["total"].as_u64().unwrap_or_default());
+                    reserve = check["input"].as_u64().unwrap_or_default();
+                }
+                let allowance = super::studio_turn::available(left, reserve, completion_max_tokens);
+                if allowance == 0 {
+                    run_outcome.termination = TerminationReason::BudgetExhausted;
+                    reply_text = "Budget de revue insuffisant pour un nouvel appel. Aucun verdict validé.".into();
+                    break 'tool_rounds;
+                }
+                request.max_tokens = Some(request.max_tokens.unwrap_or(allowance).min(allowance));
             }
             if let Some(goal) = goal_tracker.as_mut().filter(|_| last_prompt_tokens > 0) {
                 let left = goal.goal.max_tokens.saturating_sub(goal.state.tokens_used);
@@ -3464,6 +3495,13 @@ pub(crate) async fn run_message_via_llm(
                 match tokio::time::timeout(remaining, &mut stream_join).await {
                     Ok(Ok(Ok((resp, sent_canonical_candle_turn)))) => {
                         canonical_candle_turn = sent_canonical_candle_turn;
+                        if local_review.is_some() {
+                            let (input, total) = resp.usage.as_ref()
+                                .filter(|u| u.prompt_tokens > 0)
+                                .map(|u| (u.prompt_tokens, u.prompt_tokens.saturating_add(u.completion_tokens)))
+                                .unwrap_or((estimated_request_tokens, estimated_request_tokens.saturating_add(resp.text.len() as u64)));
+                            run_outcome.checks.push(serde_json::json!({"kind":"review_usage","status":"recorded","input":input,"total":total}));
+                        }
                         if let Some(goal)=goal_tracker.as_mut() {
                             let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(resp.text.len() as u64));
                             if let Some(usage) = resp.usage.as_ref().filter(|u| u.prompt_tokens > 0) {

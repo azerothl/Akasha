@@ -23,7 +23,7 @@ pub(crate) struct Goal {
     #[serde(default = "default_goal_tokens")]
     pub max_tokens: u64,
 }
-fn default_goal_tokens() -> u64 {
+pub(crate) fn default_goal_tokens() -> u64 {
     50000
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
