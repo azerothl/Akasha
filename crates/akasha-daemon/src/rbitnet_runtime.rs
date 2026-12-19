@@ -374,7 +374,12 @@ pub fn recommendation(data: &Path) -> Option<serde_json::Value> {
     )
 }
 
-async fn prepare_model(data: &Path, model: Model, command: &mut Command) -> Result<(), String> {
+async fn prepare_model(
+    data: &Path,
+    model: Model,
+    command: &mut Command,
+    restoring: bool,
+) -> Result<(), String> {
     let dir = model_dir(data, model);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let remaining = missing_bytes(data, model);
@@ -398,6 +403,9 @@ async fn prepare_model(data: &Path, model: Model, command: &mut Command) -> Resu
         .iter()
         .filter(|f| !complete(&dir, f))
         .map(|f| async {
+            if restoring {
+                return Err("Model files missing. Restart installation from the Cookbook.".into());
+            }
             let file = download(&dir, f.url, f.digest, f.bytes, true).await?;
             file.persist(dir.join(f.name)).map_err(|e| e.to_string())?;
             Ok::<(), String>(())
@@ -782,7 +790,70 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
     .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ManagedModel {
+    address: std::net::SocketAddr,
+    model: String,
+    size: Option<String>,
+    configured_path_id: Option<String>,
+    executable_id: String,
+}
+
+fn configured_path_id() -> Option<String> {
+    std::env::var_os("RBITNET_MODEL")
+        .filter(|p| !p.is_empty())
+        .map(|p| profile_id(Path::new(&p)))
+}
+
+fn managed_path(data: &Path) -> PathBuf {
+    data.join("runtimes/rbitnet/managed.json")
+}
+
+fn save_managed(data: &Path, model: &ManagedModel) -> io::Result<()> {
+    let path = managed_path(data);
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, model)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+pub async fn restore(data: PathBuf, router: std::sync::Arc<akasha_llm::LLMRouter>) {
+    let Ok(bytes) = std::fs::read(managed_path(&data)) else {
+        return;
+    };
+    let Ok(saved) = serde_json::from_slice::<ManagedModel>(&bytes) else {
+        return;
+    };
+    let base = crate::cookbook_models::resolve_rbitnet_base_url(&router);
+    if bind_address(&base) != Some(saved.address)
+        || saved.configured_path_id != configured_path_id()
+        || (saved.size.is_none() && saved.configured_path_id.is_none())
+        || !router.routes_by_category().values().any(|route| {
+            route
+                .primary
+                .as_ref()
+                .is_some_and(|p| p.provider == "bitnet" && p.model == saved.model)
+        })
+    {
+        return;
+    }
+    if let Err(error) = launch(&data, &base, saved.size.as_deref(), Some(&saved)).await {
+        tracing::warn!(%error, "Could not restore managed Rbitnet model");
+    }
+}
+
 pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(), String> {
+    launch(data, base, requested, None).await
+}
+
+async fn launch(
+    data: &Path,
+    base: &str,
+    requested: Option<&str>,
+    restore: Option<&ManagedModel>,
+) -> Result<(), String> {
     let mut stopping = STOPPING.subscribe();
     if *stopping.borrow() {
         return Err("Daemon shutting down".into());
@@ -790,7 +861,7 @@ pub async fn start(data: &Path, base: &str, requested: Option<&str>) -> Result<(
     tokio::select! {
         biased;
         _ = stopping.changed() => Err("Daemon shutting down".into()),
-        result = start_inner(data, base, requested) => result,
+        result = start_inner(data, base, requested, restore) => result,
     }
 }
 
@@ -805,7 +876,12 @@ async fn model_ready(client: &reqwest::Client, base: &str) -> Result<bool, Strin
     }
 }
 
-async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result<(), String> {
+async fn start_inner(
+    data: &Path,
+    base: &str,
+    requested: Option<&str>,
+    restore: Option<&ManagedModel>,
+) -> Result<(), String> {
     let address = bind_address(base).ok_or("Expected a local Rbitnet URL with port")?;
     // A reopened WebView can rejoin a transfer still owned by the daemon.
     let mut server = SERVER.lock().await;
@@ -823,7 +899,9 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
         || std::env::var_os("RBITNET_MODEL").is_some_and(|path| !path.is_empty());
     if crate::cookbook_models::probe_rbitnet(&client, base).await.0 {
         return if needs_model {
-            wait_until_ready(None, &client, base, true).await
+            wait_until_ready(None, &client, base, true)
+                .await
+                .map(|_| ())
         } else {
             Ok(())
         };
@@ -848,14 +926,19 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
     };
     let cli = match executable(data) {
         Some(path) => path,
+        None if restore.is_some() => return Err("Rbitnet is no longer installed".into()),
         None => install(destination(data)).await?,
     };
+    let executable_id = profile_id(&cli);
+    if restore.is_some_and(|m| m.executable_id != executable_id) {
+        return Err("Rbitnet executable path changed".into());
+    }
     let mut command = Command::new(cli);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     if let Some((model, gpu)) = selected {
         command.env("RBITNET_BACKEND", if gpu { "cuda" } else { "cpu" });
-        prepare_model(data, model, &mut command).await?;
+        prepare_model(data, model, &mut command, restore.is_some()).await?;
     } else if cuda() && std::env::var_os("RBITNET_BACKEND").is_none() {
         command.env("RBITNET_BACKEND", "cuda");
     }
@@ -869,7 +952,30 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
     // Register the child before the first await so shutdown can reap it even
     // when the readiness future is cancelled.
     let child = server.insert(child);
-    let result = wait_until_ready(Some(child), &client, base, needs_model).await;
+    let result = wait_until_ready(Some(child), &client, base, needs_model)
+        .await
+        .and_then(|model| {
+            if let Some(model) = model.filter(|_| needs_model) {
+                if let Some(saved) = restore {
+                    if saved.model != model {
+                        return Err("Rbitnet loaded a different model".into());
+                    }
+                } else {
+                    save_managed(
+                        data,
+                        &ManagedModel {
+                            address,
+                            model,
+                            size: requested.map(str::to_owned),
+                            configured_path_id: configured_path_id(),
+                            executable_id,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        });
     if result.is_err() {
         stop_child(&mut server).await;
     }
@@ -881,7 +987,7 @@ async fn wait_until_ready(
     client: &reqwest::Client,
     base: &str,
     needs_model: bool,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -890,11 +996,12 @@ async fn wait_until_ready(
                 return Err(format!("Rbitnet exited ({status})"));
             }
         }
-        if crate::cookbook_models::probe_rbitnet(client, base).await.0 {
-            if needs_model && !model_ready(client, base).await? {
+        let (running, models) = crate::cookbook_models::probe_rbitnet(client, base).await;
+        if running {
+            if needs_model && (models.is_empty() || !model_ready(client, base).await?) {
                 continue;
             }
-            return Ok(());
+            return Ok(models.into_iter().next());
         }
     }
     Err("Rbitnet startup timeout".into())
@@ -903,6 +1010,33 @@ async fn wait_until_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn restore_preserves_model_choice_and_never_downloads_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = ManagedModel {
+            address: "127.0.0.1:8080".parse().unwrap(),
+            model: "rbitnet-llama".into(),
+            size: Some(SMALL.size.into()),
+            configured_path_id: None,
+            executable_id: "test".into(),
+        };
+        save_managed(dir.path(), &saved).unwrap();
+        let stored: ManagedModel =
+            serde_json::from_slice(&std::fs::read(managed_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(stored.size.as_deref(), Some("1B"));
+        let mut command = Command::new(CLI);
+        let error = prepare_model(dir.path(), SMALL, &mut command, true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Model files missing"));
+        assert_eq!(
+            std::fs::read_dir(model_dir(dir.path(), SMALL))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn incomplete_cuda_install_can_be_replaced() {

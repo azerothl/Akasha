@@ -1485,6 +1485,9 @@ impl Daemon {
                 LostLeadership,
             }
             crate::rbitnet_runtime::enable_startup();
+            let restore_rbitnet = tokio::spawn(crate::rbitnet_runtime::restore(
+                self.data_dir.clone(), llm_router.clone(),
+            ));
             let reason = loop {
                 let recv_fut = match &mut leader_rx_opt {
                     Some(rx) => Either::Left(rx.recv()),
@@ -1680,6 +1683,7 @@ impl Daemon {
             self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
             healthcheck_handle.abort();
             crate::rbitnet_runtime::shutdown().await;
+            let _ = restore_rbitnet.await;
 
             if cluster_enabled && reason == ShutdownReason::LostLeadership {
                 continue;

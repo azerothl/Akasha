@@ -218,6 +218,11 @@ Une fois le serveur prêt, Akasha définit Rbitnet comme modèle principal de
 `conversation` dans `llm_router.yaml`. Sur un profil neuf, vous pouvez décocher
 **Utiliser aussi pour les tâches système** pour conserver le modèle interne du sélecteur.
 Cliquez sur **Ouvrir le chat** et envoyez votre premier message.
+Lors d’un arrêt normal, Akasha ferme le serveur Rbitnet qu’il a lancé.
+Au démarrage suivant, il tente de relancer le modèle local si une route principale
+l’utilise toujours et si le serveur et les poids sont encore installés.
+En cas de fichiers manquants, relancez l’installation depuis le Cookbook.
+
 
 Pour utiliser vos propres poids, configurez `RBITNET_MODEL` et `RBITNET_TOKENIZER`
 avant de lancer le démon. La présence de `RBITNET_MODEL` ou de `RBITNET_MODEL_REGISTRY`
