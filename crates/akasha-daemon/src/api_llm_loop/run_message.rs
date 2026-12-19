@@ -2955,6 +2955,7 @@ pub(crate) async fn run_message_via_llm(
                 if let Some(path) = review.next() {
                     current_prompt.push_str(&format!("\nRevue indépendante : lis maintenant {path} avec read_file full=true. Pas de verdict avant lecture des deux fichiers."));
                 } else {
+                    current_prompt.push_str(&format!("\n{}\n",review.guidance()));
                     current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Cherche un contre-exemple. Une inspection du code peut suffire si le comportement est clair. Pour une interface interactive avec uniquement le test initial de montage, exige un test de comportement via changes_requested. Sinon ne refuse pas uniquement pour manque de tests supplémentaires. Vérifie que le résultat calculé figure dans le JSX et pas seulement ses opérandes. Vérifie les marqueurs de formatage parasites dans le texte visible. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
                 }
             }
@@ -4359,6 +4360,9 @@ pub(crate) async fn run_message_via_llm(
                                     Some("Ce verdict doit cibler le ticket assigné.")
                                 } else if body["outcome"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("approved")) {
                                     review.approval_error(body["review_notes"].as_str().unwrap_or_default())
+                                } else if body["outcome"].as_str().is_some_and(|s|s.trim().eq_ignore_ascii_case("changes_requested")) {
+                                    body["corrective_steps"].as_array().into_iter().flatten()
+                                        .filter_map(|s|s.as_str()).find_map(|s|review.correction_error(s))
                                 } else { None };
                                 if let Some(error) = error {
                                     run_outcome.failed_tool_calls += 1;
