@@ -24,6 +24,11 @@ embedded-llama-cpp = ["akasha-llm/embedded-llama-cpp"]
 embedded-llama-cpp-cuda = ["akasha-llm/embedded-llama-cpp-cuda"]
 
 [dependencies]
+fs2 = "0.4"
+zip = { version = "7.4", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
+which = "6"
 akasha-core = { path = "../akasha-core" }
 akasha-store = { path = "../akasha-store" }
 akasha-calendar = { path = "../akasha-calendar" }

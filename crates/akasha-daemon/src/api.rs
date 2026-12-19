@@ -3238,6 +3238,10 @@ pub fn should_use_compact_local_prompt(provider: &str, model: &str) -> bool {
         _ => {}
     }
     let p = provider.trim().to_lowercase();
+    // Rbitnet's Llama runtime caps the context at 8192 tokens, including output.
+    if p == "bitnet" && matches!(model.trim().to_ascii_lowercase().as_str(), "rbitnet-llama" | "rbitnet-qwen4exp") {
+        return true;
+    }
     if p == "akasha_embedded" || p == "akasha_core" {
         return true;
     }
@@ -5526,6 +5530,8 @@ mod tests {
     fn compact_local_prompt_for_embedded_and_small_ollama() {
         assert!(should_use_compact_local_prompt("akasha_embedded", "qwen3.5-0.8b-q4"));
         assert!(should_use_compact_local_prompt("akasha_core", "any"));
+        assert!(should_use_compact_local_prompt("bitnet", "rbitnet-llama"));
+        assert!(!should_use_compact_local_prompt("bitnet", "custom-model"));
         assert!(should_use_compact_local_prompt("ollama", "tinyllama"));
         assert!(should_use_compact_local_prompt("ollama", "qwen2.5:1.5b"));
         assert!(should_use_compact_local_prompt("ollama", "llama3.2:3b"));
