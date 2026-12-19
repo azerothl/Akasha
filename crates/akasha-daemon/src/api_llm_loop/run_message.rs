@@ -2400,7 +2400,7 @@ pub(crate) async fn run_message_via_llm(
     let mut local_review = scheduled_review.as_ref()
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
         .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
-        .map(|_| super::studio_turn::Review::default());
+        .map(|t| super::studio_turn::Review::for_ticket(&t.description));
     let mut last_prompt_tokens = 0u64;
     let mut scheduled_review_reads = std::collections::HashSet::new();
     let retry_review = |prompt: &mut String, outcome: &mut crate::task_outcome::RunOutcome| {
@@ -4361,8 +4361,8 @@ pub(crate) async fn run_message_via_llm(
                                 } else if body["outcome"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("approved")) {
                                     review.approval_error(body["review_notes"].as_str().unwrap_or_default())
                                 } else if body["outcome"].as_str().is_some_and(|s|s.trim().eq_ignore_ascii_case("changes_requested")) {
-                                    body["corrective_steps"].as_array().into_iter().flatten()
-                                        .filter_map(|s|s.as_str()).find_map(|s|review.correction_error(s))
+                                    review.changes_error(&body["corrective_steps"].as_array().into_iter().flatten()
+                                        .filter_map(|s|s.as_str()).collect::<Vec<_>>())
                                 } else { None };
                                 if let Some(error) = error {
                                     run_outcome.failed_tool_calls += 1;
