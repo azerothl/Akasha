@@ -415,13 +415,18 @@ async fn prepare_model(
         .env("RBITNET_MODEL", dir.join(model.files[0].name))
         .env("RBITNET_TOKENIZER", dir.join("tokenizer.json"));
     if model.size == QWEN.size {
-        if free_vram() < 12288 {
-            return Err("Insufficient free VRAM for Qwen4 after download".into());
-        }
         command
-            .env("RBITNET_BACKEND", "hybrid")
             .env("RBITNET_MAX_CONCURRENT", "1")
             .env("RBITNET_MAX_SEQ", "2048");
+        if free_vram() < 12288 {
+            if restoring && crate::cookbook_models::detect_host_ram_gb() >= 32 {
+                tracing::warn!("Restoring Qwen4 on CPU because hybrid CUDA lacks free VRAM");
+                command.env("RBITNET_BACKEND", "cpu");
+                return Ok(());
+            }
+            return Err("Insufficient free VRAM for Qwen4 after download".into());
+        }
+        command.env("RBITNET_BACKEND", "hybrid");
         // Rbitnet v0.3.2 Windows CUDA profile for UD-IQ2_XXS.
         for (key, value) in [
             ("CHUNK_TOKENS", "512"),
@@ -790,7 +795,7 @@ async fn install(path: PathBuf) -> Result<PathBuf, String> {
     .map_err(|e| e.to_string())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 struct ManagedModel {
     address: std::net::SocketAddr,
     model: String,
@@ -819,11 +824,35 @@ fn save_managed(data: &Path, model: &ManagedModel) -> io::Result<()> {
     Ok(())
 }
 
+fn read_managed(data: &Path) -> Option<ManagedModel> {
+    serde_json::from_slice(&std::fs::read(managed_path(data)).ok()?).ok()
+}
+
+fn clear_managed(data: &Path) -> Result<(), String> {
+    match std::fs::remove_file(managed_path(data)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn saved_executable(data: &Path, saved: &ManagedModel) -> Option<PathBuf> {
+    let root = data.join("runtimes/rbitnet").join(VERSION);
+    // The CUDA distribution also supports CPU inference. A failed GPU probe
+    // must not redirect a saved installation to a different PATH executable.
+    let cuda_dir = root.join("cuda-win64");
+    let mut candidates = vec![root.join(CLI)];
+    if cuda_complete(&cuda_dir) {
+        candidates.push(cuda_dir.join(CLI));
+    }
+    candidates.extend(executable(data));
+    candidates
+        .into_iter()
+        .find(|p| p.is_file() && profile_id(p) == saved.executable_id)
+}
+
 pub async fn restore(data: PathBuf, router: std::sync::Arc<akasha_llm::LLMRouter>) {
-    let Ok(bytes) = std::fs::read(managed_path(&data)) else {
-        return;
-    };
-    let Ok(saved) = serde_json::from_slice::<ManagedModel>(&bytes) else {
+    let Some(saved) = read_managed(&data) else {
         return;
     };
     let base = crate::cookbook_models::resolve_rbitnet_base_url(&router);
@@ -885,6 +914,11 @@ async fn start_inner(
     let address = bind_address(base).ok_or("Expected a local Rbitnet URL with port")?;
     // A reopened WebView can rejoin a transfer still owned by the daemon.
     let mut server = SERVER.lock().await;
+    let previous = read_managed(data);
+    if restore.is_some() && previous.as_ref() != restore {
+        // An explicit Cookbook install superseded this queued startup.
+        return Ok(());
+    }
     // A previous request may have been dropped during extraction.
     drop(EXTRACTING.lock().await);
     RECEIVED.store(0, Ordering::Relaxed);
@@ -897,42 +931,60 @@ async fn start_inner(
         .map_err(|e| e.to_string())?;
     let needs_model = requested.is_some()
         || std::env::var_os("RBITNET_MODEL").is_some_and(|path| !path.is_empty());
+    let owned = match server.as_mut() {
+        Some(child) => child.try_wait().map_err(|e| e.to_string())?.is_none(),
+        None => false,
+    };
+    let switching =
+        requested.is_some() && previous.as_ref().and_then(|m| m.size.as_deref()) != requested;
     if crate::cookbook_models::probe_rbitnet(&client, base).await.0 {
-        return if needs_model {
-            wait_until_ready(None, &client, base, true)
-                .await
-                .map(|_| ())
-        } else {
-            Ok(())
-        };
-    }
-    if let Some(child) = server.as_mut() {
-        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            return Err("Rbitnet is running but not responding".into());
+        if !needs_model {
+            return Ok(());
         }
+        if !switching {
+            let actual = wait_until_ready(None, &client, base, true).await?;
+            if let Some(saved) = previous.as_ref() {
+                if actual.as_deref() != Some(saved.model.as_str()) {
+                    return Err("Rbitnet is serving a different model".into());
+                }
+            }
+            return Ok(());
+        }
+        if !owned {
+            return Err("A different Rbitnet server is already running".into());
+        }
+    } else if owned {
+        return Err("Rbitnet is running but not responding".into());
     }
-    std::net::TcpListener::bind(address).map_err(|e| format!("{address}: {e}"))?;
     let selected = if let Some(size) = requested {
         let plan = recommendation(data).ok_or("Existing Rbitnet configuration")?;
         let model = match size {
             "1B" => SMALL,
-            "3B" if plan["size"] != "1B" => LARGE,
-            "35B-A3B" if plan["size"] == QWEN.size => QWEN,
+            "3B" if restore.is_some() || plan["size"] != "1B" => LARGE,
+            "35B-A3B" if restore.is_some() || plan["size"] == QWEN.size => QWEN,
             _ => return Err("Model unavailable. Refresh the catalogue.".into()),
         };
-        Some((model, plan["cuda"] == true))
+        let gpu = plan["cuda"] == true && (size != "3B" || plan["size"] != "1B");
+        Some((model, gpu))
     } else {
         None
     };
-    let cli = match executable(data) {
-        Some(path) => path,
-        None if restore.is_some() => return Err("Rbitnet is no longer installed".into()),
-        None => install(destination(data)).await?,
+    if switching && owned {
+        stop_child(&mut server).await;
+    }
+    std::net::TcpListener::bind(address).map_err(|e| format!("{address}: {e}"))?;
+    if restore.is_none() && needs_model {
+        // Never revive an older route while the new model is partially downloaded.
+        clear_managed(data)?;
+    }
+    let cli = match restore {
+        Some(saved) => saved_executable(data, saved).ok_or("Rbitnet is no longer installed")?,
+        None => match executable(data) {
+            Some(path) => path,
+            None => install(destination(data)).await?,
+        },
     };
     let executable_id = profile_id(&cli);
-    if restore.is_some_and(|m| m.executable_id != executable_id) {
-        return Err("Rbitnet executable path changed".into());
-    }
     let mut command = Command::new(cli);
     #[cfg(windows)]
     command.creation_flags(0x08000000);
@@ -1022,9 +1074,10 @@ mod tests {
             executable_id: "test".into(),
         };
         save_managed(dir.path(), &saved).unwrap();
-        let stored: ManagedModel =
-            serde_json::from_slice(&std::fs::read(managed_path(dir.path())).unwrap()).unwrap();
+        let stored = read_managed(dir.path()).unwrap();
         assert_eq!(stored.size.as_deref(), Some("1B"));
+        clear_managed(dir.path()).unwrap();
+        assert!(read_managed(dir.path()).is_none());
         let mut command = Command::new(CLI);
         let error = prepare_model(dir.path(), SMALL, &mut command, true)
             .await

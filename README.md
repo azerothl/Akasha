@@ -221,6 +221,10 @@ Cliquez sur **Ouvrir le chat** et envoyez votre premier message.
 Lors d’un arrêt normal, Akasha ferme le serveur Rbitnet qu’il a lancé.
 Au démarrage suivant, il tente de relancer le modèle local si une route principale
 l’utilise toujours et si le serveur et les poids sont encore installés.
+Une nouvelle installation interrompue garde la priorité sur l’ancien modèle.
+Si la VRAM disponible a diminué, Akasha conserve le modèle installé et peut
+l’exécuter sur CPU. Pour Qwen4, ce repli requiert au moins 32 Gio de RAM
+et peut être sensiblement plus lent.
 En cas de fichiers manquants, relancez l’installation depuis le Cookbook.
 
 
