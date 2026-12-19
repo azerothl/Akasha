@@ -21,6 +21,10 @@ pub(crate) fn unavailable(message: &str) -> &'static str {
 }
 
 pub(crate) fn is_query(message: &str) -> bool {
+    is_chat_query(message, false)
+}
+
+pub(crate) fn is_chat_query(message: &str, personal: bool) -> bool {
     let text = crate::consumer_workflow::user_text(message).trim().to_lowercase();
     if text.len() > 600 || !text.contains('?') {
         return false;
@@ -28,14 +32,17 @@ pub(crate) fn is_query(message: &str) -> bool {
     let question = text.split('?').next().unwrap_or_default();
     let lead_question = question.strip_prefix("after the restart, ").unwrap_or(question);
     let recall = [
-        "en vigueur", "t'ai donné", "t’ai donné",
+        "t'ai donné", "t’ai donné",
         "t’ai-je donné", "t'ai-je donné", "as-tu retenu", "after the restart",
         "did i give", "i gave you", "i ask you to remember",
     ];
     let lead = ["quel ", "quelle ", "what ", "rappelle", "remind"];
     let key = ["code", "référence", "repère", "passphrase", "reference", "identifier", "label"];
     lead.iter().any(|word| lead_question.starts_with(word))
-        && (is_session_scoped(question) || recall.iter().any(|word| question.contains(word)))
+        // "En vigueur" alone can refer to the current contents of an agent's
+        // workspace. Only explicit conversation recall bypasses a personal agent.
+        && (is_session_scoped(question) || recall.iter().any(|word| question.contains(word))
+            || (!personal && question.contains("en vigueur")))
         && question.split(|ch: char| !ch.is_alphanumeric()).any(|word| key.contains(&word))
 }
 
@@ -128,6 +135,14 @@ mod tests {
     use super::*;
     fn turn(content: &str) -> ConversationTurn {
         ConversationTurn { role: "user".into(), content: content.into() }
+    }
+
+    #[test]
+    fn personal_agent_keeps_file_questions_but_recalls_explicit_session_identifiers() {
+        assert!(!is_chat_query("Quel est le code en vigueur dans le fichier projet.txt ?", true));
+        assert!(is_chat_query("Quel est le code en vigueur dans cette discussion ?", true));
+        assert!(is_chat_query("Quel code t’ai-je donné ?", true));
+        assert!(is_chat_query("What code did I give you?", true));
     }
 
     #[test]

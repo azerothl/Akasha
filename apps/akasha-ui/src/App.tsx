@@ -40,6 +40,8 @@ import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
 import { FusionIcon, FusionMark } from "./components/FusionMark";
 import { FusionThreads } from "./components/FusionThreads";
+import { PersonalAgents } from "./components/PersonalAgents";
+import { usePersonalAgents, owner as chatOwner, newSession } from "./hooks/usePersonalAgents";
 import { FusionMission, type MissionDetails } from "./components/FusionMission";
 import { FusionWorkspace } from "./components/FusionWorkspace";
 import { FusionDialog, FusionProposal, FusionSaveNote } from "./components/FusionDialogs";
@@ -1497,6 +1499,14 @@ function App() {
   const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerModeInitial);
   const [chatWebSearch, setChatWebSearch] = useState(() => localStorage.getItem(CHAT_WEB_SEARCH_KEY) === "1");
   const [chatIncognito, setChatIncognito] = useState(() => localStorage.getItem(CHAT_INCOGNITO_KEY) === "1");
+  function changeChatIncognito(enabled: boolean) {
+    setChatIncognito(enabled);
+    try {
+      localStorage.setItem(CHAT_INCOGNITO_KEY, enabled ? "1" : "0");
+    } catch {
+      /* Storage unavailable. Keep the current session private. */
+    }
+  }
   const [chatDualPane, setChatDualPane] = useState(() => localStorage.getItem(CHAT_DUAL_PANE_KEY) === "1");
   const [dualPaneSessionId, setDualPaneSessionId] = useState<string | null>(null);
   const { ref: historyPanelRef, open: rightSidebarOpen, setOpen: setTaskSidebarOpen, dismiss: closeDrawer } =
@@ -1895,6 +1905,9 @@ function App() {
   }, []);
 
   useConsumerProfile(fetchSystemEndpoint, !!health?.ok);
+  const personalAgents = usePersonalAgents(fetchSystemEndpoint, !!health?.ok);
+  const profileId = chatOwner(sessionId);
+  const activeProfile = personalAgents.profiles.find(p => p.id === profileId);
   useEffect(()=>{if(!health?.ok)return;let disposed=false;void fetchSystemEndpoint("/api/privacy").then(result=>{if(!disposed&&result.ok)setConsumerBuild(JSON.parse(result.text).consumer_beta_build===true);}).catch(()=>{});return()=>{disposed=true;};},[health?.ok,fetchSystemEndpoint]);
   const cookbookRecipeHandlers = useMemo<CookbookRecipeHandlers>(
     () => ({
@@ -2958,7 +2971,7 @@ function App() {
           }
           if (data.turns?.length) {
             setMessages(historyRows(data.session_id, data.turns));
-          } else {
+          } else if (!chatOwner(data.session_id)) {
             // Session empty: onboarding, proactive check-in, or first-today greeting.
             try {
               const profile = await invoke<{ how_to_call?: string; onboarding_completed?: boolean }>("get_user_profile", { port: DAEMON_PORT });
@@ -3125,7 +3138,7 @@ function App() {
     async (sourceId: string) => {
       const src = chatThreads.find((th) => th.id === sourceId);
       if (!src) return;
-      const newId = crypto.randomUUID();
+      const newId = newSession(chatOwner(sourceId));
       const now = new Date().toISOString();
       let copied: Array<{ role: "user" | "assistant" | "system"; text: string }> = [];
       if (sourceId === sessionIdRef.current) {
@@ -3199,9 +3212,9 @@ function App() {
     return set;
   }, [activeWorkTasks]);
 
-  const createChatThread = useCallback(() => {
+  const createChatThread = useCallback((agentId?: string) => {
     resetThreadContext();
-    const id = crypto.randomUUID();
+    const id = newSession(agentId);
     historyVersion.current++;
     setHistoryLoading(false);
     const now = new Date().toISOString();
@@ -5872,7 +5885,7 @@ function App() {
     } else if (noteCtx) {
       messageToSend = buildMessageWithNoteContext(userMessage, noteCtx, locale);
     }
-    if (chatWebSearch && !userMessage.startsWith("/")) {
+    if (!profileId && chatWebSearch && !userMessage.startsWith("/")) {
       // A preference in the agent context; tools_policy remains the authority for web access.
       messageToSend += locale === "en"
         ? "\n\n[Response preference: prefer web_search to verify current information and cite the sources used. If web search is unavailable, say so explicitly.]"
@@ -5952,7 +5965,7 @@ function App() {
         queueMode: steerTarget ? deliveryMode : undefined,
         targetTaskId: steerTarget,
         incognito: chatIncognito ? true : undefined,
-        composerMode: composerMode !== "agent" ? composerMode : undefined,
+        composerMode: !profileId && composerMode !== "agent" ? composerMode : undefined,
         port: DAEMON_PORT,
       });
       // Changing conversations before IPC acknowledges must not switch us back
@@ -6230,7 +6243,17 @@ function App() {
               <FusionIcon name="search" /><span className="fusion-nav-label">{en ? "Search" : "Rechercher"}</span><kbd>Ctrl K</kbd>
             </button>
             <AppNavigation tab={tab} setTab={(t) => { setTab(t); setMobileSidebarOpen(false); }} t={t} simple={isSimpleMode} collapsed={sidebarNavCollapsed} />
-            <FusionThreads threads={sortedChatThreads} activeId={sessionId ?? ""} locale={locale}
+            <PersonalAgents agents={personalAgents} en={en} threads={sortedChatThreads} active={sessionId}
+              start={id => {
+                setTab("chat"); setConsumerHome(false); setMobileSidebarOpen(false);
+                createChatThread(id);
+                requestAnimationFrame(() => chatInputRef.current?.focus());
+              }}
+              select={id => {
+                setTab("chat"); setConsumerHome(false); setMobileSidebarOpen(false);
+                void selectChatThread(id);
+              }} />
+            <FusionThreads threads={sortedChatThreads.filter(t => !personalAgents.profiles.some(p => p.id === chatOwner(t.id)))} activeId={sessionId ?? ""} locale={locale}
               onSelect={id => {
                 setTab("chat");
                 setConsumerHome(false);
@@ -6950,8 +6973,8 @@ function App() {
                   parseAskUser={parseAskUserMessage}
                   onPathClick={handlePathClick}
                   userAvatar={userAvatar}
-                  agentAvatar={agentProfile.avatar}
-                  agentName={agentProfile.name || "Akasha"}
+                  agentAvatar={profileId ? undefined : agentProfile.avatar}
+                  agentName={activeProfile?.name || agentProfile.name || "Akasha"}
                   onOpenTaskDetail={openChatTaskDetail}
                   taskDetailLabel={t("chat.view_task_detail")}
                   renderAskUserChoice={(choice, j, row, ask) => {
@@ -7546,7 +7569,11 @@ function App() {
                   )}
                 </div>
                 <div className="fusion-composer-options">
-                  <ChatCompositionBar
+                  {profileId ? <div className="active-personal-agent">
+                    <strong>{activeProfile?.name ?? (en ? "Personal agent" : "Agent personnalisé")}</strong>
+                    <span>{activeProfile?.chat.provider === "default" ? "Akasha" : activeProfile?.chat.provider}</span>
+                    <label><input type="checkbox" checked={chatIncognito} onChange={e => changeChatIncognito(e.target.checked)} /> Incognito</label>
+                  </div> : <ChatCompositionBar
                     locale={locale}
                     agentMode={chatAgentMode}
                     onAgentModeChange={(v) => {
@@ -7576,16 +7603,9 @@ function App() {
                       }
                     }}
                     incognito={chatIncognito}
-                    onIncognitoChange={(v) => {
-                      setChatIncognito(v);
-                      try {
-                        localStorage.setItem(CHAT_INCOGNITO_KEY, v ? "1" : "0");
-                      } catch {
-                        /* ignore */
-                      }
-                    }}
+                    onIncognitoChange={changeChatIncognito}
                     disabled={loading}
-                  />
+                  />}
                   <div className="input-group-append">
                     <button
                       type="button"

@@ -2041,6 +2041,9 @@ pub async fn try_handle(
     ctx: &RouteCtx<'_>,
 ) -> Option<String> {
     let path = full_path(path_only, query_str);
+    if path == "/api/chat-agents" || path == "/api/chat-agents/accounts" {
+        return Some(crate::chat_agents::endpoint(ctx.data_dir,method,&path,body).await);
+    }
     let store_path = ctx.store_path;
     let data_dir = ctx.data_dir;
     let progress = ctx.progress;
@@ -2442,7 +2445,7 @@ if method == "POST" && path == "/api/message" {
     let mut fork_meta_for_task: Option<serde_json::Value> = None;
     if let Some(parent_task_id) = fork_from_task_id.as_ref() {
         let parent_session_id = session_id.clone();
-        let fork_session_id = format!("fork-{}", Uuid::new_v4().simple());
+        let fork_session_id = crate::chat_agents::fork_id(&parent_session_id);
         if let Some(st) = short_term.as_ref() {
             let parent_turns = st.get_turns(&parent_session_id).await;
             let keep = fork_after_message_index
