@@ -122,7 +122,7 @@ impl Coverage {
         }
         (self.remount
             && has(&["persist", "conserv"])
-            && has(&["remont", "re-mont", "reload", "recharg"])
+            && has(&["remont", "re-mont", "reload", "recharg", "remount"])
             && !has(&[
                 "filtre",
                 "suppression",
@@ -171,7 +171,9 @@ impl Review {
             .split("Vérifications du daemon")
             .next()
             .unwrap_or("")
-            .to_lowercase();
+            .to_lowercase()
+            .replace("npm run test", "")
+            .replace("npm test", "");
         let requested_tests = request.split(|c: char| !c.is_alphabetic()).any(|w| {
             matches!(
                 w,
@@ -196,9 +198,19 @@ impl Review {
                 ["test", "couverture", "assertion", "coverage"]
                     .iter()
                     .any(|w| text.contains(w))
-                    && !["corriger", "réparer", "fix ", "fails", "échoue", "échouent"]
-                        .iter()
-                        .any(|w| text.contains(w))
+                    && ([
+                        "ajouter un test",
+                        "ajouter des tests",
+                        "écrire un test",
+                        "add a test",
+                        "add tests",
+                        "créer un test",
+                    ]
+                    .iter()
+                    .any(|w| text.contains(w))
+                        || !["corriger", "réparer", "fix ", "fails", "échoue", "échouent"]
+                            .iter()
+                            .any(|w| text.contains(w)))
             })
         {
             return Some("Aucun défaut produit indiqué. Ne bloque pas sur des tests additionnels facultatifs. Décris le défaut réel et son contre-exemple, ou approuve si le produit est conforme.");
@@ -345,6 +357,21 @@ it("une action inédite", () => {
             );
             assert!(r.changes_error(&["Corriger le tri décroissant"]).is_none());
         }
+    }
+    #[test]
+    fn build_receipt_is_not_a_request_for_extra_tests() {
+        let mut r=Review::for_ticket("Formulaire. Vérifications exécutées sur cette copie : npm run build et npm test, code de sortie 0.");
+        r.record("src/App.tsx", "onClick=");
+        r.record("src/test/studio-startup.test.tsx", "test(click)");
+        assert!(r
+            .changes_error(&[
+                "Ajouter un test pour vérifier que la soumission échoue.",
+                "Optionnel : ajouter un test de tri."
+            ])
+            .is_some());
+        assert!(r
+            .changes_error(&["Corriger le test de soumission qui échoue."])
+            .is_none());
     }
     #[test]
     fn budgets() {
