@@ -26,6 +26,8 @@ Pour changer le fournisseur principal de la catégorie conversation, saisissez `
 
 Les CLI traitent du texte et renvoient la réponse en fin de génération. Le compte et ses quotas restent gérés par le fournisseur. Autorisez le modèle distant sous la zone de saisie pour chaque demande. Il peut recevoir le rôle, l'historique et les résultats des outils. Un agent configuré explicitement sur un CLI ne bascule pas sur un autre fournisseur en cas d'échec.
 
-Pour Codex, Akasha crée un fil éphémère via `codex app-server` sur l’entrée et la sortie standard. Le CLI doit accepter une liste vide d’environnements pour le fil et chaque tour. Akasha refuse de démarrer la génération si le protocole ne propose pas cette isolation. Version testée sous Windows : `0.153.4`. Pour Claude Code, Akasha désactive les outils intégrés, Chrome et les serveurs MCP du CLI.
+Pour Codex, Akasha crée un fil éphémère via `codex app-server` sur l’entrée et la sortie standard. Le CLI doit accepter une liste vide d’environnements pour le fil et chaque tour et confirmer `isolatedDynamicTools` avec une liste vide d’outils. Sans cette confirmation, Akasha ne transmet pas le message. Utilisez une version récente de Codex telle que `0.179.0`, testée sous Windows. La version `0.153.4` est incompatible.
+
+Pour Claude Code, Akasha vérifie la présence des options de restriction, désactive les outils intégrés et Chrome et impose une configuration MCP vide.
 
 Voir les guides officiels de [Codex](https://developers.openai.com/codex/app-server/) et de [Claude Code](https://code.claude.com/docs/en/cli-reference).

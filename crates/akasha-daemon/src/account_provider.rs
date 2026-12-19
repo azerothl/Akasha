@@ -151,6 +151,18 @@ impl LLMProvider for Account {
                 "text",
                 "--tools",
                 "",
+                "--disallowedTools",
+                "*",
+                "Read",
+                "Bash",
+                "PowerShell",
+                "Glob",
+                "Grep",
+                "Agent",
+                "WebFetch",
+                "WebSearch",
+                "Edit",
+                "Write",
                 "--no-chrome",
                 "--permission-mode",
                 "dontAsk",
@@ -175,6 +187,31 @@ impl LLMProvider for Account {
                     )
                 })?
         } else {
+            let help = tokio::time::timeout(
+                timeout.min(Duration::from_secs(8)),
+                self.command()?
+                    .current_dir(dir.path())
+                    .arg("--help")
+                    .output(),
+            )
+            .await
+            .map_err(|_| ProviderError::Timeout)?
+            .map_err(|_| ProviderError::Unavailable)?;
+            let flags = String::from_utf8_lossy(&help.stdout);
+            if !help.status.success()
+                || ![
+                    "--tools ",
+                    "--disallowedTools",
+                    "--strict-mcp-config",
+                    "--no-chrome",
+                ]
+                .iter()
+                .all(|flag| flags.contains(flag))
+            {
+                return Err(ProviderError::Api(
+                    "Mettez à jour Claude Code pour isoler les outils.".into(),
+                ));
+            }
             if model != "default" {
                 cmd.args(["--model", model]);
             }
@@ -270,6 +307,13 @@ async fn codex_text(
             doc.pointer("/properties/environments").is_some(),
             "Codex lacks environment isolation"
         );
+        if name == "ThreadStartParams" {
+            ensure!(
+                doc.pointer("/properties/isolatedDynamicTools").is_some()
+                    && doc.pointer("/properties/dynamicTools").is_some(),
+                "Codex lacks native tool isolation"
+            );
+        }
     }
     let mut child = cmd.spawn()?;
     let mut input = child.stdin.take().context("missing input")?;
@@ -333,10 +377,17 @@ async fn codex_text(
                 next = json!({"id":4,"method":"thread/start","params":{
                     "ephemeral":true,"model":selected,"modelProvider":"openai",
                     "approvalPolicy":"never","sandbox":"read-only","environments":[],
+                    "isolatedDynamicTools":true,"dynamicTools":[],
+                    "baseInstructions":"Answer as a text model.",
+                    "developerInstructions":"Never execute operations. Only Akasha may run tools.",
                     "selectedCapabilityRoots":[],"config":config
                 }});
             }
             Some(4) => {
+                ensure!(
+                    result["isolatedDynamicTools"] == true,
+                    "Codex did not isolate tools"
+                );
                 let id = result
                     .pointer("/thread/id")
                     .and_then(Value::as_str)
