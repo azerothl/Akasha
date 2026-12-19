@@ -39,9 +39,15 @@ async fn stop_child(server: &mut Option<Child>) {
     if let Some(child) = server.as_mut() {
         // Tokio's kill() also waits for the child to exit.
         if let Err(error) = child.kill().await {
-            tracing::warn!(%error, "Could not stop managed Rbitnet server");
-            return;
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                tracing::warn!(%error, "Retrying managed Rbitnet shutdown");
+                if let Err(retry_error) = child.kill().await {
+                    tracing::warn!(%retry_error, "Could not stop managed Rbitnet server");
+                }
+            }
         }
+        // Keep the handle visible across awaits, then always drop it so
+        // kill_on_drop can make a final attempt and the slot cannot go stale.
         *server = None;
     }
 }
@@ -813,8 +819,14 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| e.to_string())?;
+    let needs_model = requested.is_some()
+        || std::env::var_os("RBITNET_MODEL").is_some_and(|path| !path.is_empty());
     if crate::cookbook_models::probe_rbitnet(&client, base).await.0 {
-        return Ok(());
+        return if needs_model {
+            wait_until_ready(None, &client, base, true).await
+        } else {
+            Ok(())
+        };
     }
     if let Some(child) = server.as_mut() {
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
@@ -857,7 +869,7 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
     // Register the child before the first await so shutdown can reap it even
     // when the readiness future is cancelled.
     let child = server.insert(child);
-    let result = wait_until_ready(child, &client, base, selected.is_some()).await;
+    let result = wait_until_ready(Some(child), &client, base, needs_model).await;
     if result.is_err() {
         stop_child(&mut server).await;
     }
@@ -865,7 +877,7 @@ async fn start_inner(data: &Path, base: &str, requested: Option<&str>) -> Result
 }
 
 async fn wait_until_ready(
-    child: &mut Child,
+    mut child: Option<&mut Child>,
     client: &reqwest::Client,
     base: &str,
     needs_model: bool,
@@ -873,8 +885,10 @@ async fn wait_until_ready(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("Rbitnet exited ({status})"));
+        if let Some(child) = child.as_mut() {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                return Err(format!("Rbitnet exited ({status})"));
+            }
         }
         if crate::cookbook_models::probe_rbitnet(client, base).await.0 {
             if needs_model && !model_ready(client, base).await? {
@@ -919,7 +933,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for status in ["503 Service Unavailable", "200 OK"] {
+            let models = ("GET /v1/models ", "200 OK", r#"{"data":[{"id":"local"}]}"#);
+            for (request, status, body) in [
+                models,
+                ("GET /ready ", "503 Service Unavailable", ""),
+                models,
+                ("GET /ready ", "200 OK", ""),
+            ] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut lines = BufReader::new(&mut socket).lines();
                 assert!(lines
@@ -927,7 +947,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
-                    .starts_with("GET /ready "));
+                    .starts_with(request));
                 while let Some(line) = lines.next_line().await.unwrap() {
                     if line.is_empty() {
                         break;
@@ -936,7 +956,7 @@ mod tests {
                 socket
                     .write_all(
                         format!(
-                            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()
                         )
                         .as_bytes(),
                     )
@@ -945,8 +965,13 @@ mod tests {
             }
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        assert!(!model_ready(&client, &base).await.unwrap());
-        assert!(model_ready(&client, &base).await.unwrap());
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_until_ready(None, &client, &base, true),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         server.await.unwrap();
     }
 
