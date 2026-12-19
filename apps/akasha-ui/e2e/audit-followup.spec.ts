@@ -14,6 +14,7 @@ async function fixture(page:Page, locale='fr', mode='simple', existing=false) {
     if(p==='/'||p==='/api/status')json={status:'ok'};
     else if(p==='/api/tasks')json={tasks:[{id:rootId,status:'running',label:'[Composer mode: ask] private prompt…',created_at:new Date().toISOString()}]};
     else if(p==='/api/notes')json={notes:[]};
+    else if(p==='/api/chat-agents')json={profiles:[]};
     else if(p==='/api/tools/policy')json={policy:{web_search_enabled:true}};
     else if(p==='/api/research/deep/start'){await route.fulfill({status:400,json:{error:'missing_topic'}});return;}
     await route.fulfill({status:200,json});

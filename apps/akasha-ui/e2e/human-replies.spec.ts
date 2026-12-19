@@ -26,6 +26,9 @@ test.beforeEach(async ({ page }) => {
     Object.assign(window, { humanReplyFixture: state, __TAURI_INTERNALS__: {
       invoke: async (command: string, args: Record<string, unknown>) => {
         if (command === "check_health") return { ok: true, port: 3876 };
+        if (command === "daemon_get_text" && args?.path === "/api/chat-agents") {
+          return { ok: true, status: 200, text: JSON.stringify({ profiles: [] }) };
+        }
         if (command === "get_pending_human_input") return { pending: state.pending.map(p => ({ ...p })) };
         if (command === "post_task_human_reply") {
           state.replies.push(args);
@@ -49,6 +52,7 @@ test.beforeEach(async ({ page }) => {
     } });
   });
   await page.route("**/__e2e_daemon/**", route => route.fulfill({ json: { status: "ok", tasks: [] } }));
+  await page.route("**/__e2e_daemon/api/chat-agents", route => route.fulfill({ json: { profiles: [] } }));
   await page.goto("/");
   await page.locator(".global-human-input-banner button").click();
   await expect(page.getByRole("dialog", { name: "Action requise" })).toBeVisible();
