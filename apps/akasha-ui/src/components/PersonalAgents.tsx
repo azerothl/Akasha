@@ -15,6 +15,7 @@ export function PersonalAgents({ agents, en, threads, active, start, select }: {
   const [accounts, setAccounts] = useState<Record<string,string>>({});
   const dialog = useRef<HTMLDialogElement>(null);
   const provider = draft?.chat.provider;
+  const invalidModel = draft && !/^[a-zA-Z0-9._:/][a-zA-Z0-9._:/-]{0,127}$/.test(draft.chat.model);
   const editing = agents.profiles.some(p => p.id === draft?.id);
   function open(p?: Profile) {
     setError(false);
@@ -70,7 +71,8 @@ export function PersonalAgents({ agents, en, threads, active, start, select }: {
           <option value="codex">Codex · ChatGPT</option><option value="claude-code">Claude Code</option>
         </select></label>
         {provider !== "default" && <>
-          <label>{en ? "Model (default uses the CLI choice)" : "Modèle (default reprend le choix du CLI)"}<input required pattern="[a-zA-Z0-9._:/\\-]+" maxLength={128} value={draft.chat.model} onChange={e => setDraft({...draft,chat:{...draft.chat,model:e.target.value}})} /></label>
+          <label>{en ? "Model (default uses the CLI choice)" : "Modèle (default reprend le choix du CLI)"}<input required aria-invalid={invalidModel} maxLength={128} value={draft.chat.model} onChange={e => setDraft({...draft,chat:{...draft.chat,model:e.target.value}})} /></label>
+          {invalidModel && <small role="alert">{en ? "Invalid model name" : "Nom de modèle invalide"}</small>}
           <small role="status">{status === "connected" ? (en ? "CLI connected" : "CLI connecté") : !status ? "…" :
             (en ? "Check installation and sign in with " : "Vérifiez l’installation et connectez-vous avec ")}{status && status !== "connected" && <code>{provider === "codex" ? "codex login" : "claude auth login"}</code>}
             {" "}<button type="button" className="btn-secondary" onClick={check}>{en ? "Check" : "Vérifier"}</button></small>
@@ -82,7 +84,7 @@ export function PersonalAgents({ agents, en, threads, active, start, select }: {
         {editing && <label><input type="checkbox" checked={draft.chat.archived} onChange={e=>setDraft({...draft,chat:{...draft.chat,archived:e.target.checked}})} />{en?"Archive and keep chats":"Archiver et conserver les discussions"}</label>}
         {error && <p role="alert">{en ? "Could not save this agent." : "Impossible d’enregistrer cet agent."}</p>}
         <footer><button type="button" className="btn-secondary" onClick={()=>setDraft(undefined)}>{en ? "Cancel" : "Annuler"}</button>
-          <button className="btn-primary" disabled={busy || !draft.name.trim()}>{editing ? (en ? "Save" : "Enregistrer") : (en ? "Create and chat" : "Créer et discuter")}</button></footer>
+          <button className="btn-primary" disabled={busy || !draft.name.trim() || invalidModel}>{editing ? (en ? "Save" : "Enregistrer") : (en ? "Create and chat" : "Créer et discuter")}</button></footer>
       </form>
     </dialog>}
   </section>;

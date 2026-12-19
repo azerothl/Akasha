@@ -46,6 +46,7 @@ export function AgentToolPicker({ en, selected, change, fetcher }: {
     <legend>{en ? "Tools" : "Outils"} · {selected.length} / {names.size + missing.length}</legend>
     {failed && <small role="alert">{en ? "Catalogue unavailable" : "Catalogue indisponible"}</small>}
     <input type="search" value={query} onChange={e => setQuery(e.target.value)}
+      onKeyDown={e => { if (e.key === "Enter") e.preventDefault(); }}
       placeholder={en ? "Search tools" : "Rechercher un outil"} aria-label={en ? "Search tools" : "Rechercher un outil"} />
     <div className="agent-tools-actions">
       <button type="button" className="btn-secondary" disabled={!items.length} onClick={() => toggle(items.map(t => t.name), !all)}>

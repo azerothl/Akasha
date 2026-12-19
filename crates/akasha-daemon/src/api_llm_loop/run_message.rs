@@ -886,7 +886,7 @@ pub(crate) async fn run_message_via_llm(
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }
-    if personal.is_none() && !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
+    if !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
         && crate::session_fact::is_query(original)
     {
         // A miss or ambiguity must never fall back to global recall, tools or generation.
@@ -2436,7 +2436,12 @@ pub(crate) async fn run_message_via_llm(
             user_message
         )
     };
-    if personal.is_some() {current_prompt=message.clone();}
+    if let Some(chat) = &personal {
+        current_prompt = message.clone();
+        // Replace the main agent's context once. Later rounds append their
+        // read-only source results to this same conversation.
+        auxiliary_context.clone_from(&chat.history);
+    }
     let mut run_outcome = crate::task_outcome::RunOutcome::default();
     use crate::task_outcome::TerminationReason;
     let restricted_studio_role = crate::studio_role_policy::restricted_role(&assigned_agent);
@@ -3159,7 +3164,6 @@ pub(crate) async fn run_message_via_llm(
             let candle_prompt = if let Some(chat)=&personal {
                 request.prompt=current_prompt.clone();
                 request.system_prompt=Some(chat.instructions.clone());
-                request.conversation=(!chat.history.is_empty()).then(||chat.history.clone());
                 request.tools=None;
                 request.require_tool=false;
                 None

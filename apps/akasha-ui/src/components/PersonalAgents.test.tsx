@@ -45,9 +45,17 @@ it("saves a role, provider and explicit tool choice before opening the thread", 
   fireEvent.change(screen.getByLabelText("Nom"),{target:{value:"Scribe"}});
   fireEvent.change(screen.getByLabelText("Rôle et consignes"),{target:{value:"Relis"}});
   fireEvent.change(screen.getByRole("combobox"),{target:{value:"codex"}});
+  const model = screen.getByLabelText(/^Modèle /);
+  for (const value of ["-bad", "bad\\path"]) {
+    fireEvent.change(model, {target:{value}});
+    expect((screen.getByText("Créer et discuter") as HTMLButtonElement).disabled).toBe(true);
+  }
+  fireEvent.change(model, {target:{value:"default"}});
   fireEvent.click(await screen.findByText("Tout sélectionner"));
   expect((screen.getByLabelText("notes_list") as HTMLInputElement).checked).toBe(true);
   fireEvent.change(screen.getByLabelText("Rechercher un outil"),{target:{value:"write"}});
+  expect(fireEvent.keyDown(screen.getByLabelText("Rechercher un outil"), {key:"Enter"})).toBe(false);
+  expect(save).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Tout désélectionner (1)"));
   await screen.findByText(/CLI connecté/);
   fireEvent.click(screen.getByText("Créer et discuter"));

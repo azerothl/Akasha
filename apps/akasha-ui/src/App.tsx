@@ -1499,6 +1499,14 @@ function App() {
   const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerModeInitial);
   const [chatWebSearch, setChatWebSearch] = useState(() => localStorage.getItem(CHAT_WEB_SEARCH_KEY) === "1");
   const [chatIncognito, setChatIncognito] = useState(() => localStorage.getItem(CHAT_INCOGNITO_KEY) === "1");
+  function changeChatIncognito(enabled: boolean) {
+    setChatIncognito(enabled);
+    try {
+      localStorage.setItem(CHAT_INCOGNITO_KEY, enabled ? "1" : "0");
+    } catch {
+      /* Storage unavailable. Keep the current session private. */
+    }
+  }
   const [chatDualPane, setChatDualPane] = useState(() => localStorage.getItem(CHAT_DUAL_PANE_KEY) === "1");
   const [dualPaneSessionId, setDualPaneSessionId] = useState<string | null>(null);
   const { ref: historyPanelRef, open: rightSidebarOpen, setOpen: setTaskSidebarOpen, dismiss: closeDrawer } =
@@ -7564,7 +7572,7 @@ function App() {
                   {profileId ? <div className="active-personal-agent">
                     <strong>{activeProfile?.name ?? (en ? "Personal agent" : "Agent personnalisé")}</strong>
                     <span>{activeProfile?.chat.provider === "default" ? "Akasha" : activeProfile?.chat.provider}</span>
-                    <label><input type="checkbox" checked={chatIncognito} onChange={e => setChatIncognito(e.target.checked)} /> Incognito</label>
+                    <label><input type="checkbox" checked={chatIncognito} onChange={e => changeChatIncognito(e.target.checked)} /> Incognito</label>
                   </div> : <ChatCompositionBar
                     locale={locale}
                     agentMode={chatAgentMode}
@@ -7595,14 +7603,7 @@ function App() {
                       }
                     }}
                     incognito={chatIncognito}
-                    onIncognitoChange={(v) => {
-                      setChatIncognito(v);
-                      try {
-                        localStorage.setItem(CHAT_INCOGNITO_KEY, v ? "1" : "0");
-                      } catch {
-                        /* ignore */
-                      }
-                    }}
+                    onIncognitoChange={changeChatIncognito}
                     disabled={loading}
                   />}
                   <div className="input-group-append">
