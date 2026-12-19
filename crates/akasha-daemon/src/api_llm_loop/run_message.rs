@@ -2381,6 +2381,15 @@ pub(crate) async fn run_message_via_llm(
     let mut run_outcome = crate::task_outcome::RunOutcome::default();
     use crate::task_outcome::TerminationReason;
     let restricted_studio_role = crate::studio_role_policy::restricted_role(&assigned_agent);
+    let kanban_budget = if code_studio_disk_task && session_id.starts_with("studio-kanban-") {
+        let project = session_id.trim_start_matches("studio-kanban-").rsplit_once('-').map(|x|x.0);
+        let ticket = clean_message.split_once("[Ticket Kanban obligatoire]\n- ticket_id: ")
+            .and_then(|(_, tail)|tail.lines().next()).map(str::trim).filter(|id|!id.is_empty());
+        match project.zip(ticket) {
+            Some((project,id)) => Some(crate::studio_ticket_budget::Budget::new(project,id,assigned_agent=="studio_reviewer")),
+            None => { abort_recovery!("Impossible de rattacher le budget au ticket Kanban"); }
+        }
+    } else { None };
     let scheduled_review = (code_studio_disk_task && assigned_agent == "studio_reviewer")
         .then(|| clean_message.split_once("[Ticket Kanban obligatoire]\n- ticket_id: "))
         .flatten()
@@ -3238,7 +3247,7 @@ pub(crate) async fn run_message_via_llm(
                     );
                 }
             }
-            if local_review.is_some() {
+            if local_review.is_some() && kanban_budget.is_none() {
                 // Scheduled review is a separate task, with no GoalTracker. Record
                 // receipts in checkpointed checks so recovery cannot reset usage.
                 let mut left = crate::studio_execution::default_goal_tokens();
@@ -3267,6 +3276,24 @@ pub(crate) async fn run_message_via_llm(
                 request.max_tokens = Some(request.max_tokens.unwrap_or(allowance).min(allowance));
             }
             let estimated_request_tokens=serde_json::to_vec(&request).map(|bytes|bytes.len() as u64).unwrap_or(request.prompt.len() as u64);
+            let ticket_limit = crate::studio_execution::default_goal_tokens();
+            let reservation = if let Some(budget) = &kanban_budget {
+                let output = request.max_tokens.unwrap_or(completion_max_tokens).min(completion_max_tokens);
+                match budget.reserve(&store_path,ticket_limit,estimated_request_tokens.div_ceil(3),output) {
+                    Ok(Some(r)) => {
+                        request.max_tokens=Some(r.output);
+                        Some(r)
+                    }
+                    result => {
+                        run_outcome.termination=TerminationReason::BudgetExhausted;
+                        reply_text=match result {
+                            Err(e)=>format!("Budget du ticket Kanban indisponible : {e}"),
+                            _=>format!("Budget cumulé du ticket Kanban insuffisant ({ticket_limit} jetons). Reprise automatique suspendue."),
+                        };
+                        break 'tool_rounds;
+                    }
+                }
+            } else { None };
             let (stream_tx, std_rx) = std::sync::mpsc::channel::<String>();
             let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             std::thread::Builder::new()
@@ -3495,6 +3522,17 @@ pub(crate) async fn run_message_via_llm(
                 match tokio::time::timeout(remaining, &mut stream_join).await {
                     Ok(Ok(Ok((resp, sent_canonical_candle_turn)))) => {
                         canonical_candle_turn = sent_canonical_candle_turn;
+                        if let (Some(budget),Some(r))=(&kanban_budget,reservation) {
+                            let (input,total)=resp.usage.as_ref().filter(|u|u.prompt_tokens>0)
+                                .map(|u|(u.prompt_tokens,u.prompt_tokens.saturating_add(u.completion_tokens)))
+                                .unwrap_or((r.input,r.total.max(r.input.saturating_add(resp.text.len() as u64))));
+                            run_outcome.checks.push(serde_json::json!({"kind":"kanban_usage","input":input,"total":total,"status":"recorded"}));
+                            if !matches!(budget.settle(&store_path,r,input,total,ticket_limit),Ok(true)) {
+                                run_outcome.termination=TerminationReason::BudgetExhausted;
+                                reply_text="Budget cumulé du ticket Kanban dépassé ou indisponible. Réponse non exécutée.".into();
+                                break 'tool_rounds;
+                            }
+                        }
                         if local_review.is_some() {
                             let (input, total) = resp.usage.as_ref()
                                 .filter(|u| u.prompt_tokens > 0)

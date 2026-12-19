@@ -169,6 +169,7 @@ pub(crate) mod studio_policy;
 
 pub(crate) mod studio_lsp;
 pub(crate) mod studio_kanban_dispatch;
+pub(crate) mod studio_ticket_budget;
 pub(crate) mod studio_planning;
 pub(crate) mod studio_progress;
 pub(crate) mod studio_dependencies;

@@ -215,6 +215,15 @@ async fn dispatch_idle_projects(
                 .cloned()
                 .collect()
         };
+        ready.retain(|ticket| {
+            if ticket.related_task_id.as_ref().and_then(|id|task_statuses.get(id)) == Some(&TaskStatus::Cancelled) {
+                return false;
+            }
+            let agent = ticket_agent_for_dispatch(ticket, &tickets);
+            crate::studio_ticket_budget::Budget::new(&project_id,&ticket.id,agent=="studio_reviewer")
+                .ready(store_path,crate::studio_execution::default_goal_tokens())
+                .unwrap_or_else(|e| { tracing::warn!(error=%e,"Cannot check Kanban budget"); false })
+        });
         ready.sort_by(|left, right| {
             ticket_dispatch_priority(left, &task_statuses)
                 .cmp(&ticket_dispatch_priority(right, &task_statuses))
