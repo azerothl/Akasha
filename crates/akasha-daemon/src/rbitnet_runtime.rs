@@ -837,6 +837,18 @@ fn clear_managed(data: &Path) -> Result<(), String> {
     }
 }
 
+// A custom CLI can support backends the packaged CUDA probe cannot detect.
+// Only choose a fallback when the user left backend selection to Akasha.
+fn configured_backend(explicit: bool, cuda_package: bool, restoring: bool) -> Option<&'static str> {
+    if explicit {
+        None
+    } else if cuda_package {
+        Some("cuda")
+    } else {
+        restoring.then_some("cpu")
+    }
+}
+
 fn saved_executable(data: &Path, saved: &ManagedModel) -> Option<PathBuf> {
     let root = data.join("runtimes/rbitnet").join(VERSION);
     // The CUDA distribution also supports CPU inference. A failed GPU probe
@@ -996,8 +1008,12 @@ async fn start_inner(
         let gpu = gpu && cuda_package;
         command.env("RBITNET_BACKEND", if gpu { "cuda" } else { "cpu" });
         prepare_model(data, model, &mut command, restore.is_some(), gpu).await?;
-    } else if cuda_package && std::env::var_os("RBITNET_BACKEND").is_none() {
-        command.env("RBITNET_BACKEND", "cuda");
+    } else if let Some(backend) = configured_backend(
+        std::env::var_os("RBITNET_BACKEND").is_some(),
+        cuda_package,
+        restore.is_some(),
+    ) {
+        command.env("RBITNET_BACKEND", backend);
     }
     let child = command
         .arg("serve")
@@ -1069,6 +1085,19 @@ async fn wait_until_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_backend_preserves_overrides_and_falls_back_on_restore() {
+        for cuda in [false, true] {
+            for restoring in [false, true] {
+                assert_eq!(configured_backend(true, cuda, restoring), None);
+            }
+        }
+        assert_eq!(configured_backend(false, false, false), None);
+        assert_eq!(configured_backend(false, false, true), Some("cpu"));
+        assert_eq!(configured_backend(false, true, true), Some("cuda"));
+        assert_eq!(configured_backend(false, true, false), Some("cuda"));
+    }
 
     #[tokio::test]
     async fn restore_preserves_model_choice_and_never_downloads_missing_files() {
