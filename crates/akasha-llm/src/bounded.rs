@@ -61,6 +61,21 @@ pub(crate) async fn complete_stream(
     }
     let deadline = tokio::time::Instant::now() + budget;
     for (index, entry) in routes.iter().enumerate() {
+        // A local Ollama runner may queue requests behind a long tool generation.
+        // Count that wait against the overall budget, not the first-token timer
+        // or the tool qualification timeout. Dropping the future releases the slot.
+        static OLLAMA_STUDIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _slot = if has_tools && entry.provider == "ollama" {
+            match tokio::time::timeout_at(deadline, OLLAMA_STUDIO.lock()).await {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    failures.push("ollama: studio_queue_timeout".to_string());
+                    break;
+                }
+            }
+        } else {
+            None
+        };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;

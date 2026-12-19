@@ -2381,6 +2381,21 @@ pub(crate) async fn run_message_via_llm(
     let mut run_outcome = crate::task_outcome::RunOutcome::default();
     use crate::task_outcome::TerminationReason;
     let restricted_studio_role = crate::studio_role_policy::restricted_role(&assigned_agent);
+    let scheduled_review = (code_studio_disk_task && assigned_agent == "studio_reviewer")
+        .then(|| clean_message.split_once("[Ticket Kanban obligatoire]\n- ticket_id: "))
+        .flatten()
+        .and_then(|(_, tail)| tail.lines().next())
+        .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id.trim()))
+        .filter(|t| t.status == "review" && t.review_agent == assigned_agent)
+        .map(|t| t.id);
+    let retry_review = |prompt: &mut String, outcome: &mut crate::task_outcome::RunOutcome| {
+        let Some(id) = scheduled_review.as_ref() else { return false };
+        let retries = outcome.checks.iter().filter(|c| c["kind"] == "review_retry").count();
+        if retries >= 2 { return false; }
+        outcome.checks.push(serde_json::json!({"kind":"review_retry","status":"retried","attempt":retries+1}));
+        prompt.push_str(&format!("\nAucun verdict enregistré. Inspecte les preuves avec read_file si nécessaire. Pas de run_command. Utilise maintenant un appel natif studio_review_ticket, ticket_id={id}, review_notes factuelles, outcome approved uniquement si vérifié ou changes_requested avec corrective_steps non vide. Pas de texte libre."));
+        true
+    };
     let guidance_changed=store.get_events(task_id).ok().is_some_and(|events|events.iter().any(|e|matches!(e.event_type.as_str(),"user_steering_applied"|"user_follow_up_applied")));
     let human_history=recovery_checkpoint.as_ref().is_some_and(|c|super::studio_conversation::scope_changed_by_human(c.waiting.as_ref(),&c.conversation));
     // Task.initial_message is a 500-character title/context excerpt. The original
@@ -3530,6 +3545,10 @@ pub(crate) async fn run_message_via_llm(
                             current_prompt.push_str(&if code_studio_disk_task {format!("\n[Transport rejection — no tool call from this response was executed] {retry_detail} Regenerate one complete operation using an advertised function and its literal keyword arguments. Do not mix formats or use legacy TOOL lines. Keep the arguments small and valid JSON. Re-read current ticket and file state before making any assumptions about earlier operations. Continue the requested implementation only after the repaired call succeeds.\n")}else{format!("\n[Transport rejection — no operation ran this round] {retry_detail} Regenerate one complete call to the requested tool using its advertised schema and the ORIGINAL exact arguments. Preserve completed receipts; never replay a successful operation. A proposed call is not an execution.\n")});
                             continue 'tool_rounds;
                         }
+                        if (error_text.contains("réponse vide") || error_text.contains("tool_protocol_error"))
+                            && retry_review(&mut current_prompt, &mut run_outcome) {
+                            continue 'tool_rounds;
+                        }
                         run_outcome.termination = if error_text.to_ascii_lowercase().contains("timeout") {TerminationReason::Timeout}else{TerminationReason::ProviderError};
                         reply_text = if provider_parse_error {
                             "Le fournisseur LLM a rejeté le JSON d’un appel d’outil. La tâche s’est arrêtée et cet appel n’a pas été exécuté. Des opérations précédentes peuvent avoir abouti : vérifiez l’état du projet avant de relancer ou choisissez un autre modèle.".to_string()
@@ -3600,6 +3619,7 @@ pub(crate) async fn run_message_via_llm(
             // any effect, with the physical/tool guards still enforced. Persist its
             // marker in checks so a restart cannot reset this retry allowance.
             if literal_file_call.is_none() && response.trim().is_empty() {
+                if retry_review(&mut current_prompt, &mut run_outcome) { continue; }
                 if code_studio_disk_task && scope_unchanged && super::studio_completion::can_retry_empty(&explicit_file_goals,run_outcome.successful_tool_calls,run_outcome.failed_tool_calls,&run_outcome.checks) {
                     run_outcome.checks.push(serde_json::json!({"kind":"empty_generation_retry","status":"retried","attempt":1,"detail":"Empty response before any tool effect; a real operation is still required. A second empty generation remains model_empty."}));
                     current_prompt=format!("{delivered_prompt}\n[Empty generation retry — no tool operation ran]\nYour previous generation was empty. Execute the explicitly requested file operations with real tools, in their requested order and exact contents. A final claim cannot replace an operation. After the confirmed operations, finish normally.");
@@ -3704,6 +3724,12 @@ pub(crate) async fn run_message_via_llm(
                 }
             }
             let mut no_parseable_tools_this_round = parsed_tool_calls.is_none();
+            if no_parseable_tools_this_round && scheduled_review.is_some() {
+                if retry_review(&mut current_prompt, &mut run_outcome) { continue; }
+                run_outcome.termination = TerminationReason::VerificationFailed;
+                reply_text = "Revue incomplète, aucun verdict enregistré sur le ticket.".into();
+                break 'tool_rounds;
+            }
             let unparsed_chat_call = !requested_tool_example && crate::chat_contract::unparsed_tool_request(&response);
             if !code_studio_disk_task && no_parseable_tools_this_round
                 && (unparsed_chat_call || crate::chat_contract::unfinished_action_promise(clean_message, &response)) {
@@ -6103,6 +6129,13 @@ pub(crate) async fn run_message_via_llm(
                 }
                 if code_studio_disk_task {
                     if let Ok(Some(mut checkpoint))=crate::studio_recovery::load(&store_path,task_id,false){checkpoint.round=round;checkpoint.prompt=current_prompt.clone();checkpoint.conversation=conversation.clone();checkpoint.phase="after_tools".into();checkpoint.waiting=None;checkpoint.outcome=run_outcome.clone();if let Err(error)=crate::studio_recovery::save(&store_path,&checkpoint){run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}}
+                }
+                if let Some(ticket) = scheduled_review.as_ref()
+                    .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
+                    .filter(|t| t.status != "review" && t.review_outcome.is_some()
+                        && t.related_task_id.as_deref() == Some(task_id.to_string().as_str())) {
+                    reply_text = format!("Revue {} enregistrée. {}", ticket.review_outcome.unwrap_or_default(), ticket.review_notes.unwrap_or_default());
+                    break 'tool_rounds;
                 }
                 if let Some(goal)=goal_tracker.as_mut().filter(|goal| goal_boundary_attempt && goal.ready_for_tool_boundary(&tool_disk_workspace_root)) {
                     if !matches!(store.get(task_id).ok().flatten().map(|task|task.status),Some(TaskStatus::Running)) {break 'tool_rounds;}
