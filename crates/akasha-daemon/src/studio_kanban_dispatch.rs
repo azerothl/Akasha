@@ -255,6 +255,9 @@ async fn dispatch_idle_projects(
                 "depends_on_ticket_ids": ticket.depends_on_ticket_ids,
                 "acceptance_criteria": ticket.acceptance_criteria,
                 "description": ticket.description,
+                "review_outcome": ticket.review_outcome,
+                "review_notes": ticket.review_notes,
+                "corrective_steps": ticket.corrective_steps,
             })
         });
         let selected_agent = selected_ticket
@@ -711,10 +714,19 @@ fn incomplete_task_context(
         return None;
     }
     let task_uuid = uuid::Uuid::parse_str(task_id).ok()?;
-    let outcome = TaskStore::open(store_path)
-        .ok()?
-        .get_outcome(task_uuid)
-        .ok()??;
+    let store = TaskStore::open(store_path).ok()?;
+    // A reviewer returns work to its author. A file mutation is not expected
+    // from that read-only task. Check the actual owner so a later stalled
+    // implementation is still reported even if the previous verdict remains.
+    if ticket.review_outcome.as_deref() == Some("changes_requested")
+        && !ticket.corrective_steps.is_empty()
+        && store.get(task_uuid).ok().flatten().is_some_and(|task| {
+            task.assigned_agent == "studio_reviewer" && task.assigned_agent == ticket.review_agent
+        })
+    {
+        return None;
+    }
+    let outcome = store.get_outcome(task_uuid).ok()??;
     let acceptance_verified = outcome
         .get("acceptance_verified")
         .and_then(serde_json::Value::as_bool)

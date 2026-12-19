@@ -5,6 +5,7 @@ mod chat_rounds;
 mod alternative_source;
 pub(crate) mod chat_context;
 mod run_message;
+mod studio_turn;
 mod summit;
 mod studio_conversation;
 mod studio_completion;

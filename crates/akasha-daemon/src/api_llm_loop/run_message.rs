@@ -2388,6 +2388,11 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id.trim()))
         .filter(|t| t.status == "review" && t.review_agent == assigned_agent)
         .map(|t| t.id);
+    let mut local_review = scheduled_review.as_ref()
+        .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
+        .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
+        .map(|_| super::studio_turn::Review::default());
+    let mut last_prompt_tokens = 0u64;
     let retry_review = |prompt: &mut String, outcome: &mut crate::task_outcome::RunOutcome| {
         let Some(id) = scheduled_review.as_ref() else { return false };
         let retries = outcome.checks.iter().filter(|c| c["kind"] == "review_retry").count();
@@ -2931,6 +2936,18 @@ pub(crate) async fn run_message_via_llm(
                 current_prompt.push_str("\n[Stalled goal repair phase] Repeated surveys or failed checks have not changed the project. This turn prioritizes already permitted repair functions and retains source reads and verification commands needed for the repair. Read an implicated file when needed, then prefer one small targeted correction with search_replace, edit_file or apply_patch using the inspected current version. Preserve unrelated code and avoid a whole-file rewrite when a patch suffices, unless the original request explicitly requires a full rewrite. Do not repeat the failed command. No completed write is implied by a plan. If the recorded blocker is truly irreparable with these permissions, report that precise blocker.\n");
             }
             let compact_text_only = compact_text_only || (attachment_read_repaired && scope_unchanged);
+            let initial_write = execution_worker && scope_unchanged && active_repository_rules.is_empty()
+                && goal_tracker.is_some() && run_outcome.successful_tool_calls == 0
+                && run_outcome.failed_tool_calls == 0 && !literal_only && compiler_repair.is_none()
+                && clean_message.contains("Première opération write_code path=src/App.tsx expected_version=")
+                && clean_message.contains("Application en préparation");
+            if let Some(review) = local_review.as_ref() {
+                if let Some(path) = review.next() {
+                    current_prompt.push_str(&format!("\nRevue indépendante : lis maintenant {path} avec read_file full=true. Pas de verdict avant lecture des deux fichiers."));
+                } else {
+                    current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Cherche un contre-exemple. Une inspection du code peut suffire si le comportement est clair. Ne refuse pas uniquement pour manque de tests supplémentaires. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
+                }
+            }
             let native_tools=if code_studio_disk_task && std::env::var("AKASHA_STUDIO_NATIVE_TOOLS").ok().as_deref()!=Some("0") {
                 tools_executor_snapshot.as_ref().and_then(|exec| {
                     let mut names:Vec<String>=crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name).collect();
@@ -2940,6 +2957,12 @@ pub(crate) async fn run_message_via_llm(
                         crate::studio_capabilities::select_native_names(names,
                             run_outcome.checks.iter().rev().find(|check|check["kind"]=="native_catalogue_discovery").and_then(|check|check["tool"].as_str()))
                     };
+                    if initial_write && names.iter().any(|n| n == "write_code") {
+                        names.retain(|n| n == "write_code");
+                    }
+                    if local_review.as_ref().and_then(|r| r.next()).is_some() && names.iter().any(|n| n == "read_file") {
+                        names.retain(|n| n == "read_file");
+                    }
                     if repair_focus_this_turn && !literal_only {
                         names=crate::studio_capabilities::select_repair_names(names);
                         if build_repair_focus {
@@ -3201,6 +3224,17 @@ pub(crate) async fn run_message_via_llm(
                     );
                 }
             }
+            if let Some(goal) = goal_tracker.as_mut().filter(|_| last_prompt_tokens > 0) {
+                let left = goal.goal.max_tokens.saturating_sub(goal.state.tokens_used);
+                let allowance = super::studio_turn::available(left, last_prompt_tokens, completion_max_tokens);
+                if allowance == 0 {
+                    run_outcome.termination = TerminationReason::BudgetExhausted;
+                    reply_text = format!("Budget restant : {left} jetons. Dernier contexte facturé : {last_prompt_tokens}. Nouvel appel évité, réussite non confirmée.");
+                    let _ = goal.save(&store_path, task_id, "budget_exhausted", &reply_text);
+                    break 'tool_rounds;
+                }
+                request.max_tokens = Some(request.max_tokens.unwrap_or(allowance).min(allowance));
+            }
             let estimated_request_tokens=serde_json::to_vec(&request).map(|bytes|bytes.len() as u64).unwrap_or(request.prompt.len() as u64);
             let (stream_tx, std_rx) = std::sync::mpsc::channel::<String>();
             let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3432,6 +3466,9 @@ pub(crate) async fn run_message_via_llm(
                         canonical_candle_turn = sent_canonical_candle_turn;
                         if let Some(goal)=goal_tracker.as_mut() {
                             let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(resp.text.len() as u64));
+                            if let Some(usage) = resp.usage.as_ref().filter(|u| u.prompt_tokens > 0) {
+                                last_prompt_tokens = usage.prompt_tokens;
+                            }
                             goal.state.tokens_used=goal.state.tokens_used.saturating_add(used);
                             if let Err(error)=goal.save(&store_path,task_id,"active","Réponse modèle reçue; consommation enregistrée") {run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}
                         }
@@ -4237,6 +4274,21 @@ pub(crate) async fn run_message_via_llm(
                                     paths.join(", ")
                                 ));
                                 continue;
+                            }
+                        }
+                        if effective_role_tool == "studio_review_ticket" {
+                            if let Some(review) = local_review.as_ref() {
+                                let body = serde_json::from_str::<serde_json::Value>(&tool_args.join(" ")).unwrap_or_default();
+                                let error = if body["ticket_id"].as_str() != scheduled_review.as_deref() {
+                                    Some("Ce verdict doit cibler le ticket assigné.")
+                                } else if body["outcome"].as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("approved")) {
+                                    review.approval_error(body["review_notes"].as_str().unwrap_or_default())
+                                } else { None };
+                                if let Some(error) = error {
+                                    run_outcome.failed_tool_calls += 1;
+                                    tool_results.push(format!("[studio_review_ticket] Non exécuté. {error}"));
+                                    continue;
+                                }
                             }
                         }
                         if web_account_task && !crate::web_account_task::supported_tool(effective_role_tool) {
@@ -5478,6 +5530,12 @@ pub(crate) async fn run_message_via_llm(
                         }
                         previous_batch_call_succeeded = success;
                         if success {
+                            if effective_role_tool == "read_file" && !res.contains("(truncated,") {
+                                if let Some(review) = local_review.as_mut() {
+                                    let (path, window, _) = parse_read_file_args(&tool_args);
+                                    if window.is_none() { review.record(&path.join(" ")); }
+                                }
+                            }
                             run_outcome.successful_tool_calls += 1;
                             if !code_studio_disk_task && !durable_tool_task
                                 && super::chat_context::source_read(effective_role_tool, tool_args)

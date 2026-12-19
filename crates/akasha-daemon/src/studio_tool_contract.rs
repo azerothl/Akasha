@@ -208,6 +208,22 @@ fn normalize_legacy_ticket_dependency(tool: &str, arguments: &mut Value) {
     }
 }
 
+pub(crate) fn normalize_review_steps(body: &mut serde_json::Value) {
+    if body["outcome"] != "changes_requested" { return; }
+    let Some(steps) = body.get_mut("corrective_steps").and_then(|v| v.as_array_mut()) else { return };
+    for value in steps {
+        let Some(obj) = value.as_object() else { continue };
+        if obj.keys().any(|k| k != "step" && k != "detail") { continue; }
+        let Some(step) = obj.get("step").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let text = match obj.get("detail") {
+            Some(serde_json::Value::String(detail)) if !detail.trim().is_empty() => format!("{step} — {}", detail.trim()),
+            Some(serde_json::Value::String(_)) | None => step.to_owned(),
+            _ => continue,
+        };
+        *value = serde_json::Value::String(text);
+    }
+}
+
 pub(crate) fn decode(text: &str) -> Result<Decoded, String> {
     if text == "invalid incomplete legacy quotes" {
         return Err("invalid_tool_call: incomplete quotes in legacy TOOL line; no operation executed".into());
@@ -427,6 +443,7 @@ pub(crate) fn decode(text: &str) -> Result<Decoded, String> {
             vec![envelope.arguments.to_string()]
         }
         "studio_review_ticket" => {
+            normalize_review_steps(&mut envelope.arguments);
             let arg: ReviewTicketArgs = serde_json::from_value(envelope.arguments.clone())
                 .map_err(|error| format!("invalid studio_review_ticket arguments: {error}"))?;
             let outcome = arg.outcome.trim();
