@@ -379,6 +379,7 @@ async fn prepare_model(
     model: Model,
     command: &mut Command,
     restoring: bool,
+    gpu: bool,
 ) -> Result<(), String> {
     let dir = model_dir(data, model);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -418,13 +419,13 @@ async fn prepare_model(
         command
             .env("RBITNET_MAX_CONCURRENT", "1")
             .env("RBITNET_MAX_SEQ", "2048");
-        if free_vram() < 12288 {
+        if !gpu || free_vram() < 12288 {
             if restoring && crate::cookbook_models::detect_host_ram_gb() >= 32 {
-                tracing::warn!("Restoring Qwen4 on CPU because hybrid CUDA lacks free VRAM");
+                tracing::warn!("Restoring Qwen4 on CPU because hybrid CUDA is unavailable");
                 command.env("RBITNET_BACKEND", "cpu");
                 return Ok(());
             }
-            return Err("Insufficient free VRAM for Qwen4 after download".into());
+            return Err("Qwen4 requires hybrid CUDA with 12 GiB free VRAM or 32 GiB RAM for CPU restoration".into());
         }
         command.env("RBITNET_BACKEND", "hybrid");
         // Rbitnet v0.3.2 Windows CUDA profile for UD-IQ2_XXS.
@@ -992,13 +993,11 @@ async fn start_inner(
     #[cfg(windows)]
     command.creation_flags(0x08000000);
     if let Some((model, gpu)) = selected {
+        let gpu = gpu && cuda_package;
         command.env("RBITNET_BACKEND", if gpu { "cuda" } else { "cpu" });
-        prepare_model(data, model, &mut command, restore.is_some()).await?;
+        prepare_model(data, model, &mut command, restore.is_some(), gpu).await?;
     } else if cuda_package && std::env::var_os("RBITNET_BACKEND").is_none() {
         command.env("RBITNET_BACKEND", "cuda");
-    }
-    if restore.is_some() && !cuda_package {
-        command.env("RBITNET_BACKEND", "cpu");
     }
     let child = command
         .arg("serve")
@@ -1087,7 +1086,7 @@ mod tests {
         clear_managed(dir.path()).unwrap();
         assert!(read_managed(dir.path()).is_none());
         let mut command = Command::new(CLI);
-        let error = prepare_model(dir.path(), SMALL, &mut command, true)
+        let error = prepare_model(dir.path(), SMALL, &mut command, true, false)
             .await
             .unwrap_err();
         assert!(error.contains("Model files missing"));
