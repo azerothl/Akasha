@@ -392,6 +392,9 @@ impl Daemon {
         let mut llm_router = akasha_llm::LLMRouter::new_with_persistence(router_config, metrics_persistence);
         llm_router.register_provider(Arc::new(akasha_llm::OllamaProvider::new(ollama_url)));
         llm_router.register_provider(Arc::new(akasha_llm::AkashaCoreProvider::new()));
+        for account in [crate::account_provider::Account::Codex, crate::account_provider::Account::Claude] {
+            llm_router.register_provider(Arc::new(account));
+        }
         llm_router.register_provider(Arc::new(akasha_llm::AkashaEmbeddedProvider::new()));
         
         // Log global LLM configuration with sources

@@ -515,6 +515,14 @@ User message:\n{}",
         organization_request: Option<crate::consumer_organization::Request>,
     ) -> anyhow::Result<Uuid> {
         let session_id = if session_id.is_empty() { "default" } else { session_id };
+        let personal_chat = crate::chat_agents::is_personal(session_id);
+        if personal_chat {
+            anyhow::ensure!(forward_to_orchestrator && self.direct_conversation_tx.is_some()
+                && studio_disk_root.is_none() && studio_execution.is_none() && studio_forced_agent.is_none()
+                && document_request.is_none() && organization_request.is_none(),
+                "Ce fil est réservé à la discussion avec son agent.");
+            crate::chat_agents::load(store_path.parent().unwrap_or(store_path), session_id)?;
+        }
         let task_id = Uuid::new_v4();
         if !remote_consents.is_empty() {
             crate::privacy::grant(store_path.parent().ok_or_else(||anyhow::anyhow!("data directory unavailable"))?, &format!("task:{task_id}"), &remote_consents, 2)?;
@@ -536,7 +544,7 @@ User message:\n{}",
         let short_request = crate::api_llm_loop::chat_context::without_web_preference(
             crate::consumer_workflow::user_text(message),
         );
-        let short_answer = if forward_to_orchestrator
+        let short_answer = if !personal_chat && forward_to_orchestrator
             && self.direct_conversation_tx.is_some()
             && priority != TaskPriority::Scheduled
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
@@ -560,7 +568,7 @@ User message:\n{}",
         } else {
             None
         };
-        let file_workflow_allowed = forward_to_orchestrator
+        let file_workflow_allowed = !personal_chat && forward_to_orchestrator
             && self.direct_conversation_tx.is_some()
             && priority != TaskPriority::Scheduled
             && studio_disk_root.is_none()
@@ -747,13 +755,13 @@ User message:\n{}",
                     timed_out: false,
                     elapsed_ms: 0,
                 }
-            } else if chat_source || direct_web {
+            } else if personal_chat || chat_source || direct_web {
                 SelectorRunResult {
                     decision: Some(SelectorDecision {
                         answer_mode: SelectorAnswerMode::Direct,
                         task_type: Some("conversation".into()),
                         target_agent: None,
-                        reason: Some(if chat_source { "chat_source_context" } else { "public_web_read" }.into()),
+                        reason: Some(if personal_chat { "chat_agent" } else if chat_source { "chat_source_context" } else { "public_web_read" }.into()),
                     }),
                     enabled: false,
                     timed_out: false,

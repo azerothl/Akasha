@@ -171,6 +171,7 @@ dependencies = [
  "akasha-workspace-graph",
  "anyhow",
  "async-nats",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "chrono-tz",

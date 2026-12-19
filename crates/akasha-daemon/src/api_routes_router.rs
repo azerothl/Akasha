@@ -690,6 +690,11 @@ if method == "GET" && path == "/api/router/models" {
     }
     let mut providers: std::collections::HashMap<String, Vec<String>> =
         llm_router.list_models_from_config();
+    for name in ["codex", "claude-code"] {
+        if llm_router.is_provider_registered(name) {
+            providers.entry(name.into()).or_insert_with(||vec!["default".into()]);
+        }
+    }
     if let Some(base_url) = ollama_base_url
         .map(String::from)
         .or_else(|| llm_router.ollama_base_url())

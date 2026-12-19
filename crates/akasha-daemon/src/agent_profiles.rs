@@ -10,6 +10,8 @@ pub(crate) const ASK_DEFAULT: &str = "You are in Ask mode. Answer questions usin
 pub struct AgentProfileDef {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub chat: Option<crate::chat_agents::Settings>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]

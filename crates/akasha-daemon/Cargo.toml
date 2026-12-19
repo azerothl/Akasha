@@ -24,6 +24,7 @@ embedded-llama-cpp = ["akasha-llm/embedded-llama-cpp"]
 embedded-llama-cpp-cuda = ["akasha-llm/embedded-llama-cpp-cuda"]
 
 [dependencies]
+async-trait = "0.1"
 fs2 = "0.4"
 zip = { version = "7.4", default-features = false, features = ["deflate"] }
 tar = "0.4"

@@ -133,6 +133,8 @@ mod logistics_workflow;
 mod orchestration_acceptance;
 mod reconciliation;
 mod short_answer;
+mod account_provider;
+mod chat_agents;
 mod usage_models;
 mod usage_routing;
 mod session_fact;

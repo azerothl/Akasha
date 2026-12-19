@@ -42,6 +42,12 @@ pub async fn try_handle(
     let skill_registry = ctx.skill_registry;
     let device_bridge = ctx.device_bridge;
     let tools_executor = ctx.tools_executor;
+    if method == "GET" && path == "/api/chat-agents/tools" {
+        return Some(match tools_executor {
+            Some(lock) => json_response("200 OK", &crate::chat_agents::catalogue(&lock.read().await.policy).to_string()),
+            None => json_response("503 Service Unavailable", r#"{"error":"tools_unavailable"}"#),
+        });
+    }
 if method == "GET" && path == "/api/device/pending" {
     if let Some(bridge) = device_bridge {
         match bridge.get_pending().await {
