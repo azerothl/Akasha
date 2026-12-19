@@ -2946,7 +2946,7 @@ pub(crate) async fn run_message_via_llm(
                 if let Some(path) = review.next() {
                     current_prompt.push_str(&format!("\nRevue indépendante : lis maintenant {path} avec read_file full=true. Pas de verdict avant lecture des deux fichiers."));
                 } else {
-                    current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Cherche un contre-exemple. Une inspection du code peut suffire si le comportement est clair. Ne refuse pas uniquement pour manque de tests supplémentaires. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
+                    current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Cherche un contre-exemple. Une inspection du code peut suffire si le comportement est clair. Pour une interface interactive avec uniquement le test initial de montage, exige un test de comportement via changes_requested. Sinon ne refuse pas uniquement pour manque de tests supplémentaires. Vérifie que le résultat calculé figure dans le JSX et pas seulement ses opérandes. Vérifie les marqueurs de formatage parasites dans le texte visible. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
                 }
             }
             let native_tools=if code_studio_disk_task && std::env::var("AKASHA_STUDIO_NATIVE_TOOLS").ok().as_deref()!=Some("0") {
@@ -5571,7 +5571,7 @@ pub(crate) async fn run_message_via_llm(
                             if effective_role_tool == "read_file" && !res.contains("(truncated,") {
                                 if let Some(review) = local_review.as_mut() {
                                     let (path, window, _) = parse_read_file_args(&tool_args);
-                                    if window.is_none() { review.record(&path.join(" ")); }
+                                    if window.is_none() { review.record(&path.join(" "), &res); }
                                 }
                             }
                             run_outcome.successful_tool_calls += 1;
