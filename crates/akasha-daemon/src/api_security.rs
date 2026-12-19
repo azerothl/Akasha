@@ -233,12 +233,13 @@ pub fn csrf_reject_response(
         return probe_reject_headers(headers);
     }
 
-    if composio && headers.get("host").is_some_and(|host| {
+    let chat_agents = path == "/api/chat-agents" || path.starts_with("/api/chat-agents/");
+    if (composio || chat_agents) && headers.get("host").is_some_and(|host| {
         host.contains(['/', '@', '?', '#']) || !origin_is_local(&format!("http://{host}"))
     }) {
         return Some(json_response("403 Forbidden", r#"{"error":"host_not_allowed"}"#));
     }
-    let delivery_read=delivery_read || composio || cfg!(feature="consumer-beta") && matches!(method,"GET"|"HEAD") && path.starts_with("/api/");
+    let delivery_read=delivery_read || composio || chat_agents || cfg!(feature="consumer-beta") && matches!(method,"GET"|"HEAD") && path.starts_with("/api/");
     if !delivery_read && !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {return None;}
     // Local webviews/proxies can legitimately be cross-site across loopback hosts.
     if headers.get("origin").is_some_and(|origin|origin_is_local(origin.trim()) && !((delivery_read || cfg!(feature="consumer-beta")) && origin.trim()=="null")) {return None;}
@@ -429,6 +430,20 @@ mod tests {
         assert!(csrf_reject_response("GET", "/api/mcp/composio", &headers).is_some());
         headers.insert("host".into(), "127.0.0.1:3876".into());
         assert!(csrf_reject_response("POST", endpoint, &headers).is_none());
+    }
+
+    #[test]
+    fn chat_agent_profiles_and_cli_probes_are_local_only() {
+        for path in ["/api/chat-agents", "/api/chat-agents/accounts?refresh=1"] {
+            for origin in ["https://foreign.example", "null", "http://localhost.evil.example"] {
+                assert!(csrf_reject_response("GET", path, &header_map_origin(origin)).is_some());
+            }
+            let mut headers = header_map_origin("http://tauri.localhost");
+            headers.insert("host".into(), "127.0.0.1:3876".into());
+            assert!(csrf_reject_response("GET", path, &headers).is_none());
+            headers.insert("host".into(), "foreign.example".into());
+            assert!(csrf_reject_response("GET", path, &headers).is_some());
+        }
     }
 
     #[cfg(feature="consumer-beta")]

@@ -149,11 +149,20 @@ pub fn load(data: &Path, session: &str) -> Result<AgentProfileDef> {
 }
 pub async fn endpoint(data: &Path, method: &str, path: &str, body: Option<&[u8]>) -> String {
     if path.ends_with("/accounts") && method == "GET" {
+        // Share one probe across concurrent callers and rapid UI refreshes.
+        use std::time::{Duration, Instant};
+        use tokio::sync::Mutex;
+        static CACHE: Mutex<Option<(Instant, String)>> = Mutex::const_new(None);
+        let mut cache = CACHE.lock().await;
+        if let Some((at, body)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(5) {
+                return json_response("200 OK", body);
+            }
+        }
         let (codex, claude) = tokio::join!(Account::Codex.status(), Account::Claude.status());
-        return json_response(
-            "200 OK",
-            &json!({"codex":codex,"claude-code":claude}).to_string(),
-        );
+        let body = json!({"codex":codex,"claude-code":claude}).to_string();
+        *cache = Some((Instant::now(), body.clone()));
+        return json_response("200 OK", &body);
     }
     let store = AgentProfilesStore::new(data);
     let response = (|| -> Result<Value> {
