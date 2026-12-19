@@ -984,6 +984,9 @@ async fn start_inner(
             None => install(destination(data)).await?,
         },
     };
+    // The hardware can change between installation and restore. Only the
+    // packaged CUDA executable is known to support automatic GPU selection.
+    let cuda_package = cuda() && cli == destination(data);
     let executable_id = profile_id(&cli);
     let mut command = Command::new(cli);
     #[cfg(windows)]
@@ -991,8 +994,11 @@ async fn start_inner(
     if let Some((model, gpu)) = selected {
         command.env("RBITNET_BACKEND", if gpu { "cuda" } else { "cpu" });
         prepare_model(data, model, &mut command, restore.is_some()).await?;
-    } else if cuda() && std::env::var_os("RBITNET_BACKEND").is_none() {
+    } else if cuda_package && std::env::var_os("RBITNET_BACKEND").is_none() {
         command.env("RBITNET_BACKEND", "cuda");
+    }
+    if restore.is_some() && !cuda_package {
+        command.env("RBITNET_BACKEND", "cpu");
     }
     let child = command
         .arg("serve")
@@ -1040,7 +1046,9 @@ async fn wait_until_ready(
     base: &str,
     needs_model: bool,
 ) -> Result<Option<String>, String> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    // Loading a 23 GB model from disk on CPU can take several minutes.
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(if needs_model { 600 } else { 60 });
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if let Some(child) = child.as_mut() {
