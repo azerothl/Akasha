@@ -37,7 +37,9 @@ function compare(text:string, expected:number[], label:string, expr:string[]) {
 function requirements(p:Plan) {
   const size=p.valid[0].length;
   const form=briefText.match(/formulaire (.+?)(?:,? bouton|\.)/)?.[1]||"";
-  const fields=form.split(/,\s*| et /).slice(1);
+  // The conjunction inside an interval belongs to its field, not the list.
+  const fields=form.replace(/\bentre (-?\d+) et (-?\d+)\b/g,"de $1 a $2")
+    .split(/,\s*| et /).slice(1);
   // Normalize synthetic inputs only. A fractional example cannot be a
   // witness against an application that explicitly requires whole numbers.
   if(fields.length && /^(nom|titre|libelle)\b/.test(form) && fields.length!==size)

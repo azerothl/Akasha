@@ -159,7 +159,11 @@ fn constraints(brief: &str) -> String {
         .split_once("formulaire ")
         .and_then(|(_, v)| v.split_once(" bouton").map(|p| p.0))
     {
-        let fields = fields.trim_end_matches(',').replace(" et ", ",");
+        // Keep the planner's field count in sync with review_probe.tsx.
+        let fields = regex::Regex::new(r"\bentre\s+(-?\d+)\s+et\s+(-?\d+)\b")
+            .expect("integer interval")
+            .replace_all(fields.trim_end_matches(','), "de $1 à $2")
+            .replace(" et ", ",");
         let labels: Vec<_> = fields.split(',').map(str::trim).collect();
         if (2..=7).contains(&labels.len()) && matches!(labels[0], "nom" | "titre" | "libellé") {
             let mapping = labels
@@ -640,6 +644,15 @@ mod tests {
         assert!(hints.contains("a=valeur, b=quantité"));
         assert!(hints.contains("valeur MUST be > 0"));
         assert!(hints.contains("quantité MUST be >= 0"));
+    }
+    #[test]
+    fn interval_conjunction_does_not_add_a_phantom_field() {
+        let hints = |range| constraints(&format!(
+            "Formulaire Nom, Largeur et Hauteur en entiers {range}, bouton Ajouter."
+        ));
+        let expected = hints("de -4 à 10");
+        assert!(expected.contains("Exactly 2 numeric inputs"));
+        assert_eq!(hints("entre -4 et 10"), expected);
     }
     #[test]
     fn distinguishes_individual_results_from_the_global_summary() {
