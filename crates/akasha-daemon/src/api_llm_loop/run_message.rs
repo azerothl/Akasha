@@ -2483,6 +2483,7 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
         .is_some_and(|t| t.creation_key.as_deref()==Some("bootstrap:node-sqlite"));
     let mut regression_hint: Option<String> = None;
+    let mut server_revision = String::new();
     let mut server_audit = super::studio_turn::phase::ServerAudit::default();
     let mut phase_review = super::studio_turn::phase::Review::default();
     let phase_foundation = phase_ticket.as_ref().and(scheduled_review.as_deref())
@@ -3276,6 +3277,10 @@ pub(crate) async fn run_message_via_llm(
                             break 'tool_rounds;
                         };
                         let brief=serde_json::from_str::<serde_json::Value>(ticket).unwrap_or_default();
+                        server_revision=match crate::api_studio::server_gate::snapshot(&tool_disk_workspace_root,scheduled_review.as_deref().unwrap_or_default(),&task_id.to_string(),brief["description"].as_str().unwrap_or_default()){
+                            Ok(r)=>r,
+                            Err(e)=>{run_outcome.termination=TerminationReason::VerificationFailed;reply_text=e;break 'tool_rounds;}
+                        };
                         let result=crate::api_studio::server_probe::run(&tool_disk_workspace_root,&source,brief["description"].as_str().unwrap_or_default()).await;
                         match result {
                             Ok(observation)=>{
@@ -4109,7 +4114,15 @@ pub(crate) async fn run_message_via_llm(
                 }
             } else if server_review && !server_read {
                 match scheduled_review.as_deref().and_then(|id|server_audit.decide(&tool_disk_workspace_root,id,&response)){
-                    Some(call)=>call,
+                    Some(call)=>{
+                        let ticket=phase_ticket.as_deref().and_then(|s|serde_json::from_str::<serde_json::Value>(s).ok()).unwrap_or_default();
+                        if let Err(e)=crate::api_studio::server_gate::record(&tool_disk_workspace_root,scheduled_review.as_deref().unwrap_or_default(),&task_id.to_string(),ticket["description"].as_str().unwrap_or_default(),&server_revision,server_audit.observation.as_ref().unwrap_or(&serde_json::Value::Null),&call){
+                            run_outcome.termination=TerminationReason::VerificationFailed;
+                            reply_text=e;
+                            break 'tool_rounds;
+                        }
+                        call
+                    },
                     None=>continue 'tool_rounds,
                 }
             } else if scheduled_source {

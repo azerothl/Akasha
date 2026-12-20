@@ -293,6 +293,7 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                         "Capacité restante incohérente ",
                         "Capacité restante demandée ",
                         "Page HTML servie en text/plain",
+                        "GET /items contient des lignes sans identifiant",
                         "Mesure par ligne absente ",
                         "Total monétaire absent ",
                         "POST /items ",

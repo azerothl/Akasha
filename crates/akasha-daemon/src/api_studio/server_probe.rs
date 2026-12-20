@@ -57,6 +57,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
         .then(|| m[1].to_owned())
     });
     let options = json!({
+        "strictRange":bounds.as_ref().is_some_and(|b|s[b.get(0).unwrap().end()..].split(['.', '\n']).next().is_some_and(|suffix|suffix.contains("(qty)"))),
         "extra":extra,
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "unit":limit.as_ref().map(|v|v[2].to_owned()),

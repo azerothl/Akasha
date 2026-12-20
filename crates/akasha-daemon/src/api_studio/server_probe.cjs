@@ -3,7 +3,11 @@ const {chromium}=require(require('node:path').join(require('node:os').homedir(),
 const {spawn}=require('node:child_process'), {once}=require('node:events');
 const {join}=require('node:path'),fs=require('node:fs'),{setTimeout:wait}=require('node:timers/promises');
 const options=require('./probe.json'), dir=join(process.cwd(),'app'),db=join(dir,'check.sqlite');
-const result={checks:[],errors:[],views:[]};
+const result={checks:[],errors:[],views:[],required:[]};
+for(const key of ['blank','unique','integer'])if(options[key])result.required.push(key);
+if(options.integer)result.required.push('apiInteger');
+if(options.strictRange)result.required.push('lowerBound','upperBound');
+const sameRows=(a,b)=>a.length===b.length&&a.every(x=>b.some(y=>x.id===y.id&&x.name===y.name&&x.qty===y.qty));
 let child,browser,page,base;
 const check=(id,ok,why)=>{if(ok)result.checks.push(id);else result.errors.push(why);return ok};
 const api=async()=>{const r=await fetch(base+'/items',{signal:AbortSignal.timeout(2000)});if(!r.ok)throw Error('GET /items '+r.status);const rows=await r.json();if(!Array.isArray(rows))throw Error('GET /items doit répondre par un tableau');return rows};
@@ -52,7 +56,7 @@ async function checkPrices(rows){
   lines=visible.filter(line=>rows.some(r=>line.includes(r.name)));
  }
  if(lines.length!==rows.length||!rows.every(r=>lines.filter(t=>t.includes(r.name)).length===1))return;
- const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
+ const cents=t=>[...t.matchAll(/(?:€\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
  if(options.extra&&options.rowPrices&&amounts.every(v=>v.length===1)&&
@@ -155,6 +159,7 @@ function checkCapacitySnapshot(stage,before,after){
 async function exercise(){
  if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
  const initial=await api();
+ if(initial.length!==0){result.errors.push('La base de contrôle neuve contient déjà des lignes. Vérifier DB_PATH et GET /items.');return}
  const initialPage=await page.goto(base);
  if(initialPage?.headers()['content-type']?.startsWith('text/plain')&&/<(?:html|form)\b/i.test(await page.locator('body').innerText())){
   result.errors.push('Page HTML servie en text/plain. Répondre avec Content-Type text/html; charset=utf-8 sur GET / afin que le navigateur affiche le formulaire.');
@@ -191,23 +196,34 @@ async function exercise(){
  });
  const first=await add('Orion',a);
  const text=await view();
+ if(first.some(row=>row.id==null)&&first.some(row=>row.name==='Orion'&&row.id!=null)){
+  result.errors.push('GET /items contient des lignes sans identifiant en plus du premier ajout. Séparer les agrégats des enregistrements manipulables.');return;
+ }
  if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),'Ajout de Orion avec '+a+' absent de la page ou de GET /items'))return;
  if((options.blank||options.unique||options.integer)&&(!payload||payload.name!=='Orion'||(options.integer&&Number(payload.qty)!==a)))result.unverifiedInput=true;
  if(payload && payload.name==='Orion'){
   const cases=[];
+  if(options.strictRange&&Number(payload.qty)===a){
+   for(const [id,value] of [['lowerBound',options.min-1],['upperBound',options.max+1]]){
+    const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:id,qty:value}),signal:AbortSignal.timeout(2000)});
+    const now=await api();
+    check(id,r.status>=400&&r.status<500&&sameRows(first,now),'POST /items doit refuser qty='+value+' hors limites sans modifier les données. HTTP '+r.status);
+    if(!sameRows(first,now))return;
+   }
+  }
   if(options.integer && Number(payload.qty)===a){
    const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:'Decimal',qty:a+0.5}),signal:AbortSignal.timeout(2000)});
    const now=await api();
-   check('apiInteger',r.status>=400&&r.status<500&&now.length===first.length,'POST /items doit refuser qty='+ (a+0.5)+' avant toute conversion ou écriture, HTTP reçu '+r.status);
-   if(now.length!==first.length)return;
+   check('apiInteger',r.status>=400&&r.status<500&&sameRows(first,now),'POST /items doit refuser qty='+ (a+0.5)+' avant toute conversion ou écriture, HTTP reçu '+r.status);
+   if(!sameRows(first,now))return;
   }
   if(options.blank)cases.push(['blank','   ','Nom vide accepté']);
   if(options.unique)cases.push(['unique',options.fold?'orion':'Orion',options.fold?'POST /items a accepté orion après Orion. Comparer les noms sans distinction de casse avant insertion.':'Doublon Orion accepté']);
   for(const [id,value,reason] of cases){
    const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:value}),signal:AbortSignal.timeout(2000)});
    const now=await api();
-   check(id,r.status>=400&&r.status<500&&now.length===first.length,reason);
-   if(now.length!==first.length)return;
+   check(id,r.status>=400&&r.status<500&&sameRows(first,now),reason);
+   if(!sameRows(first,now))return;
   }
  }
  const second=await add('Vega',b);
@@ -226,10 +242,14 @@ async function exercise(){
  }
  const buttons=page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i});
  await stop();
+ const sqlite=new (require('node:sqlite').DatabaseSync)(db,{readOnly:true});
+ try{
+  if(!check('sqliteIntegrity',sqlite.prepare('PRAGMA integrity_check').get().integrity_check==='ok','Base SQLite incohérente'))return;
+ }finally{sqlite.close()}
  if(!check('restart',await start(),'Le serveur ne redémarre pas avec la même base'))return;
  const rows=await api();await page.goto(base);await wait(300);
  const restored=(await page.locator('body').innerText());
- if(!check('persistence',fs.existsSync(db)&&fs.readFileSync(db).subarray(0,15).toString()==='SQLite format 3'&&rows.length===second.length&&second.every(x=>rows.some(y=>y.name===x.name&&y.id===x.id))&&restored.includes('Orion'),'Données perdues après redémarrage SQLite'))return;
+ if(!check('persistence',fs.existsSync(db)&&fs.readFileSync(db).subarray(0,15).toString()==='SQLite format 3'&&sameRows(rows,second)&&restored.includes('Orion'),'Données perdues après redémarrage SQLite'))return;
  if(rows.length===second.length&&rows.every(r=>second.some(x=>x.id===r.id&&x.qty===r.qty)))checkCapacitySnapshot('après ajout',full,restored);
  if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
  const remove=async row=>{
@@ -257,6 +277,12 @@ async function exercise(){
   if(refreshed.length===1&&refreshed[0].id===after[0].id&&refreshed[0].qty===after[0].qty)
    checkCapacitySnapshot('après suppression',settled,await page.locator('body').innerText());
  }
+ await stop();
+ if(!await start()){result.errors.push('Redémarrage après suppression impossible');return}
+ const persisted=await api();
+ await page.goto(base);await wait(400);
+ const reread=await page.locator('body').innerText();
+ if(!check('deletePersistence',sameRows(after,persisted)&&result.deleted.every(x=>!reread.includes(x))&&result.kept.every(x=>reread.includes(x)),'Suppression non persistée ou ligne conservée perdue au redémarrage'))return;
  // A second independent sequence covers large values and non-linear ceilings.
  // Report observed outcomes; the numeric range alone never implies a global limit.
  if(options.max && !initial.length && after.length===1 && await buttons.count()===1){

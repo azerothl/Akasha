@@ -4,6 +4,7 @@ mod code_extensions;
 pub(crate) mod functional;
 pub(crate) mod review_check;
 pub(crate) mod server_probe;
+pub(crate) mod server_gate;
 mod guardrails;
 mod response_auditor;
 pub(crate) use acceptance::{
@@ -1522,13 +1523,13 @@ pub(crate) fn studio_project_model_preference(
 pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Result<(), String> {
     normalize_ticket_dependencies(&mut ticket);
     let mut store = load_studio_tickets_store(project_root);
-    let protected = functional::needs_review_check(&ticket);
+    let protected = functional::needs_review_check(&ticket) || server_gate::applies(&ticket);
     let approved = ticket.status == "done" || ticket.review_outcome.as_deref() == Some("approved");
     if let Some(idx) = store.tickets.iter().position(|t| t.id == ticket.id) {
         let old = &store.tickets[idx];
         let was_protected = functional::needs_review_check(old);
         // A separate PATCH changing the reviewer must not disable verification.
-        if was_protected && !protected {
+        if (was_protected && !functional::needs_review_check(&ticket)) || (server_gate::applies(old) && !server_gate::applies(&ticket)) {
             return Err("La revue fonctionnelle de ce ticket est obligatoire.".into());
         }
         // A concurrent or later PATCH must not let a different contract inherit an existing
@@ -1548,6 +1549,7 @@ pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Re
             || (ticket.review_outcome.as_deref() == Some("approved")
                 && old.review_outcome != ticket.review_outcome)
         {
+            server_gate::guard(project_root, old, &ticket, &store.events)?;
             functional::guard(project_root, old, &store.events)?;
             functional::guard(project_root, &ticket, &store.events)?;
         }
