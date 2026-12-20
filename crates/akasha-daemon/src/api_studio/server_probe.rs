@@ -37,6 +37,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
         "integer":s.contains("entier")||s.contains("entière")||s.contains("fraction")&& (s.contains("refus")||s.contains("rejet")),
         "blank":s.contains("noms vides")||s.contains("nom vide")||s.contains("nom non vide"),
         "unique":s.contains("noms uniques")||s.contains("nom unique")||s.contains("refuse les doublons"),
+        "capacity":(s.contains("refus") || s.contains("interdit")) && (s.contains("dépass") || s.contains("capacité")) && !s.contains("dépassement autorisé"),
         "remaining":(["restant","encore disponibles","encore libres","remaining"].iter().any(|term|s.contains(*term))),
         "fold":s.contains("sans distinction de casse")||s.contains("insensible à la casse")
     });
@@ -84,12 +85,22 @@ pub(crate) fn regression(before: &Value, after: &Value) -> Option<String> {
         .iter()
         .filter(|v| !checks.contains(v))
         .collect();
-    let new_error = before["errors"].as_array().is_some_and(Vec::is_empty)
-        && after["errors"]
-            .as_array()
-            .is_some_and(|errors| !errors.is_empty());
-    if lost.is_empty() && !new_error {
+    let old = before["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let new = after["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // A replacement must reduce reproduced failures without inventing another.
+    if lost.is_empty()
+        && (new.is_empty() || (new.len() < old.len() && new.iter().all(|e| old.contains(e))))
+    {
         return None;
+    }
+    if lost.is_empty() {
+        return Some(format!("Correction sans progrès vérifié. Échecs avant {} et après {}. Corriger la cause dans le fichier original. Les scripts HTML ne partagent aucune variable avec Node.",before["errors"],after["errors"]));
     }
     Some(format!(
         "Régression détectée avant écriture. Contrôles perdus : {}. Erreurs : {}",
@@ -99,6 +110,12 @@ pub(crate) fn regression(before: &Value, after: &Value) -> Option<String> {
 }
 #[test]
 fn rejects_partial_regression() {
+    let broken = json!({"checks":["add"],"errors":["undefined"]});
+    let changed = json!({"checks":["add"],"errors":["other"]});
+    let partial = json!({"checks":["add"],"errors":["undefined","duplicate"]});
+    assert!(regression(&broken, &broken).is_some());
+    assert!(regression(&broken, &changed).is_some());
+    assert!(regression(&partial, &broken).is_none());
     let a = json!({"checks":["add","delete"]});
     let b = json!({"checks":["add","integer"]});
     assert!(regression(&a, &b).unwrap().contains("delete"));

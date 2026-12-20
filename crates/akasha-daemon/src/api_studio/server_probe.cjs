@@ -57,8 +57,14 @@ async function exercise(){
  if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),'Ajout de Orion avec '+a+' absent de la page ou de GET /items'))return;
  if(payload && payload.name==='Orion'){
   const cases=[];
+  if(options.integer && Number(payload.qty)===a){
+   const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:'Decimal',qty:a+0.5}),signal:AbortSignal.timeout(2000)});
+   const now=await api();
+   check('apiInteger',r.status>=400&&r.status<500&&now.length===first.length,'POST /items doit refuser qty='+ (a+0.5)+' avant toute conversion ou écriture, HTTP reçu '+r.status);
+   if(now.length!==first.length)return;
+  }
   if(options.blank)cases.push(['blank','   ','Nom vide accepté']);
-  if(options.unique)cases.push(['unique',options.fold?'orion':'Orion','Doublon accepté']);
+  if(options.unique)cases.push(['unique',options.fold?'orion':'Orion',options.fold?'POST /items a accepté orion après Orion. Comparer les noms sans distinction de casse avant insertion.':'Doublon Orion accepté']);
   for(const [id,value,reason] of cases){
    const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:value}),signal:AbortSignal.timeout(2000)});
    const now=await api();
@@ -103,7 +109,11 @@ async function exercise(){
   for(const [i,x] of series.entries()){
    const label='Lot'+String.fromCharCode(65+i);
    const v=await add(label,x);
-   result.boundary.push({x,accepted:v.some(r=>r.name===label)});
+   const rendered=(await page.locator('body').innerText()).replace(/\s+/g,' ');
+   result.boundary.push({label,x,accepted:v.some(r=>r.name===label),stored:v.map(r=>r.name).slice(0,5),summary:rendered.slice(-125)});
+   const negative=rendered.match(/(?:restant(?:e)?s?|disponibles?|libres?|remaining|available)\s*[:=]?\s*[−-]\s*[1-9]\d*/i);
+   if(negative&&options.capacity&&!result.errors.some(e=>e.startsWith('Capacité négative')))
+    result.errors.push('Capacité négative après '+label+' ('+x+'), affichage '+negative[0]+'. Entrées conservées '+result.boundary.filter(r=>r.accepted).map(r=>r.label+'='+r.x).join(', ')+'. Vérifier le cumul dans la même unité avant insertion.');
   }
   result.boundaryView=(await page.locator('body').innerText()).replace(/\s+/g,' ').slice(0,600);
  }

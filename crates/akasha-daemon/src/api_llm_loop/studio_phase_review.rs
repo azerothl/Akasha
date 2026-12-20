@@ -265,7 +265,7 @@ impl ServerAudit {
         let instruction = if let Some(audit) = &self.audit {
             format!(
                 r#"First check (fallible data): {audit}
-The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
+The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Each summary is the end of the page AFTER that attempt. stored is the actual set then. boundaryView is ONLY the final state after ALL attempts, including the last accepted record. Never compare a partial sum to this final view. Separate arithmetic on stored records from invalid admission of a record. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
             )
         } else {
             "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. The boundary sequence starts from empty. Entries in passedChecks succeeded. Never treat them as failures. After deletion use only kept records, not the previous total. Check the NUMBER of records is not replaced by a SUM. Check availability not just usage. Recompute its results separately. No verdict. Use under 160 words.".to_string()
@@ -323,6 +323,19 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                 "errors" => errors.first()?.as_str()?,
                 _ => return None,
             };
+            if stage == "boundaryView" {
+                let last = evidence["boundary"].as_array()?.last()?;
+                if let Some(label) = last["stored"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .and_then(Value::as_str)
+                {
+                    if note.contains("Lot") && !note.contains(label) {
+                        self.feedback=format!("Your calculation omits {label}. Recompute over ALL stored records in the final snapshot. Check admission separately.");
+                        return None;
+                    }
+                }
+            }
             let snippet = value["observed"].as_str()?.trim();
             let normalize = |s: &str| {
                 s.split_whitespace()
@@ -416,6 +429,10 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         Some(json!({"views":["first","Total 24","Total 6"],"errors":[],"verify":"remaining"}));
     assert!(audit.decide(dir.path(), "id", pass).is_none());
     audit.observation = Some(json!({"views":["a","b","c"],"errors":[]}));
+    audit.observation = Some(
+        json!({"views":["a","b","c"],"errors":[],"boundaryView":"Total 250","boundary":[{"stored":["LotA","LotB"]}]}),
+    );
+    assert!(audit.decide(dir.path(),"id",r#"{"decision":"FAIL","requirement":"prix total","stage":"boundaryView","observed":"Total 250","reason":"Après LotA le prix devrait être 175."}"#).is_none());
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());
 }
