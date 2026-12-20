@@ -1,6 +1,7 @@
 //! HTTP handlers for `/api/studio/*` (Code Studio).
 mod acceptance;
 mod code_extensions;
+pub(crate) mod functional;
 mod guardrails;
 mod response_auditor;
 pub(crate) use acceptance::{
@@ -148,6 +149,14 @@ fn command_in_container_image(argv: &[String]) -> &'static str {
 }
 
 async fn run_build_in_container(
+    root: &Path,
+    argv: &[String],
+    timeout: u64,
+) -> Result<(Option<i32>, String, String), String> {
+    functional::run(root, argv, timeout, true).await
+}
+
+async fn container_inner(
     project_root: &Path,
     argv: &[String],
     timeout_sec: u64,
@@ -407,6 +416,14 @@ fn studio_command_from_argv(argv: &[String]) -> Command {
 
 /// Run a bounded command under `root`, capturing stdout/stderr (same safety rules as build).
 async fn studio_run_command_capture(
+    root: &Path,
+    argv: &[String],
+    timeout_sec: u64,
+) -> Result<(Option<i32>, String, String), String> {
+    functional::run(root, argv, timeout_sec, false).await
+}
+
+async fn capture_inner(
     root: &Path,
     argv: &[String],
     timeout_sec: u64,
@@ -1504,6 +1521,14 @@ pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Re
     normalize_ticket_dependencies(&mut ticket);
     let mut store = load_studio_tickets_store(project_root);
     if let Some(idx) = store.tickets.iter().position(|t| t.id == ticket.id) {
+        let old = &store.tickets[idx];
+        if (ticket.status == "done" && old.status != "done")
+            || (ticket.review_outcome.as_deref() == Some("approved")
+                && old.review_outcome != ticket.review_outcome)
+        {
+            functional::guard(project_root, old, &store.events)?;
+            functional::guard(project_root, &ticket, &store.events)?;
+        }
         store.tickets[idx] = ticket;
     } else {
         store.tickets.push(ticket);

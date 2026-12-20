@@ -2397,6 +2397,12 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id.trim()))
         .filter(|t| t.status == "review" && t.review_agent == assigned_agent)
         .map(|t| t.id);
+    let functional_review = scheduled_review
+        .as_ref()
+        .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
+        .and_then(|ticket| {
+            crate::api_studio::functional::review_context(&tool_disk_workspace_root, &ticket)
+        });
     let mut local_review = scheduled_review.as_ref()
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
         .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
@@ -2956,6 +2962,10 @@ pub(crate) async fn run_message_via_llm(
                     current_prompt.push_str(&format!("\nRevue indépendante : lis maintenant {path} avec read_file full=true. Pas de verdict avant lecture des deux fichiers."));
                 } else {
                     current_prompt.push_str(&format!("\n{}\n",review.guidance()));
+                    if let Some(context) = &functional_review {
+                        current_prompt.push_str(context);
+                        current_prompt.push('\n');
+                    }
                     current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Cherche un contre-exemple. Une inspection du code peut suffire si le comportement est clair. Pour une interface interactive avec uniquement le test initial de montage, exige un test de comportement via changes_requested. Sinon ne refuse pas uniquement pour manque de tests supplémentaires. Vérifie que le résultat calculé figure dans le JSX et pas seulement ses opérandes. Vérifie les marqueurs de formatage parasites dans le texte visible. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
                 }
             }
