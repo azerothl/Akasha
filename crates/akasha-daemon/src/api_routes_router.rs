@@ -948,7 +948,7 @@ mod tests {
         let usage = crate::api::TaskUsageStore::new();
         let response = super::try_handle(
             "GET", "/api/router/metrics", Some("period=week&dashboard=1"), None,
-            super::RouteCtx {
+            &super::RouteCtx {
                 data_dir: dir.path(),
                 store_path: dir.path(), // SQLite cannot open a directory as a database.
                 llm_router: &router,
