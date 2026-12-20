@@ -2409,6 +2409,13 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
         .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
         .map(|t| super::studio_turn::Review::for_ticket(&t.description));
+    let phase_ticket = scheduled_review.as_deref()
+        .filter(|_| local_review.is_none() && kanban_budget.is_some()
+            && clean_message.contains("[Revue automatique Code Studio]"))
+        .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
+        .map(|t| serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
+            "criteria":t.acceptance_criteria,"author_report":t.evidence.summary}).to_string());
+    let mut phase_review = super::studio_turn::phase::Review::default();
     // Only the local bootstrap owns a known implementation entry point.
     // A project-wide or verification-only request must keep its normal scope.
     let local_entry = code_studio_disk_task && goal_tracker.as_ref().is_some_and(|goal| {
@@ -3009,6 +3016,8 @@ pub(crate) async fn run_message_via_llm(
                     current_prompt.push_str("\nCompare chaque exigence du texte initial au JSX réellement rendu et aux gestionnaires. Pour chaque valeur calculée et chaque contrôle demandé, repère où ils sont affichés, y compris par ligne. Avant de contester une formule, distingue les valeurs avant et après mutation. Donne un exemple numérique vérifié avec résultat attendu et réel quand une erreur de calcul est alléguée. Une inspection du code peut suffire si le comportement est clair. Pour une interface interactive avec uniquement le test initial de montage, exige un test de comportement via changes_requested. Sinon ne refuse pas uniquement pour manque de tests supplémentaires. Vérifie que le résultat calculé figure dans le JSX et pas seulement ses opérandes. Vérifie les marqueurs de formatage parasites dans le texte visible. Ne prétends pas avoir exécuté des scénarios non testés. Appelle studio_review_ticket. Dans review_notes cite App.tsx et studio-startup.test.tsx, une preuve concrète par comportement, et précise ce qui n’a pas été exécuté. Si un critère manque, changes_requested avec corrective_steps tableau de chaînes simples décrivant chaque défaut concret et sa correction.");
                 }
             }
+            let mut phase_context = phase_ticket.as_deref().filter(|_| scope_unchanged
+                && active_repository_rules.is_empty() && goal_tracker.is_none() && !literal_only);
             let native_tools=if code_studio_disk_task && std::env::var("AKASHA_STUDIO_NATIVE_TOOLS").ok().as_deref()!=Some("0") {
                 tools_executor_snapshot.as_ref().and_then(|exec| {
                     let mut names:Vec<String>=crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name).collect();
@@ -3032,6 +3041,10 @@ pub(crate) async fn run_message_via_llm(
                         } else {
                             names.retain(|n| matches!(n.as_str(), "read_file" | "studio_review_ticket"));
                         }
+                    }
+                    if phase_context.is_some() && names.iter().any(|name|name=="studio_review_ticket") {
+                        names.retain(|name| name=="studio_review_ticket" || (!phase_review.verdict_only()
+                            && matches!(name.as_str(),"read_file"|"search_files"|"grep_content")));
                     }
                     if repair_focus_this_turn && !literal_only {
                         names=crate::studio_capabilities::select_repair_names(names);
@@ -3082,7 +3095,9 @@ pub(crate) async fn run_message_via_llm(
             let repair = repair.filter(|_| turn_tool_names.as_ref().is_some_and(|n| n.len() == 1 && n[0] == "write_code"));
             // Workflow tools use the text protocol. Include their effective
             // announced names for ordinary turns, without widening literal-only turns.
-            if review_evidence.is_none() && repair.is_none() && !literal_only && !studio_initial_kanban_planning && build_missing_target.is_none() && compiler_repair.is_none() && foundation_boundary.is_none() && !inspection_focus {
+            phase_context = phase_context.filter(|_|turn_tool_names.as_ref()
+                .is_some_and(|names|names.iter().any(|n|n=="studio_review_ticket")));
+            if phase_context.is_none() && review_evidence.is_none() && repair.is_none() && !literal_only && !studio_initial_kanban_planning && build_missing_target.is_none() && compiler_repair.is_none() && foundation_boundary.is_none() && !inspection_focus {
                 if let (Some(names),Some(exec))=(turn_tool_names.as_mut(),tools_executor_snapshot.as_ref()) {
                     names.extend(crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && !crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name));
                 }
@@ -3136,6 +3151,21 @@ pub(crate) async fn run_message_via_llm(
                 tools: native_tools,
             };
             let mut scheduled_source = false;
+            if let Some(ticket) = phase_context {
+                let Some(prompt) = phase_review.prompt(ticket) else {
+                    run_outcome.termination=TerminationReason::VerificationFailed;
+                    reply_text="Revue de phase non concluante dans la limite de vérification. Aucune approbation.".into();
+                    break 'tool_rounds;
+                };
+                request.prompt = prompt;
+                request.system_prompt = Some(super::studio_turn::phase::SYSTEM.to_owned());
+                request.conversation = None;
+                request.thinking_level = Some("off".into());
+                request.temperature = Some(0.0);
+                request.max_tokens = Some(request.max_tokens.unwrap_or(completion_max_tokens).min(768));
+                insert_task_tracking_event(&store_path, task_id, "studio_compact_phase_review",
+                    serde_json::json!({"round":round+1,"prompt_bytes":request.prompt.len()}));
+            }
             if let Some(repair) = &repair {
                 // Compact the wire request only. Keep the durable conversation,
                 // system instructions, permissions and both token ledgers intact.
@@ -4543,6 +4573,14 @@ pub(crate) async fn run_message_via_llm(
                             }
                         }
                         if effective_role_tool == "studio_review_ticket" {
+                            if let Some(id) = scheduled_review.as_deref().filter(|_| phase_context.is_some()) {
+                                let body = serde_json::from_str::<serde_json::Value>(&tool_args.join(" ")).unwrap_or_default();
+                                if let Err(error) = phase_review.validate(id, &body) {
+                                    run_outcome.failed_tool_calls += 1;
+                                    tool_results.push(format!("[studio_review_ticket] Non exécuté. {error}"));
+                                    continue;
+                                }
+                            }
                             if let Some(review) = local_review.as_ref() {
                                 let body = serde_json::from_str::<serde_json::Value>(&tool_args.join(" ")).unwrap_or_default();
                                 let error = if body["ticket_id"].as_str() != scheduled_review.as_deref() {
@@ -4636,6 +4674,9 @@ pub(crate) async fn run_message_via_llm(
                         let role_check = invocation_role.as_deref().ok_or_else(|| "[studio] cannot resolve task role".to_string())
                             .and_then(|role| crate::studio_role_policy::check(role, effective_role_tool, tool_args, Some(&tool_disk_workspace_root)));
                         if let Err(reason) = role_check {
+                            if phase_context.is_some() {
+                                phase_review.record(effective_role_tool, tool_args, false, &reason);
+                            }
                             run_outcome.failed_tool_calls += 1;
                             let _ = bus.send(EventEnvelope::new(EventType::ToolInvoked, Some(serde_json::json!({
                                 "tool":effective_role_tool, "success":false, "reason":"role_policy_denied", "result_preview":reason
@@ -5798,6 +5839,9 @@ pub(crate) async fn run_message_via_llm(
                             run_outcome.checks.push(serde_json::json!({"kind":"native_catalogue_discovery","status":"passed","tool":tool_args[0]}));
                         }
                         previous_batch_call_succeeded = success;
+                        if phase_context.is_some() {
+                            phase_review.record(effective_role_tool, tool_args, success, &res);
+                        }
                         if success {
                             if effective_role_tool == "read_file" && !res.contains("(truncated,") {
                                 if let Some(review) = local_review.as_mut() {
