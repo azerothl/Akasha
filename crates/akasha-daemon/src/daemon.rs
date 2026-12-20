@@ -94,6 +94,21 @@ fn recover_orphaned_conversation_tasks(store_path: PathBuf) {
     });
 }
 
+// Local Studio runs and reviews share the same limited worker pool. Allow a
+// queued project to wait through several rounds without raising concurrency
+// or spending any of its inference budget.
+fn root_slot_wait(session: &str) -> std::time::Duration {
+    let studio = session.starts_with("code-studio-") || session.starts_with("studio-kanban-");
+    std::time::Duration::from_secs(if studio { 600 } else { 120 })
+}
+
+#[test]
+fn studio_queue_wait_is_separate_from_chat() {
+    assert_eq!(root_slot_wait("code-studio-project").as_secs(), 600);
+    assert_eq!(root_slot_wait("studio-kanban-review").as_secs(), 600);
+    assert_eq!(root_slot_wait("chat").as_secs(), 120);
+}
+
 fn fail_task_on_worker_slot_timeout(
     store_path: &std::path::Path,
     task_id: Uuid,
@@ -1152,7 +1167,7 @@ impl Daemon {
                                 );
                                 // #endregion
                                 let permit = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(120),
+                                    root_slot_wait(&session_id),
                                     root_llm_sem.acquire_owned(),
                                 )
                                 .await
