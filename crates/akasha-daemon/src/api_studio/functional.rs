@@ -12,6 +12,13 @@ use std::{
 const SUITE: &str = include_str!("functional_probe.tsx");
 const EVENT: &str = "studio_functional_check";
 
+pub(super) fn needs_review_check(t: &StudioTicket) -> bool {
+    t.creation_key.as_deref() == Some("bootstrap:local-frontend")
+        && t.review_agent
+            .trim()
+            .eq_ignore_ascii_case("studio_reviewer")
+}
+
 fn contract(t: &StudioTicket) -> Option<&str> {
     if t.creation_key.as_deref() != Some("bootstrap:local-frontend") {
         return None;
@@ -65,16 +72,16 @@ fn applicable(brief: &str) -> bool {
     signed || stable || priced
 }
 
-fn fingerprint(root: &Path, brief: &str) -> Result<String, String> {
+pub(super) fn fingerprint(root: &Path, brief: &str) -> Result<String, String> {
     fn collect(dir: &Path, paths: &mut Vec<PathBuf>, depth: usize) -> Result<(), String> {
         if depth > 20 {
-            return Err("Arborescence src trop profonde".into());
+            return Err("Arborescence du projet trop profonde".into());
         }
         for e in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let path = e.map_err(|e| e.to_string())?.path();
             let kind = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if kind.is_symlink() || path.canonicalize().map_err(|e| e.to_string())? != path {
-                return Err("Lien dans src non vérifiable".into());
+                return Err("Lien dans les sources non vérifiable".into());
             }
             if kind.is_dir() {
                 collect(&path, paths, depth + 1)?;
@@ -94,23 +101,54 @@ fn fingerprint(root: &Path, brief: &str) -> Result<String, String> {
     }
     let mut paths = Vec::new();
     collect(&src, &mut paths, 0)?;
-    for name in [
-        "package.json",
-        "package-lock.json",
-        "index.html",
-        "vite.config.ts",
-        "vitest.config.ts",
-        "tsconfig.json",
-    ] {
-        let p = base.join(name);
-        if p.is_file() {
-            paths.push(p);
+    // Include Vite public assets and alternate JS/TS config entry points. Do
+    // not hash build output, task metadata or the ticket store itself.
+    for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        let path = entry.path();
+        if name == "public" {
+            if path.canonicalize().map_err(|e| e.to_string())? != path {
+                return Err("Lien public non vérifiable".into());
+            }
+            collect(&path, &mut paths, 0)?;
+        } else if matches!(
+            name.as_str(),
+            "package.json"
+                | "package-lock.json"
+                | "npm-shrinkwrap.json"
+                | "index.html"
+                | "pnpm-lock.yaml"
+                | "yarn.lock"
+        ) || (name.ends_with(".json")
+            && (name.starts_with("tsconfig.") || name.starts_with("jsconfig.")))
+            || matches!(
+                name.rsplit_once('.'),
+                Some((
+                    "vite.config"
+                        | "vitest.config"
+                        | "vitest.workspace"
+                        | "vitest.setup"
+                        | "postcss.config"
+                        | "tailwind.config",
+                    "js" | "cjs" | "mjs" | "ts" | "cts" | "mts" | "jsx" | "tsx"
+                ))
+            )
+        {
+            if !path.is_file() {
+                return Err("Configuration non vérifiable".into());
+            }
+            paths.push(path);
+        }
+        if paths.len() > 4096 {
+            return Err("Trop de fichiers pour la vérification fonctionnelle".into());
         }
     }
     paths.sort();
     let mut h = Sha256::new();
     h.update(SUITE);
-    h.update(brief.as_bytes());
+    h.update(Sha256::digest(brief.as_bytes()));
     let mut remaining = 32 * 1024 * 1024u64;
     for p in paths {
         if p.canonicalize().map_err(|e| e.to_string())? != p {
@@ -136,6 +174,11 @@ pub(super) fn guard(
     t: &StudioTicket,
     events: &[StudioTicketEvent],
 ) -> Result<(), String> {
+    guard_probe(root, t, events)?;
+    super::review_check::guard(root, t, events)
+}
+
+fn guard_probe(root: &Path, t: &StudioTicket, events: &[StudioTicketEvent]) -> Result<(), String> {
     let Some(brief) = contract(t) else {
         return Ok(());
     };
@@ -180,7 +223,7 @@ async fn execute(
 pub(crate) fn review_context(root: &Path, t: &StudioTicket) -> Option<String> {
     let brief = contract(t)?;
     let events = super::studio_list_ticket_events(root, &t.id);
-    if let Err(message) = guard(root, t, &events) {
+    if let Err(message) = guard_probe(root, t, &events) {
         return Some(message);
     }
     let s = brief.to_lowercase();
@@ -203,13 +246,23 @@ pub(super) async fn run(
     timeout: u64,
     container: bool,
 ) -> Result<(Option<i32>, String, String), String> {
+    run_for_ticket(root, argv, timeout, container, None).await
+}
+
+pub(super) async fn run_for_ticket(
+    root: &Path,
+    argv: &[String],
+    timeout: u64,
+    container: bool,
+    target: Option<&str>,
+) -> Result<(Option<i32>, String, String), String> {
     if argv != ["npm", "test"] && argv != ["npm", "run", "test"] {
         return execute(root, argv, timeout, container).await;
     }
     let tickets = super::studio_list_tickets(root);
     let Some((ticket, brief)) = tickets
         .iter()
-        .filter(|t| t.status != "done")
+        .filter(|t| t.status != "done" && target.is_none_or(|id| t.id == id))
         .find_map(|t| contract(t).map(|s| (t, s)))
     else {
         return execute(root, argv, timeout, container).await;
@@ -286,7 +339,25 @@ mod tests {
         let original = fingerprint(root, "first").unwrap();
         assert_ne!(original, fingerprint(root, "second").unwrap());
         fs::write(root.join(".akasha-studio-tickets.json"), "{}").unwrap();
+        fs::write(root.join("vite.config.ts.timestamp-1.mjs"), "// temp").unwrap();
         assert_eq!(original, fingerprint(root, "first").unwrap());
+        fs::create_dir(root.join("public")).unwrap();
+        for name in [
+            "public/data.json",
+            "vite.config.js",
+            "vitest.config.mjs",
+            "tsconfig.app.json",
+            "yarn.lock",
+        ] {
+            let file = root.join(name);
+            fs::write(&file, "first").unwrap();
+            let before = fingerprint(root, "first").unwrap();
+            assert_ne!(original, before, "{name}");
+            fs::write(&file, "second").unwrap();
+            assert_ne!(before, fingerprint(root, "first").unwrap(), "{name}");
+            fs::remove_file(file).unwrap();
+            assert_eq!(original, fingerprint(root, "first").unwrap(), "{name}");
+        }
         fs::write(path, "export default 2").unwrap();
         assert_ne!(original, fingerprint(root, "first").unwrap());
     }
@@ -313,14 +384,14 @@ mod tests {
             }))
             .unwrap()
         };
-        assert!(guard(root, &ticket, &[]).is_err());
-        assert!(guard(root, &ticket, &[event("other", true)]).is_err());
+        assert!(guard_probe(root, &ticket, &[]).is_err());
+        assert!(guard_probe(root, &ticket, &[event("other", true)]).is_err());
         let mut events = vec![event("test", true), event("other", false)];
-        assert!(guard(root, &ticket, &events).is_ok());
+        assert!(guard_probe(root, &ticket, &events).is_ok());
         events.push(event("test", false));
-        assert!(guard(root, &ticket, &events).is_err());
+        assert!(guard_probe(root, &ticket, &events).is_err());
         events.push(event("test", true));
         fs::write(root.join("src/App.tsx"), "changed").unwrap();
-        assert!(guard(root, &ticket, &events).is_err());
+        assert!(guard_probe(root, &ticket, &events).is_err());
     }
 }

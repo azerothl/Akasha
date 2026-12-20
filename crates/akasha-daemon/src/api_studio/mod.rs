@@ -2,6 +2,7 @@
 mod acceptance;
 mod code_extensions;
 pub(crate) mod functional;
+pub(crate) mod review_check;
 mod guardrails;
 mod response_auditor;
 pub(crate) use acceptance::{
@@ -578,7 +579,7 @@ const MAX_DESIGN_HINT_CHARS: usize = 4000;
 const MAX_DESIGN_DOC_CHARS: usize = 12000;
 const STUDIO_TICKETS_FILE: &str = ".akasha-studio-tickets.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudioTicketAcceptanceCriterion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -1520,8 +1521,28 @@ pub(crate) fn studio_project_model_preference(
 pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Result<(), String> {
     normalize_ticket_dependencies(&mut ticket);
     let mut store = load_studio_tickets_store(project_root);
+    let protected = functional::needs_review_check(&ticket);
+    let approved = ticket.status == "done" || ticket.review_outcome.as_deref() == Some("approved");
     if let Some(idx) = store.tickets.iter().position(|t| t.id == ticket.id) {
         let old = &store.tickets[idx];
+        let was_protected = functional::needs_review_check(old);
+        // A separate PATCH changing the reviewer must not disable verification.
+        if was_protected && !protected {
+            return Err("La revue fonctionnelle de ce ticket est obligatoire.".into());
+        }
+        // A concurrent or later PATCH must not let a different contract inherit an existing
+        // verdict. Keep bookkeeping (evidence, timestamps, task IDs) editable.
+        if protected
+            && (approved || old.status == "done" || old.review_outcome.as_deref() == Some("approved"))
+            && (old.title != ticket.title
+                || old.description != ticket.description
+                || old.project_id != ticket.project_id
+                || old.creation_key != ticket.creation_key
+                || old.review_agent != ticket.review_agent
+                || old.acceptance_criteria != ticket.acceptance_criteria)
+        {
+            return Err("Le contrat d’un ticket approuvé ne peut pas être modifié. Créer un ticket d’évolution.".into());
+        }
         if (ticket.status == "done" && old.status != "done")
             || (ticket.review_outcome.as_deref() == Some("approved")
                 && old.review_outcome != ticket.review_outcome)
@@ -1531,6 +1552,9 @@ pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Re
         }
         store.tickets[idx] = ticket;
     } else {
+        if protected && approved {
+            return Err("Une revue du ticket existant est nécessaire avant approbation.".into());
+        }
         store.tickets.push(ticket);
     }
     save_studio_tickets_store(project_root, &store)
@@ -4160,6 +4184,65 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn bootstrap_cannot_skip_review_by_insertion_or_reassignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut ticket = backlog_ticket("app", "done", &[], &[("behavior", "A")]);
+        ticket.creation_key = Some("bootstrap:local-frontend".into());
+        assert!(super::studio_upsert_ticket(root, ticket.clone()).is_err());
+        ticket.status = "review".into();
+        ticket.review_outcome = Some("approved".into());
+        assert!(super::studio_upsert_ticket(root, ticket.clone()).is_err());
+        assert!(super::studio_get_ticket(root, &ticket.id).is_none());
+        ticket.review_outcome = None;
+        super::studio_upsert_ticket(root, ticket.clone()).unwrap();
+
+        let mut bypass = ticket.clone();
+        bypass.review_agent = "studio_fullstack".into();
+        assert!(super::studio_upsert_ticket(root, bypass).is_err());
+        let mut bypass = ticket.clone();
+        bypass.creation_key = None;
+        assert!(super::studio_upsert_ticket(root, bypass).is_err());
+
+        // No proof is needed to request changes. Approval requires a current proof.
+        let mut verdict = serde_json::json!({"ticket_id":"app", "outcome":"approved"});
+        let review = |body: &serde_json::Value| {
+            super::studio_tool_apply_ticket_review_json(root, "studio_reviewer", body)
+        };
+        assert!(review(&verdict).is_err());
+        verdict["outcome"] = serde_json::json!("changes_requested");
+        verdict["corrective_steps"] = serde_json::json!(["Fix A"]);
+        assert_eq!(review(&verdict).unwrap().status, "in_progress");
+    }
+
+    #[test]
+    fn completed_bootstrap_preserves_the_reviewed_contract_but_allows_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut ticket = backlog_ticket("app", "done", &[], &[("behavior", "A")]);
+        ticket.creation_key = Some("bootstrap:local-frontend".into());
+        ticket.review_outcome = Some("approved".into());
+        // Model a completed ticket loaded from a previous version.
+        let store = super::StudioTicketsStore {
+            tickets: vec![ticket.clone()],
+            ..Default::default()
+        };
+        super::save_studio_tickets_store(root, &store).unwrap();
+        let mut changed = ticket.clone();
+        changed.acceptance_criteria[0].text = "B".into();
+        assert!(super::studio_upsert_ticket(root, changed).is_err());
+        let mut changed = ticket.clone();
+        changed.description = "C".into();
+        assert!(super::studio_upsert_ticket(root, changed).is_err());
+        ticket.evidence.task_ids.push("review-task".into());
+        super::studio_upsert_ticket(root, ticket).unwrap();
+        let saved = super::studio_get_ticket(root, "app").unwrap();
+        assert_eq!(saved.acceptance_criteria[0].text, "A");
+        assert!(saved.description.is_empty());
+        assert_eq!(saved.evidence.task_ids, vec!["review-task"]);
     }
 
     #[test]
