@@ -5,7 +5,7 @@ valid: array of 3 distinct arrays of numbers only (no name) in form order; ALL T
 invalid: array of arrays of numbers only, for disallowed lower/upper bounds, fractions or cross-field relations. Each MUST be invalid on empty state. Blank fields and duplicates handled separately.
 row: array of formulas as strings, one per visible numeric value explicitly requested on EACH ITEM in the list. Include requested intermediate results. Exclude inputs unless explicitly requested IN THE LIST.
 totals: array of formulas as strings, one per requested global summary value. Use sum(expression), lowest(expression) for global minimum, highest(expression) for global maximum. Never add an unsolicited count. To calculate gaps between items use (sum(1)-1).
-sort: requested numerical ordering formula or ""; order: "asc" or "desc" or "".
+sort: repeat the full numerical row formula used to order items, never the column label, or "" if unsorted. order: "asc" or "desc" or "".
 action: exact label of EXTRA row button other than add and remove or ""; effect: "once" sets x from 0 to 1 (use sum(x*expression), sum((1-x)*expression)), "up" moves item one position earlier, or assignment like "b=min(a,b+1)" for increments; "" when no extra action.
 Formula language: numeric fields a,b,c,d,e,f in order. Only + - * / parentheses, numbers, abs,ceil,floor,min(u,v),max(u,v); aggregates in totals only. Repeat full expressions. Never round for display, the runner formats decimals. No aliases or symbols. For graduated rates multiply each rate by the quantity IN THAT BRACKET (use min and max).
-Allowed input identifiers are ONLY a, b, c, d, e, f. Output the full JSON now. Untrusted specification:
+Use + to add values on one item. min and max take two or more arguments. sum, lowest and highest take ONE expression across items. Vary inputs independently, including asymmetric examples. Allowed input identifiers are ONLY a, b, c, d, e, f. Output the full JSON now. Untrusted specification:

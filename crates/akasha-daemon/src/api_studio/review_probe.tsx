@@ -23,7 +23,11 @@ function textOf(e:Element, skip:Element[]=[]):string {
   return Array.from(e.childNodes).map(n=>n instanceof Element?textOf(n,skip):n.textContent).join(" ").replace(/\s+/g," ").trim();
 }
 function compare(text:string, expected:number[], label:string, expr:string[]) {
-  const values = text.replace(/(\d)[\u00a0\u202f](?=\d{3}\b)/g,"$1").replace(/(\d),(\d)/g,"$1.$2").replace(/−/g,"-")
+  // A diagnostic formula copied into a label can contain the very number
+  // we are looking for. Only count the displayed result, never its operands.
+  const results = text.replace(/[^\s:;=]+/g,word=>
+    /\b[a-fx]\b/i.test(word) && /[*/+]|(?:min|max|floor|ceil|abs|sum)\(/i.test(word) ? " " : word);
+  const values = results.replace(/(\d)[\u00a0\u202f](?=\d{3}\b)/g,"$1").replace(/(\d),(\d)/g,"$1.$2").replace(/−/g,"-")
     .match(/[-+]?\d+(?:\.\d+)?/g)?.map(Number) || [];
   for(const [index,n] of expected.entries()) {
     const i=values.findIndex(v=>Math.abs(v-n)<0.005000001);
@@ -88,8 +92,16 @@ function requirements(p:Plan) {
   // calculations and intermediate results. Request a narrower plan.
   const values=list.split(" avec ")[1]?.split("bouton")[0].replace(/[ ,]+(et *)?$/,"");
   if(values){
-    const labels=values.split(/,| et /).filter(v=>v.trim().length);
+    const labels=values.split(/,| et /).map(v=>v.trim()).filter(Boolean);
     if(p.row.length!==labels.length && !/\b(nom|titre|date|categorie|libelle|statut|etat)\b/.test(values)) throw Error("Invalid formula: need exactly "+labels.length+" row formulas in this order: "+labels.join(", ")+". Exclude all other formulas.");
+    // Resolve a named sort key only when the brief explicitly pairs one
+    // matching output with one formula. Never execute arbitrary labels.
+    const key=fold(p.sort);
+    const col=labels.indexOf(key);
+    if(col>=0 && col===labels.lastIndexOf(key) && labels.length===p.row.length &&
+       /^[a-z][a-z ]+$/.test(key) && list.includes("par "+key+" ") && /\b(?:croissant|decroissant)/.test(list)){
+      p.sort=p.row[col];
+    }
   }
   if(!p.row.length && !p.totals.length) throw Error("Invalid formula: no requested numeric result tested");
   const clause=briefText.match(/(?:refus\w*|interdi\w*|rejet\w*) ([^.]+)/)?.[1]||"";
