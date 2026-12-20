@@ -65,8 +65,13 @@ async function exercise(){
  const second=await add('Vega',b);
  const full=await view();
  check('second',second.some(x=>x.name==='Vega')&&full.includes('Vega'),'Second ajout Vega avec '+b+' non visible');
- const numbers=(full.match(/\b\d+(?:[.,]\d+)?\b/g)||[]).length;
- for(let i=1;i<=Math.min(numbers,16);i++)result.checks.push('numeric:'+i);
+ // A count of numbers in a screenshot is not an acceptance criterion.
+ // Keep the text for the reviewer, including units and the sign of deltas.
+ if(options.remaining){
+  const shown=/(?:restant|restent|disponib|libre|solde|encore|reste|résiduel|inoccup|non utilisé|available|remaining|free)/i.test(full);
+  if(shown)result.checks.push('remaining');
+  else result.verify='No explicit remaining/available label found. Show the exact text that gives the amount left, not the amount already used.';
+ }
  const buttons=page.getByRole('button',{name:/supprimer/i});
  await stop();
  if(!check('restart',await start(),'Le serveur ne redémarre pas avec la même base'))return;
@@ -76,7 +81,25 @@ async function exercise(){
  if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
  await buttons.first().click();await wait(300);
  const after=await api();const last=await view();
+ result.deleted=rows.filter(x=>!after.some(y=>y.id===x.id)).map(x=>x.name).slice(0,3);
+ result.kept=after.map(x=>x.name).slice(0,3);
  check('delete',after.length===rows.length-1&&rows.some(x=>!after.some(y=>y.id===x.id)&&!last.includes(x.name)),'Suppression sans effet sur la liste ou la base');
+ // A second independent sequence covers large values and non-linear ceilings.
+ // Report observed outcomes; the numeric range alone never implies a global limit.
+ if(options.max && !initial.length && after.length===1 && await buttons.count()===1){
+  await buttons.first().click();await wait(300);
+  if((await api()).length)return;
+  const high=Number(options.max),low=Number(options.min);
+  const series=[high,Math.max(low,Math.floor(high/2)),low,low,low];
+  result.boundary=[];
+  for(const [i,x] of series.entries()){
+   const label='Lot'+String.fromCharCode(65+i);
+   const v=await add(label,x);
+   result.boundary.push({x,accepted:v.some(r=>r.name===label)});
+  }
+  result.boundaryView=(await page.locator('body').innerText()).replace(/\s+/g,' ').slice(0,600);
+ }
+
 }
 (async()=>{
  browser=await chromium.launch({channel:process.platform==='win32'?'msedge':undefined,chromiumSandbox:true,timeout:12000});
@@ -84,7 +107,7 @@ async function exercise(){
   page=await browser.newPage({viewport:{width:420,height:800},serviceWorkers:'block'});page.setDefaultTimeout(2800);
   await page.route('**/*',r=>new URL(r.request().url()).origin===base?r.continue():r.abort());
   page.on('dialog',d=>d.accept().catch(()=>{}));
-  page.on('pageerror',err=>result.errors.push('Erreur navigateur : '+err.message.slice(0,140)));
+  page.on('pageerror',err=>{const message='Erreur navigateur : '+err.message.slice(0,140);if(!result.errors.includes(message)&&result.errors.length<6)result.errors.push(message)});
   try{await exercise()}catch(e){result.errors.push(String(e.message).slice(0,150))}
  }finally{await stop();await browser.close()}
  console.log('STUDIO_RESULT '+JSON.stringify(result))

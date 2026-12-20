@@ -248,27 +248,34 @@ impl ServerAudit {
         if self.attempts >= 4 {
             return None;
         }
-        let source = self.checked(root)?;
+        self.checked(root)?;
         self.attempts += 1;
-        let observed = self.observation.as_ref()?;
+        let mut observed = self.observation.clone()?;
+        let views = observed.as_object_mut()?.remove("views")?;
+        observed["first"] = views[0].clone();
+        observed["both"] = views[1].clone();
+        observed["afterDelete"] = views[2].clone();
+        observed["passedChecks"] = observed
+            .as_object_mut()?
+            .remove("checks")
+            .unwrap_or_default();
         let description = serde_json::from_str::<Value>(ticket).ok()?["description"]
             .as_str()?
             .to_owned();
         let instruction = if let Some(audit) = &self.audit {
             format!(
                 r#"First check (fallible data): {audit}
-Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, views are after first, both, then deletion. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). FAIL only on a demonstrated violation. No markdown."#
+The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
             )
         } else {
-            "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. No verdict. Use under 130 words.".to_string()
+            "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. The boundary sequence starts from empty. Entries in passedChecks succeeded. Never treat them as failures. After deletion use only kept records, not the previous total. Check the NUMBER of records is not replaced by a SUM. Check availability not just usage. Recompute its results separately. No verdict. Use under 160 words.".to_string()
         };
         let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{instruction}\n{}",self.feedback);
         self.requirement = description;
-        let _ = source;
         (request.len() <= 20000).then_some(request)
     }
     pub(crate) fn decide(&mut self, root: &std::path::Path, id: &str, raw: &str) -> Option<String> {
-        let source = self.checked(root)?;
+        self.checked(root)?;
         if self.audit.is_none() {
             if raw.trim().len() >= 32 {
                 self.audit = Some(raw.chars().take(1800).collect())
@@ -301,7 +308,59 @@ Validate ONLY the original request, not suggestions. Browser observations are re
             self.feedback="The browser reported a failure. Compare the error to the original requirement. No approval with missing evidence.".into();
             return None;
         }
-        let _ = source;
+        if (!pass && errors.is_empty()) || (pass && evidence.get("verify").is_some()) {
+            self.feedback="Unsupported observation. Include stage and observed with an exact short quote from that stage. For deletion cite afterDelete, not both. For free capacity cite its visible label and value in both.".into();
+            let stage = if pass {
+                "both"
+            } else {
+                value["stage"].as_str()?
+            };
+            let text = match stage {
+                "first" => evidence["views"][0].as_str()?,
+                "both" => evidence["views"][1].as_str()?,
+                "afterDelete" => evidence["views"][2].as_str()?,
+                "boundaryView" => evidence["boundaryView"].as_str()?,
+                "errors" => errors.first()?.as_str()?,
+                _ => return None,
+            };
+            let snippet = value["observed"].as_str()?.trim();
+            let normalize = |s: &str| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_lowercase()
+            };
+            if !(4..=300).contains(&snippet.len()) || !normalize(text).contains(&normalize(snippet))
+            {
+                return None;
+            }
+            if pass && !snippet.contains(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            if !pass
+                && normalize(note).contains("après suppression")
+                && stage != "afterDelete"
+                && stage != "errors"
+            {
+                return None;
+            }
+        }
+        // A reproduced browser failure takes precedence over any additional
+        // unsupported model criticism. Do not copy model conjecture into repairs.
+        let observed_error = errors
+            .iter()
+            .filter_map(Value::as_str)
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let (quote, note) = if !pass && !observed_error.is_empty() {
+            (
+                "Échec reproduit pendant le parcours",
+                observed_error.as_str(),
+            )
+        } else {
+            (quote, note)
+        };
         let body = json!({"ticket_id":id,"outcome":if pass{"approved"}else{"changes_requested"},
             "review_notes":format!("server.mjs vérifié dans le navigateur — {} — {}",quote,note),
             "corrective_steps":if pass{json!([])}else{json!([format!("{} : {}",quote,note)])}});
@@ -343,9 +402,19 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
     audit.observation = Some(json!({"views":[],"errors":["missing"]}));
     assert!(audit.decide(dir.path(), "id", pass).is_none());
     assert!(audit
-        .decide(dir.path(), "id", &pass.replace("PASS", "FAIL"))
+        .decide(dir.path(), "id", r#"{"decision":"FAIL","requirement":"prix total","stage":"errors","observed":"missing","reason":"Le total est absent."}"#)
         .unwrap()
         .contains("changes_requested"));
+    audit.observation = Some(json!({"views":["a","b","c"],"errors":[]}));
+    audit.observation = Some(json!({"views":["first","Total 24","Total 6"],"errors":[]}));
+    let fail = r#"{"decision":"FAIL","requirement":"prix total","stage":"afterDelete","observed":"Total 24","reason":"Après suppression, total erroné."}"#;
+    assert!(audit.decide(dir.path(), "id", fail).is_none());
+    assert!(audit
+        .decide(dir.path(), "id", &fail.replace("Total 24", "Total 6"))
+        .is_some());
+    audit.observation =
+        Some(json!({"views":["first","Total 24","Total 6"],"errors":[],"verify":"remaining"}));
+    assert!(audit.decide(dir.path(), "id", pass).is_none());
     audit.observation = Some(json!({"views":["a","b","c"],"errors":[]}));
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());

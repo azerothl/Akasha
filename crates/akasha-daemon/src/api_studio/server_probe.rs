@@ -37,6 +37,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
         "integer":s.contains("entier")||s.contains("entière")||s.contains("fraction")&& (s.contains("refus")||s.contains("rejet")),
         "blank":s.contains("noms vides")||s.contains("nom vide")||s.contains("nom non vide"),
         "unique":s.contains("noms uniques")||s.contains("nom unique")||s.contains("refuse les doublons"),
+        "remaining":(["restant","encore disponibles","encore libres","remaining"].iter().any(|term|s.contains(*term))),
         "fold":s.contains("sans distinction de casse")||s.contains("insensible à la casse")
     });
     fs::create_dir(dir.join("app"))
@@ -83,7 +84,11 @@ pub(crate) fn regression(before: &Value, after: &Value) -> Option<String> {
         .iter()
         .filter(|v| !checks.contains(v))
         .collect();
-    if lost.is_empty() {
+    let new_error = before["errors"].as_array().is_some_and(Vec::is_empty)
+        && after["errors"]
+            .as_array()
+            .is_some_and(|errors| !errors.is_empty());
+    if lost.is_empty() && !new_error {
         return None;
     }
     Some(format!(
@@ -98,6 +103,11 @@ fn rejects_partial_regression() {
     let b = json!({"checks":["add","integer"]});
     assert!(regression(&a, &b).unwrap().contains("delete"));
     assert!(regression(&a, &a).is_none());
+    assert!(regression(
+        &json!({"checks":[],"errors":[]}),
+        &json!({"checks":[],"errors":["client exception"]})
+    )
+    .is_some());
 }
 
 pub(crate) async fn compare(
