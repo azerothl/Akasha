@@ -3,6 +3,7 @@ import type { ModelMetricsEntry } from "../App";
 import "./RouterDashboard.css";
 
 export interface Timeline {
+  live_only?: boolean;
   history: [requests: number, successes: number, tokens: number][];
   history_by_model?: Record<string, Timeline["history"]>;
   step: number;

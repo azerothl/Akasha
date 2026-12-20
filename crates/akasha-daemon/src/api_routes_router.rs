@@ -297,7 +297,16 @@ if method == "GET" && path.starts_with("/api/router/metrics") {
                 });
                 json_response("200 OK", &body.to_string())
             }
-            Err(_) => json_response("500 Internal Server Error", r#"{"error":"metrics unavailable"}"#),
+            Err(error) => {
+                tracing::warn!(%error, "Router history unavailable, returning live totals");
+                // In-memory counters cannot be restricted to the requested period.
+                let body = serde_json::json!({
+                    "models": llm_router.metrics().list(),
+                    "live_only": true, "history": [], "start": null,
+                    "end": now.timestamp(), "step": step
+                });
+                json_response("200 OK", &body.to_string())
+            }
         });
     }
     let list: std::collections::HashMap<String, akasha_llm::ModelMetrics> =
@@ -929,6 +938,32 @@ if method == "GET" && path.starts_with("/api/router/ollama/show") {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dashboard_returns_live_totals_when_history_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = std::sync::Arc::new(akasha_llm::LLMRouter::new(
+            akasha_llm::RoutingConfig::default_config(),
+        ));
+        router.metrics().record_success("local", "demo", 42, 17, 0.0);
+        let usage = crate::api::TaskUsageStore::new();
+        let response = super::try_handle(
+            "GET", "/api/router/metrics", Some("period=week&dashboard=1"), None,
+            super::RouteCtx {
+                data_dir: dir.path(),
+                store_path: dir.path(), // SQLite cannot open a directory as a database.
+                llm_router: &router,
+                ollama_base_url: None,
+                task_usage_store: &usage,
+            },
+        ).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["live_only"], true);
+        assert_eq!(body["models"]["local::demo"]["total_tokens"], 17);
+        assert_eq!(body["history"], serde_json::json!([]));
+    }
+
     #[test]
     fn router_paths_smoke() {
         for p in [

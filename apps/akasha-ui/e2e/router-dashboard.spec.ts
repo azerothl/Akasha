@@ -22,6 +22,10 @@ for (const width of [1280, 390]) {
             const other = { total_requests: 1, successful_requests: 0, failed_requests: 1,
               total_tokens: 0, total_latency_ms: 0, fallback_triggered: 0, fallback_success: 0 };
             const failures = counts.map((_, i) => [i === 0 ? 1 : 0, 0, 0]);
+            if (args.period === "month") {
+              return { live_only: true, history: [], start: null, step: 86400, end: 1797800000,
+                models: { "local::demo": other } };
+            }
             return {
               end: 1797800000, step: counts.length === 7 ? 86400 : 3600, start: null,
               history: history.map(([n,s,t], i) => [n + 2 * failures[i][0], s, t]),
@@ -70,5 +74,13 @@ for (const width of [1280, 390]) {
     await expect(panel.locator(".router-cards")).toContainText("48");
     await panel.locator(".router-breakdown summary").click();
     await expect(panel.locator(".metrics-table")).toContainText("local::demo");
+    await panel.locator("#router-metrics-period").selectOption("month");
+    await expect(panel.getByText(/Historique indisponible/)).toBeVisible();
+    await expect(requests).toHaveText("1");
+    await expect(panel.locator(".router-dashboard svg")).toHaveCount(0);
+    await panel.locator("#router-metrics-period").selectOption("week");
+    await expect(requests).toHaveText("112");
+    await expect(panel.getByText(/Historique indisponible/)).toHaveCount(0);
+    await expect(panel.getByRole("slider")).toBeVisible();
   });
 }

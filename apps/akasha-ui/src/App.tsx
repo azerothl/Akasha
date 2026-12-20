@@ -7803,9 +7803,17 @@ function App() {
             )}
             {!routerLoading && routerMetrics && (
               <>
+                {timeline?.live_only && (
+                  <p role="status">
+                    Historique indisponible. Les totaux couvrent la session en cours du routeur,
+                    quelle que soit la période sélectionnée. Utilisez « Rafraîchir » pour réessayer.
+                  </p>
+                )}
                 {Object.keys(routerMetrics).length === 0 ? (
                   <p className="empty-state">
-                    Aucune requête pour cette période et ces filtres.
+                    {timeline?.live_only
+                      ? "Aucune requête dans cette session pour ces filtres."
+                      : "Aucune requête pour cette période et ces filtres."}
                   </p>
                 ) : (
                   <>
