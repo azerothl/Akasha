@@ -1,0 +1,92 @@
+// Trusted harness, separate from the generated process. Never run project tests here.
+const {chromium}=require(require('node:path').join(require('node:os').homedir(),'akasha/tools/studio-browser/1.59.1/playwright-core'));
+const {spawn}=require('node:child_process'), {once}=require('node:events');
+const {join}=require('node:path'),fs=require('node:fs'),{setTimeout:wait}=require('node:timers/promises');
+const options=require('./probe.json'), dir=join(process.cwd(),'app'),db=join(dir,'check.sqlite');
+const result={checks:[],errors:[],views:[]};
+let child,browser,page,base;
+const check=(id,ok,why)=>{if(ok)result.checks.push(id);else result.errors.push(why);return ok};
+const api=async()=>{const r=await fetch(base+'/items',{signal:AbortSignal.timeout(2000)});if(!r.ok)throw Error('GET /items '+r.status);const rows=await r.json();if(!Array.isArray(rows))throw Error('GET /items doit répondre par un tableau');return rows};
+async function stop(){
+ if(child && child.exitCode===null && !child.signalCode){const end=once(child,'exit');child.kill();await end}
+}
+async function start(){
+ const socket=require('node:net').createServer().listen(0,'127.0.0.1');await once(socket,'listening');
+ const port=socket.address().port;await new Promise(r=>socket.close(r));base='http://127.0.0.1:'+port;
+ child=spawn(process.execPath,['--permission','--allow-fs-read='+dir,'--allow-fs-write='+dir,'server.mjs'],{windowsHide:true,cwd:dir,env:{SystemRoot:process.env.SystemRoot,DB_PATH:db,PORT:String(port)},stdio:'ignore'});
+ for(let i=0;i<45;i++){await wait(80);if(child.exitCode!==null)break;try{if((await fetch(base,{signal:AbortSignal.timeout(800)})).ok)return true}catch{}}
+ return false;
+}
+async function view(){
+ const text=(await page.locator('body').innerText()).replace(/\s+/g,' ').slice(0,600);
+ result.views.push(text);return text;
+}
+async function exercise(){
+ if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
+ const initial=await api();
+ await page.goto(base);
+ const fields=page.locator('input:visible');
+ if(await fields.count()!==2){result.unsupported='Formulaire différent du contrat à deux champs';return}
+ const name=fields.nth(0),num=fields.nth(1);
+ if(await num.getAttribute('type')!=='number'){result.unsupported='Champ numérique non identifié';return}
+ const min=Number(await num.getAttribute('min')||options.min||1),max=Number(await num.getAttribute('max')||options.max||100);
+ const a=Math.min(max,min+1),b=Math.min(max,min+5);
+ result.values=[a,b];
+ const button=page.getByRole('button',{name:/ajouter/i});
+ if(await button.count()!==1){result.unsupported='Commande Ajouter non identifiée';return}
+ async function add(label,value){
+  await name.fill(label);await num.fill(String(value));await button.click();await wait(300);return api();
+ }
+ if(options.integer){
+  const bad=await add('Fraction',a+0.5);
+  check('integer',bad.length===initial.length,'Le formulaire a enregistré une fraction ou sa valeur tronquée');
+  if(bad.length!==initial.length){for(const x of bad)if(x.name==='Fraction')await fetch(base+'/items/'+encodeURIComponent(x.id),{method:'DELETE'});await page.reload()}
+ }
+ let payload;
+ page.on('request',req=>{
+  if(req.method()==='POST'&&req.url()===base+'/items'&&!payload){
+   try{payload=JSON.parse(req.postData())}catch{}
+  }
+ });
+ const first=await add('Orion',a);
+ const text=await view();
+ if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),'Ajout de Orion avec '+a+' absent de la page ou de GET /items'))return;
+ if(payload && payload.name==='Orion'){
+  const cases=[];
+  if(options.blank)cases.push(['blank','   ','Nom vide accepté']);
+  if(options.unique)cases.push(['unique',options.fold?'orion':'Orion','Doublon accepté']);
+  for(const [id,value,reason] of cases){
+   const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:value}),signal:AbortSignal.timeout(2000)});
+   const now=await api();
+   check(id,r.status>=400&&r.status<500&&now.length===first.length,reason);
+   if(now.length!==first.length)return;
+  }
+ }
+ const second=await add('Vega',b);
+ const full=await view();
+ check('second',second.some(x=>x.name==='Vega')&&full.includes('Vega'),'Second ajout Vega avec '+b+' non visible');
+ const numbers=(full.match(/\b\d+(?:[.,]\d+)?\b/g)||[]).length;
+ for(let i=1;i<=Math.min(numbers,16);i++)result.checks.push('numeric:'+i);
+ const buttons=page.getByRole('button',{name:/supprimer/i});
+ await stop();
+ if(!check('restart',await start(),'Le serveur ne redémarre pas avec la même base'))return;
+ const rows=await api();await page.goto(base);await wait(300);
+ const restored=(await page.locator('body').innerText());
+ if(!check('persistence',fs.existsSync(db)&&fs.readFileSync(db).subarray(0,15).toString()==='SQLite format 3'&&rows.length===second.length&&second.every(x=>rows.some(y=>y.name===x.name&&y.id===x.id))&&restored.includes('Orion'),'Données perdues après redémarrage SQLite'))return;
+ if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
+ await buttons.first().click();await wait(300);
+ const after=await api();const last=await view();
+ check('delete',after.length===rows.length-1&&rows.some(x=>!after.some(y=>y.id===x.id)&&!last.includes(x.name)),'Suppression sans effet sur la liste ou la base');
+}
+(async()=>{
+ browser=await chromium.launch({channel:process.platform==='win32'?'msedge':undefined,chromiumSandbox:true,timeout:12000});
+ try{
+  page=await browser.newPage({viewport:{width:420,height:800},serviceWorkers:'block'});page.setDefaultTimeout(2800);
+  await page.route('**/*',r=>new URL(r.request().url()).origin===base?r.continue():r.abort());
+  page.on('dialog',d=>d.accept().catch(()=>{}));
+  page.on('pageerror',err=>result.errors.push('Erreur navigateur : '+err.message.slice(0,140)));
+  try{await exercise()}catch(e){result.errors.push(String(e.message).slice(0,150))}
+ }finally{await stop();await browser.close()}
+ console.log('STUDIO_RESULT '+JSON.stringify(result))
+})().catch(e=>{console.error(String(e.message).slice(0,300));process.exitCode=2});
+

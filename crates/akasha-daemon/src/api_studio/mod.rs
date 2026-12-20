@@ -3,6 +3,7 @@ mod acceptance;
 mod code_extensions;
 pub(crate) mod functional;
 pub(crate) mod review_check;
+pub(crate) mod server_probe;
 mod guardrails;
 mod response_auditor;
 pub(crate) use acceptance::{

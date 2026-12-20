@@ -1,0 +1,132 @@
+//! Independent, disposable browser checks for the one-file HTTP bootstrap.
+use serde_json::{json, Value};
+use std::{fs, path::Path};
+const SCRIPT: &str = include_str!("server_probe.cjs");
+
+pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value, String> {
+    let _permit = super::studio_ops_semaphore()
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let metadata: Value = serde_json::from_slice(
+        &fs::read(root.join(".akasha-studio.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let container = match metadata.get("containerized") {
+        None => false,
+        Some(v) => v.as_bool().ok_or("Mode conteneur invalide")?,
+    };
+    let pkg: Value =
+        serde_json::from_slice(&fs::read(root.join("package.json")).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if source.len() > 24000
+        || pkg["scripts"]["build"] != "node --check server.mjs"
+        || pkg["scripts"]["test"] != "node --check server.mjs && node smoke.test.mjs"
+    {
+        return Err("Contrat serveur non reconnu".into());
+    }
+    let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let dir = temp.path();
+    let s = brief.to_lowercase();
+    let range =
+        regex::Regex::new(r"(?:de|entre)\s+([0-9]{1,6})\s+(?:à|et)\s+([0-9]{1,6})").unwrap();
+    let bounds = range.captures(&s);
+    let options = json!({
+        "min":bounds.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
+        "max":bounds.as_ref().and_then(|v|v[2].parse::<u32>().ok()),
+        "integer":s.contains("entier")||s.contains("entière")||s.contains("fraction")&& (s.contains("refus")||s.contains("rejet")),
+        "blank":s.contains("noms vides")||s.contains("nom vide")||s.contains("nom non vide"),
+        "unique":s.contains("noms uniques")||s.contains("nom unique")||s.contains("refuse les doublons"),
+        "fold":s.contains("sans distinction de casse")||s.contains("insensible à la casse")
+    });
+    fs::create_dir(dir.join("app"))
+        .and_then(|_| fs::write(dir.join("app/server.mjs"), source))
+        .and_then(|_| fs::write(dir.join("probe.json"), options.to_string()))
+        .and_then(|_| fs::write(dir.join("server_probe.cjs"), SCRIPT))
+        .and_then(|_| {
+            fs::write(
+                dir.join("package.json"),
+                r#"{"private":true,"scripts":{"test":"node server_probe.cjs"}}"#,
+            )
+        })
+        .map_err(|e| e.to_string())?;
+    let args = ["npm".to_owned(), "test".to_owned()];
+    let (status, out, err) = super::functional::run_for_ticket(
+        dir,
+        &args,
+        super::studio_project_verify_timeout_sec(root).min(55),
+        container,
+        None,
+    )
+    .await?;
+    if status != Some(0) {
+        return Err(format!(
+            "Sonde navigateur indisponible : {}",
+            err.chars().take(240).collect::<String>()
+        ));
+    }
+    let line = out
+        .lines()
+        .find_map(|l| l.strip_prefix("STUDIO_RESULT "))
+        .ok_or("Pas de résultat du navigateur")?;
+    let v: Value = serde_json::from_str(line).map_err(|e| e.to_string())?;
+    if v.get("unsupported").is_some() {
+        return Err(v["unsupported"].to_string());
+    }
+    Ok(v)
+}
+
+pub(crate) fn regression(before: &Value, after: &Value) -> Option<String> {
+    let checks = after["checks"].as_array()?;
+    let lost: Vec<_> = before["checks"]
+        .as_array()?
+        .iter()
+        .filter(|v| !checks.contains(v))
+        .collect();
+    if lost.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Régression détectée avant écriture. Contrôles perdus : {}. Erreurs : {}",
+        json!(lost),
+        after["errors"]
+    ))
+}
+#[test]
+fn rejects_partial_regression() {
+    let a = json!({"checks":["add","delete"]});
+    let b = json!({"checks":["add","integer"]});
+    assert!(regression(&a, &b).unwrap().contains("delete"));
+    assert!(regression(&a, &a).is_none());
+}
+
+pub(crate) async fn compare(
+    root: &Path,
+    version: &str,
+    call: &str,
+    brief: &str,
+) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    let path = root.join("server.mjs");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 24000)
+    {
+        return Err("Source non vérifiable".into());
+    }
+    let old = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if format!("{:x}", Sha256::digest(old.as_bytes())) != version {
+        return Err("Source modifiée pendant la reprise".into());
+    }
+    if !old.contains(".listen(") {
+        return Ok(None);
+    }
+    let envelope: Value =
+        serde_json::from_str(call.trim_start_matches("TOOL_JSON: ")).map_err(|e| e.to_string())?;
+    let next = envelope["arguments"]["content"]
+        .as_str()
+        .ok_or("Source absente")?;
+    let before = run(root, &old, brief).await?;
+    let after = run(root, next, brief).await?;
+    Ok(regression(&before, &after))
+}

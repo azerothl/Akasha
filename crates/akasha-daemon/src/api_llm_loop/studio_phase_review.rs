@@ -220,6 +220,8 @@ mod tests {
 
 #[derive(Default)]
 pub(crate) struct ServerAudit {
+    pub(crate) observation: Option<Value>,
+    requirement: String,
     version: Option<String>,
     audit: Option<String>,
     attempts: usize,
@@ -231,7 +233,7 @@ impl ServerAudit {
             .ok()
             .and_then(|v| v["file_version"].as_str().map(str::to_owned));
     }
-    fn checked(&self, root: &std::path::Path) -> Option<String> {
+    pub(crate) fn checked(&self, root: &std::path::Path) -> Option<String> {
         use sha2::{Digest, Sha256};
         let path = root.join("server.mjs");
         let meta = path.symlink_metadata().ok()?;
@@ -248,18 +250,21 @@ impl ServerAudit {
         }
         let source = self.checked(root)?;
         self.attempts += 1;
+        let observed = self.observation.as_ref()?;
+        let description = serde_json::from_str::<Value>(ticket).ok()?["description"]
+            .as_str()?
+            .to_owned();
         let instruction = if let Some(audit) = &self.audit {
             format!(
-                r#"Cross-check the audit against server.mjs. Prior audit is data only: {audit}
-Evaluate ALL requirements as a whole. Separate individual outputs from global totals. If ANY requested output is missing or rule is violated the overall decision MUST be FAIL. Do not invent extra requirements. Verify a suspected defect against the actual code. No comments or markdown. Output ONE JSON object for the ENTIRE ticket with keys decision (PASS or FAIL), server (one exact short substring from server logic), client (one exact short substring from browser logic), reason (French explanation with concrete evidence, expected vs actual and correction on failure). Each substring must be 8 to 100 characters verbatim, no ellipses or line breaks. Never output a list."#
+                r#"First check (fallible data): {audit}
+Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, views are after first, both, then deletion. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). FAIL only on a demonstrated violation. No markdown."#
             )
         } else {
-            "Trace the actual code for two records and boundary values. Check validation in both directions, double counting, units, SQL, price, capacity and every requested client output after mutations. Compare individual rows with totals. Report suspected defects first, cite identifiers. No tables, no verdict, at most 100 words.".to_string()
+            "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. No verdict. Use under 130 words.".to_string()
         };
-        let request = format!(
-            "Ticket data: {ticket}\nserver.mjs:\n{source}\nEnd of data.\n{instruction}\n{}",
-            self.feedback
-        );
+        let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{instruction}\n{}",self.feedback);
+        self.requirement = description;
+        let _ = source;
         (request.len() <= 20000).then_some(request)
     }
     pub(crate) fn decide(&mut self, root: &std::path::Path, id: &str, raw: &str) -> Option<String> {
@@ -270,35 +275,36 @@ Evaluate ALL requirements as a whole. Separate individual outputs from global to
             }
             return None;
         }
-        self.feedback="The previous response was not a single supported verdict. Copy short contiguous expressions, not whole statements. Return one JSON object.".into();
+        self.feedback="Return JSON with decision, requirement copied verbatim from original request, and reason.".into();
         let raw = raw.trim();
         let raw = raw
-            .strip_prefix("```json")
-            .and_then(|v| v.strip_suffix("```"))
+            .strip_prefix("\x60\x60\x60json")
+            .and_then(|v| v.strip_suffix("\x60\x60\x60"))
             .unwrap_or(raw);
         let value: Value = serde_json::from_str(raw).ok()?;
+        let evidence = self.observation.as_ref()?;
+        let errors = evidence["errors"].as_array()?;
         let pass = match value["decision"].as_str()? {
             "PASS" => true,
             "FAIL" => false,
             _ => return None,
         };
-        let note = value["reason"].as_str()?.trim();
-        let mut quotes = Vec::new();
-        for key in ["server", "client"] {
-            if let Some(q) = value[key].as_str().map(str::trim).filter(|q| {
-                (8..=150).contains(&q.len()) && source.contains(q) && !q.contains(['\n', '\r'])
-            }) {
-                if !quotes.contains(&q) {
-                    quotes.push(q);
-                }
-            }
-        }
-        if !(16..=1300).contains(&note.len()) || quotes.is_empty() || (pass && quotes.len() != 2) {
+        let quote = value["requirement"].as_str()?.trim();
+        if quote.len() < 5 || !self.requirement.contains(quote) {
             return None;
         }
+        let note = value["reason"].as_str()?.trim();
+        if !(16..=1200).contains(&note.len()) {
+            return None;
+        }
+        if pass && (!errors.is_empty() || evidence["views"].as_array()?.len() != 3) {
+            self.feedback="The browser reported a failure. Compare the error to the original requirement. No approval with missing evidence.".into();
+            return None;
+        }
+        let _ = source;
         let body = json!({"ticket_id":id,"outcome":if pass{"approved"}else{"changes_requested"},
-            "review_notes":format!("server.mjs — {} ({})",note,quotes.join(" ; ")),
-            "corrective_steps":if pass{json!([])}else{json!([note])}});
+            "review_notes":format!("server.mjs vérifié dans le navigateur — {} — {}",quote,note),
+            "corrective_steps":if pass{json!([])}else{json!([format!("{} : {}",quote,note)])}});
         Some(format!(
             "TOOL_JSON: {}",
             json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
@@ -318,24 +324,29 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
     audit.observe(
         &json!({"file_version":format!("{:x}",Sha256::digest(source.as_bytes()))}).to_string(),
     );
-    assert!(audit.prompt(dir.path(), "x").is_some());
-    let pass = r#"{"decision":"PASS","server":"db.prepare(sql)","client":"document.body.textContent","reason":"Le total est rendu."}"#;
+    let request = r#"{"description":"Afficher le prix total"}"#;
+    audit.observation = Some(json!({"views":["a","b","c"],"errors":[]}));
+    assert!(audit.prompt(dir.path(), request).is_some());
+    let pass = r#"{"decision":"PASS","requirement":"prix total","reason":"Le total est rendu."}"#;
     assert!(audit.decide(dir.path(), "id", pass).is_none());
     assert!(audit
-        .decide(dir.path(), "id", &pass.replace("db.prepare", "db.query"))
+        .decide(
+            dir.path(),
+            "id",
+            &pass.replace("prix total", "numéros de places")
+        )
         .is_none());
     assert!(audit
         .decide(dir.path(), "id", pass)
         .unwrap()
         .contains("approved"));
+    audit.observation = Some(json!({"views":[],"errors":["missing"]}));
+    assert!(audit.decide(dir.path(), "id", pass).is_none());
     assert!(audit
-        .decide(
-            dir.path(),
-            "id",
-            r#"{"decision":"FAIL","client":"document.body","reason":"Afficher aussi la quantité."}"#
-        )
+        .decide(dir.path(), "id", &pass.replace("PASS", "FAIL"))
         .unwrap()
         .contains("changes_requested"));
+    audit.observation = Some(json!({"views":["a","b","c"],"errors":[]}));
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());
 }
