@@ -76,3 +76,23 @@ test("diagnostic variables stay out of labels unless the formula itself is reque
   scenario("Affiche les formules de calcul").checkLabels(view("Résultat floor(a/b)"));
   scenario("Libellé exact a+b+c").checkLabels(view("a+b+c : 14"));
 });
+
+test("remaining capacity must be visible outside item rows", async () => {
+  const script = source("server_probe.cjs");
+  const section = script.indexOf(" if(options.remaining){");
+  const end = script.indexOf(" const buttons=", section);
+  assert.ok(section > 0 && end > section);
+  const check = new Function("page", "second", "full", "options", "result",
+    "return (async()=>{" + script.slice(section, end) + "return result;})()");
+  async function run(tail) {
+    const body = "Orion 2 unités restantes\nVega 1 unité restante\nTotal 45 €\n" + tail;
+    return check({locator:()=>({innerText:async()=>body})},
+      [{name:"Orion"},{name:"Vega"}],body,{remaining:true},{checks:[],errors:[]});
+  }
+  const missing = await run("");
+  assert.deepEqual(missing.checks, []);
+  assert.match(missing.errors[0], /absente du récapitulatif/);
+  const ok = await run("Capacité restante : 0 unités");
+  assert.deepEqual(ok.checks, ["remaining"]);
+  assert.deepEqual(ok.errors, []);
+});

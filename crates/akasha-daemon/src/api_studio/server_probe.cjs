@@ -233,10 +233,15 @@ async function exercise(){
  // A count of numbers in a screenshot is not an acceptance criterion.
  // Keep the text for the reviewer, including units and the sign of deltas.
  if(options.remaining){
-  const shown=/(?:restant|restent|disponib|libre|solde|encore|reste|résiduel|inoccup|non utilisé|available|remaining|free)/i.test(full);
+  // Detail rows can have their own remaining quantities, unrelated to global capacity.
+  const summary=(await page.locator('body').innerText()).split(/\n/)
+    .filter(line=>!second.some(row=>row.name&&line.includes(row.name)))
+    .join(' ').trim();
+  const label=/(?:restant|restent|disponib|libre|solde|encore|reste|résiduel|inoccup|non utilisé|available|remaining|free)/i;
+  const shown=label.test(summary)&&/\d/.test(summary);
   if(shown)result.checks.push('remaining');
-  else if(!/[0-9]\s*\/\s*[0-9]|(?:solde|reste|dispo|réserv|places?|marge|sur \d+)/i.test(full)&&!/(?:capacité|limite|quota)\s*[:=]/i.test(full)&&
-    (/(?:capacité utilisée|capacité consommée)/i.test(full)||(!/(?:capacité|limite|quota)/i.test(full)&&/total\s*[:=]?\s*€?\s*\d+\s*€?$/i.test(full)))){
+  else if(!/[0-9]\s*\/\s*[0-9]|(?:solde|reste|dispo|réserv|places?|marge|sur \d+)/i.test(summary)&&!/(?:capacité|limite|quota)\s*[:=]/i.test(summary)&&
+    ((label.test(full)&&!label.test(summary)&&/\btotal\b/i.test(summary))||/(?:capacité utilisée|capacité consommée)/i.test(summary)||(!/(?:capacité|limite|quota)/i.test(summary)&&/total\s*[:=]?\s*€?\s*\d+\s*€?$/i.test(summary)))){
     result.errors.push('Capacité restante demandée mais absente du récapitulatif après deux ajouts. Afficher la quantité encore disponible avec son unité et la recalculer après suppression.');
   }else result.verify='No explicit remaining/available label found. Show the exact text that gives the amount left, not the amount already used.';
  }
