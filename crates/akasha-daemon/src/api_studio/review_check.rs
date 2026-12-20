@@ -17,17 +17,101 @@ const CHECK: &str = "studio_review_check";
 const ACTOR: &str = "studio_acceptance";
 const ATTEMPT: &str = "studio_review_attempt";
 const MAX_CALLS: usize = 4;
+fn stock_ticket(root: &Path, t: &StudioTicket) -> bool {
+    t.assigned_agent == "studio_scaffold"
+        && t.requested_by == "system_initial_backlog"
+        && t.parent_ticket_id.as_ref().is_some_and(|parent| {
+            t.creation_key.as_deref() == Some(format!("initial:{parent}:foundation").as_str())
+        })
+        && root.join("STUDIO_SCAFFOLD.md").is_file()
+        && runner::stock_foundation(root)
+}
+
+// Only infer a manifest requirement from an explicit list of tools. For an
+// ambiguous "configuration" list, require corroborating declared package names.
+// Never infer a dependency from the product description or from prose alone.
+fn missing_tools(criterion: &str, pkg: &Value) -> Vec<String> {
+    let declared: std::collections::BTreeSet<_> = [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ]
+    .iter()
+    .filter_map(|k| pkg[*k].as_object())
+    .flat_map(|m| m.keys())
+    .map(|n| n.to_lowercase())
+    .collect();
+    let lists=regex::Regex::new(r"(?i)\b(configuration|dépendances|dependencies|outils requis|packages requis|required tools|required packages)\s*:?\s+([^.;\n]+)").unwrap();
+    let item = regex::Regex::new(r"(?i)^@?[\w-]+(?:/[\w-]+)?$").unwrap();
+    let mut missing = std::collections::BTreeSet::new();
+    for matched in lists.captures_iter(criterion) {
+        let before = &criterion[..matched.get(0).unwrap().start()];
+        let before = before
+            .rsplit(['.', ';', '\n'])
+            .next()
+            .unwrap_or("")
+            .to_lowercase();
+        if [
+            "sans ",
+            "facultati",
+            "optional",
+            "without ",
+            "pas de ",
+            "aucune ",
+            "non requis",
+        ]
+        .iter()
+        .any(|w| before.contains(w))
+        {
+            continue;
+        }
+        let names = matched[2].replace(" et ", ",").replace(" and ", ",");
+        let names: Vec<_> = names
+            .split(',')
+            .map(|s| s.trim().trim_matches('`'))
+            .filter(|n| !n.is_empty())
+            .take_while(|n| item.is_match(n))
+            .collect();
+        if names.len() < 2
+            || (matched[1].eq_ignore_ascii_case("configuration")
+                && names
+                    .iter()
+                    .filter(|n| declared.contains(&n.to_lowercase()))
+                    .count()
+                    < 2)
+        {
+            continue;
+        }
+        for name in names {
+            let key = name.to_lowercase();
+            if !declared.contains(&key) {
+                missing.insert(name.to_owned());
+            }
+        }
+    }
+    missing.into_iter().collect()
+}
+
+fn foundation_gap(root: &Path, t: &StudioTicket) -> Result<Option<String>, String> {
+    if !stock_ticket(root, t) {
+        return Ok(None);
+    }
+    let pkg: Value = serde_json::from_slice(
+        &std::fs::read(root.join("package.json")).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let missing: std::collections::BTreeSet<_> = t
+        .acceptance_criteria
+        .iter()
+        .flat_map(|c| missing_tools(&c.text, &pkg))
+        .collect();
+    Ok((!missing.is_empty()).then(||format!("Outils exigés mais absents des dépendances du manifeste package.json. Ajouter et configurer les outils suivants puis vérifier leur fonctionnement : {}.",missing.into_iter().collect::<Vec<_>>().join(", "))))
+}
+
 pub(crate) fn foundation_revision(root: &Path, id: &str) -> Option<String> {
     let t = studio_get_ticket(root, id)?;
-    let parent = t.parent_ticket_id.as_deref()?;
-    if t.status != "review"
-        || t.review_agent != "studio_reviewer"
-        || t.assigned_agent != "studio_scaffold"
-        || t.requested_by != "system_initial_backlog"
-        || t.creation_key.as_deref() != Some(format!("initial:{parent}:foundation").as_str())
-        || !root.join("STUDIO_SCAFFOLD.md").is_file()
-        || !runner::stock_foundation(root)
-    {
+    if t.status != "review" || t.review_agent != "studio_reviewer" || !stock_ticket(root, &t) {
         return None;
     }
     functional::fingerprint(root, &contract(&t)).ok()
@@ -49,7 +133,11 @@ pub(crate) fn foundation_decision(
     if foundation_revision(root, id).as_deref() != Some(revision) {
         return Err("Sources ou critères modifiés. Revue du socle interrompue.".into());
     }
-    let result = verdict(answer)?;
+    let t = studio_get_ticket(root, id).ok_or("Ticket introuvable")?;
+    let result = match foundation_gap(root, &t)? {
+        Some(message) => json!({"approved":false,"defect":message}),
+        None => verdict(answer)?,
+    };
     let passed = result["approved"] == true;
     let note = if passed {
         &result["evidence"]
@@ -94,6 +182,9 @@ pub(super) fn guard(
     t: &StudioTicket,
     events: &[StudioTicketEvent],
 ) -> Result<(), String> {
+    if let Some(gap) = foundation_gap(root, t)? {
+        return Err(gap);
+    }
     if !functional::needs_review_check(t) {
         return Ok(());
     }
@@ -732,6 +823,20 @@ mod regression {
     use super::super::{studio_tool_apply_ticket_review_json, studio_upsert_ticket};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn declared_tools_are_checked_independently_of_the_build() {
+        let package = json!({"dependencies":{"alpha":"1"},"devDependencies":{"beta":"2"},
+            "scripts":{"build":"alpha build"}});
+        assert_eq!(missing_tools("Le projet comprend la configuration Alpha, Beta, Gamma, Delta, et les scripts de build.",&package),["Delta","Gamma"]);
+        assert_eq!(
+            missing_tools("Required tools: alpha and Gamma.", &package),
+            ["Gamma"]
+        );
+        assert!(missing_tools("Configuration Alpha et BETA.", &package).is_empty());
+        assert!(missing_tools("Sans configuration Alpha, Beta, Delta.", &package).is_empty());
+        assert!(missing_tools("Configuration locale, rapide et stable.", &package).is_empty());
+    }
 
     fn setup() -> (tempfile::TempDir, StudioTicket, Session) {
         let dir = tempfile::tempdir().unwrap();
