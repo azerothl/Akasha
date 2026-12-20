@@ -173,7 +173,7 @@ fn markdown_citation_urls(text: &str) -> Vec<String> {
 pub fn strip_html(html: &str) -> String {
     fn append(element: scraper::ElementRef<'_>, text: &mut String, in_pre: bool) {
         let name = element.value().name();
-        if matches!(name, "script" | "style" | "nav" | "aside" | "header" | "footer") { return; }
+        if matches!(name, "head" | "noscript" | "script" | "style" | "nav" | "aside" | "header" | "footer") { return; }
         let in_pre = in_pre || name == "pre";
         let block = matches!(name, "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3" | "h4" | "pre" | "br");
         if block { text.push('\n'); }
@@ -208,7 +208,6 @@ pub fn is_low_quality_summary(summary: &str) -> bool {
     lower.starts_with("low_quality:")
         || lower.contains("not relevant")
         || lower.contains("no useful")
-        || summary.trim().len() < 20
 }
 
 pub fn truncate_content(content: &str, max_chars: usize) -> String {
@@ -469,6 +468,7 @@ mod tests {
         assert!(text.contains("push adds at the end."));
         assert!(!text.contains("OtherType") && !text.contains("fake fact"));
         assert_eq!(strip_html("plain text without HTML"), "plain text without HTML");
+        assert_eq!(strip_html(r#"<head><title>News</title><noscript><link href="theme.css"></noscript></head><body><p>Release news</p></body>"#), "Release news");
     }
 
     #[test]
