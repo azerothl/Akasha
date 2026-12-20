@@ -31,7 +31,12 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let range =
         regex::Regex::new(r"(?:de|entre)\s+([0-9]{1,6})\s+(?:à|et)\s+([0-9]{1,6})").unwrap();
     let bounds = range.captures(&s);
+    let capacity = regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]")
+        .unwrap();
+    let limit = capacity.captures(&s);
     let options = json!({
+        "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
+        "unit":limit.as_ref().map(|v|v[2].to_owned()),
         "min":bounds.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "max":bounds.as_ref().and_then(|v|v[2].parse::<u32>().ok()),
         "integer":s.contains("entier")||s.contains("entière")||s.contains("fraction")&& (s.contains("refus")||s.contains("rejet")),

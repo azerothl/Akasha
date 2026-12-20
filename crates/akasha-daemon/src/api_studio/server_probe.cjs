@@ -21,6 +21,27 @@ async function view(){
  const text=(await page.locator('body').innerText()).replace(/\s+/g,' ').slice(0,600);
  result.views.push(text);return text;
 }
+// Only use unambiguous per-record counts in the explicit capacity unit.
+async function checkLimit(rows){
+ if(!options.capacity||!options.limit||!options.unit||!rows.length||result.errors.some(e=>e.startsWith('Cumul ')))return;
+ const unit=options.unit.replace(/s$/,'');
+ if(!/^\p{L}+$/u.test(unit))return;
+ const re=new RegExp('(?:^|[^\\d.,+−-])(\\d+)\\s*'+unit+'(?:s|\\(s\\))?(?=$|[,;:.)\\s])','giu');
+ const lines=await page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i}).evaluateAll(bs=>bs.map(b=>
+  (b.closest('li,tr,article')||b.parentElement)?.innerText||''));
+ if(lines.length!==rows.length)return;
+ const counts=[];
+ for(const row of rows){
+  const matches=lines.filter(t=>t.includes(row.name));
+  if(matches.length!==1||rows.some(other=>other!==row&&matches[0].includes(other.name)))return;
+  const values=[...matches[0].matchAll(re)];
+  if(values.length!==1)return;
+  counts.push(Number(values[0][1]));
+ }
+ const sum=counts.reduce((a,b)=>a+b,0);
+ if(Number.isSafeInteger(sum)&&sum>options.limit)
+  result.errors.push('Cumul '+counts.join(' + ')+' = '+sum+' '+options.unit+' affiché pour '+rows.map(r=>r.name).join(', ')+', capacité '+options.limit+'. Vérifier la somme des consommations individuelles avant insertion et dans le rendu.');
+}
 async function exercise(){
  if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
  const initial=await api();
@@ -29,7 +50,7 @@ async function exercise(){
  const count=await fields.count();
  const deleteId=count===3 && await fields.nth(2).evaluate(el=>
   ['number','text'].includes(el.type) && (el.name==='id'||/^(delete|remove)[-_]?id$/i.test(el.id)) &&
-  el.form && !!el.form.querySelector('button') && /supprimer/i.test(el.form.innerText));
+  el.form && !!el.form.querySelector('button') && /\bsuppr(?:imer)?\b/i.test(el.form.innerText));
  if(count!==2&&!deleteId){result.unsupported='Formulaire non reconnu';return}
  const name=fields.nth(0),num=fields.nth(1);
  if(await num.getAttribute('type')!=='number'){result.unsupported='Champ numérique non identifié';return}
@@ -82,7 +103,7 @@ async function exercise(){
   if(shown)result.checks.push('remaining');
   else result.verify='No explicit remaining/available label found. Show the exact text that gives the amount left, not the amount already used.';
  }
- const buttons=page.getByRole('button',{name:/supprimer/i});
+ const buttons=page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i});
  await stop();
  if(!check('restart',await start(),'Le serveur ne redémarre pas avec la même base'))return;
  const rows=await api();await page.goto(base);await wait(300);
@@ -109,6 +130,7 @@ async function exercise(){
   for(const [i,x] of series.entries()){
    const label='Lot'+String.fromCharCode(65+i);
    const v=await add(label,x);
+   await checkLimit(v);
    const rendered=(await page.locator('body').innerText()).replace(/\s+/g,' ');
    result.boundary.push({label,x,accepted:v.some(r=>r.name===label),stored:v.map(r=>r.name).slice(0,5),summary:rendered.slice(-125)});
    const negative=rendered.match(/(?:restant(?:e)?s?|disponibles?|libres?|remaining|available)\s*[:=]?\s*[−-]\s*[1-9]\d*/i);
