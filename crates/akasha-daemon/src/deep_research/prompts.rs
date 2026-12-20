@@ -134,9 +134,9 @@ Requirements:
 - Add missing inline [title](url) citations from the source manifest for major claims
 - Respect the user word maximum before category formatting. Omit secondary sections rather than padding. Keep technical guarantees and operation-specific qualifiers faithful to the original excerpts; do not add explanations of mechanisms absent from them.
 - Preserve exact API names and complexity qualifiers; use markdown tables rather than diagrams or invented scores
-- Keep ## Limitations and confidence section
+- Include material limitations in the requested language when appropriate
 - Neutral analytical tone; no greeting; no hype
-- Same language as the current report
+- Use the language requested by the user, even if the draft or sources use another language
 
 Output the full revised markdown report only."#;
 

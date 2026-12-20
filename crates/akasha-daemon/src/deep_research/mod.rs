@@ -88,6 +88,20 @@ pub async fn handle_deep_research_routes(
         }
     } else if method == "POST" && path_only.starts_with("/api/research/deep/runs/") {
         let rest = path_only.trim_start_matches("/api/research/deep/runs/");
+        if let Some(run_id) = rest.strip_suffix("/authorized-only") {
+            let mut changed = false;
+            ResearchStore::global().update(run_id, |run| {
+                if run.pending_permission.take().is_some() {
+                    run.authorized_only = true;
+                    changed = true;
+                }
+            }).await;
+            return Some(if changed {
+                json_response("200 OK", r#"{"ok":true}"#)
+            } else {
+                json_response("409 Conflict", r#"{"error":"no_pending_permission"}"#)
+            });
+        }
         if rest.ends_with("/cancel") {
             let run_id = rest.trim_end_matches("/cancel").trim();
             if run_id.is_empty() {

@@ -72,6 +72,8 @@ pub struct SkippedSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportMeta {
+    #[serde(default)]
+    pub excerpts_only: bool,
     /// Professional reformulated title (not the raw user question).
     pub report_title: String,
     pub category: String,
@@ -115,6 +117,8 @@ pub struct ResearchPermission {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeepResearchRun {
+    #[serde(default)]
+    pub diagnostics: std::collections::BTreeMap<String, u32>,
     pub id: String,
     pub topic: String,
     pub phase: ResearchPhase,
@@ -135,6 +139,8 @@ pub struct DeepResearchRun {
     pub search_degraded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission: Option<ResearchPermission>,
+    #[serde(skip)]
+    pub authorized_only: bool,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,

@@ -9,7 +9,23 @@ export type SkippedSourceMeta = {
   reason: string;
 };
 
+export function researchQualityNote(note: string, en: boolean): string {
+  if (en) return note;
+  const pages = note.match(/^Only (\d+) pages were successfully read/);
+  if (pages) return `Le modèle a reçu des extraits de ${pages[1]} page${pages[1] === "1" ? "" : "s"}. La couverture reste inférieure à l’objectif de recherche.`;
+  const blocks = note.match(/^Source grounding replaced (\d+) draft blocks .* omitted (\d+) blocks/);
+  if (blocks) return `Après vérification, ${blocks[1]} passage(s) ont été remplacés par des extraits originaux et ${blocks[2]} ont été écartés. Certaines citations restent dans leur langue d’origine.`;
+  if (note.startsWith("Few inline citations")) return "Peu de pages sont citées au regard des sources recueillies. Vérifiez les affirmations sans référence.";
+  if (note.startsWith("Some source excerpts")) return "Certains extraits dépassaient la capacité de lecture du modèle et ont été écartés de la synthèse.";
+  if (note.startsWith("Report is shorter")) return "La synthèse est courte au regard des informations recueillies. Des détails peuvent manquer.";
+  if (note.startsWith("The draft could not")) return "La synthèse n’a pas pu être vérifiée. Seuls les extraits originaux sont présentés.";
+  if (note.startsWith("Web search was unavailable")) return "La recherche Web était indisponible. Vérifiez les informations issues des connaissances du modèle.";
+  if (note.startsWith("No search queries")) return "Aucune requête enregistrée. L’historique de recherche peut être incomplet.";
+  return note;
+}
+
 export type ResearchReportMeta = {
+  excerpts_only?: boolean;
   report_title?: string;
   category: string;
   word_count: number;
@@ -514,6 +530,12 @@ function skipReasonLabel(reason: string, en: boolean): string {
     per_query_limit: ["Per-query URL limit", "Limite d’URLs par requête"],
     round_limit: ["Round URL budget", "Budget URLs du tour"],
     fetch_or_low_quality: ["Fetch failed or low quality", "Échec de lecture ou qualité insuffisante"],
+    access_denied: ["Access denied", "Accès refusé"],
+    fetch_failed: ["Unreachable page", "Page inaccessible"],
+    unreadable: ["Unreadable or short page", "Page illisible ou trop courte"],
+    irrelevant: ["Insufficient or unrelated summary", "Résumé insuffisant ou hors sujet"],
+    extraction_failed: ["Model extraction failed", "Échec de l’analyse par le modèle"],
+    unverified: ["No verifiable excerpt", "Aucun extrait vérifiable"],
   };
   const pair = map[reason];
   return pair ? (en ? pair[0] : pair[1]) : reason;
@@ -531,7 +553,7 @@ function buildMethodologyHtml(meta: ResearchReportMeta, locale: "fr" | "en"): st
   const used = meta.sources.length;
   const domains = meta.unique_domains ?? 0;
   const sufficient = meta.sources_sufficient !== false;
-  const warnings = meta.quality_warnings ?? [];
+  const warnings = (meta.quality_warnings ?? []).map(w => researchQualityNote(w, en));
 
   const queriesList =
     queries.length > 0
