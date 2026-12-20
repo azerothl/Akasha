@@ -101,24 +101,26 @@ pub(super) fn prepare(pair: &[Value], objective: &str, failure: &str) -> Option<
                 .as_array()
                 .is_some_and(|v| v.len() == 2 && v[1] == "--full"));
     let path = a["path"].as_str().or_else(|| a["argv"][0].as_str())?;
-    if failure.is_empty() && (!full_read || path != "src/App.tsx") {
+    let server = path == "server.mjs" && objective.contains(path);
+    if failure.is_empty() && (!full_read || (!server && path != "src/App.tsx")) {
         return None;
     }
     let rel = path
         .strip_prefix("workspace:/")
         .unwrap_or(path)
         .trim_start_matches("./");
-    if !rel.starts_with("src/")
+    if !server && !rel.starts_with("src/")
         || rel.contains(['\\', ':'])
         || rel.split('/').any(|p| {
             p.starts_with('.') || p.is_empty() || matches!(p, "test" | "tests" | "__tests__")
         })
         || rel.contains(".test.")
         || rel.contains(".spec.")
-        || !matches!(
-            rel.rsplit('.').next()?,
-            "ts" | "tsx" | "js" | "jsx" | "vue" | "svelte"
-        )
+        || !server
+            && !matches!(
+                rel.rsplit('.').next()?,
+                "ts" | "tsx" | "js" | "jsx" | "vue" | "svelte"
+            )
         || (!objective.contains(rel) && !failure.contains(rel) && rel != "src/App.tsx")
     {
         return None;
@@ -130,7 +132,7 @@ pub(super) fn prepare(pair: &[Value], objective: &str, failure: &str) -> Option<
     };
     let version = result["file_version"].as_str()?;
     if source.is_empty()
-        || source.len() > 12000
+        || source.len() > if server { 24000 } else { 12000 }
         || format!("{:x}", Sha256::digest(source.as_bytes())) != version
     {
         return None;
@@ -270,6 +272,9 @@ impl Repair {
             .rsplit_once("Implémente toutes les exigences en un seul appel natif")
             .map(|(context, _)| context)
             .unwrap_or(&self.prompt);
+        if self.path == "server.mjs" {
+            return format!("{context}\nÉcris server.mjs complet en JavaScript ESM concis sans commentaires, moins de 8000 caractères. Utilise exactement import {{ DatabaseSync }} from 'node:sqlite'; disponible dans la version installée de Node. Aucune bibliothèque externe. Imports node: uniquement. SQLite sur disque, paramètres SQL liés, validation stricte côté serveur avant mutation, vérification atomique des contraintes cumulées, erreurs HTTP 400 ou 409. HTML complet avec JS navigateur, fetch et textContent. Évite les littéraux imbriqués dans les chaînes de template. Vérifie mentalement les seuils et totaux. Réponse en un seul bloc javascript.");
+        }
         let numeric = if context.contains("parseInt(")
             && [
                 "fraction",
@@ -289,16 +294,29 @@ impl Repair {
             Rejoue mentalement le cas en échec avant de répondre. Pour chaque valeur manquante, ajoute son calcul et son affichage JSX avec un libellé distinct reprenant les mots de la demande. Garde les résultats existants. Ne recopie jamais les expressions internes ni les variables du diagnostic dans les libellés. Vérifie toutes les valeurs ensemble sur le même écran. Chaque formule de ligne produit un résultat visible par élément. Chaque formule de bilan produit un résultat visible hors de la liste. Une somme demandée doit apparaître en un seul nombre, même si les détails sont déjà affichés.")
     }
     pub(super) fn source_call(&self, raw: &str) -> Option<String> {
-        let fenced = raw.trim().strip_prefix("```tsx")?;
+        let server = self.path == "server.mjs";
+        let fence = raw.trim().strip_prefix("```")?;
+        let fenced = if server {
+            fence
+                .strip_prefix("javascript")
+                .or_else(|| fence.strip_prefix("js"))
+                .or_else(|| fence.strip_prefix("mjs"))?
+        } else {
+            fence.strip_prefix("tsx")?
+        };
         let source = fenced
             .strip_prefix("\r\n")
             .or_else(|| fenced.strip_prefix('\n'))?
             .strip_suffix("```")?;
-        if self.path != "src/App.tsx"
+        if !server && self.path != "src/App.tsx"
             || !source.ends_with('\n')
             || source.contains("```")
             || source.len() > 24000
-            || !source.contains("export default")
+            || if server {
+                !source.contains(".listen(")
+            } else {
+                !source.contains("export default")
+            }
             || source.contains('\0')
             || source.trim().len() < self.source_bytes / 3
         {

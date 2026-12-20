@@ -127,6 +127,15 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
                 return None;
             }
             let mut raw = cap.name("source")?.as_str();
+            // A REST route in an API contract is not a request to delete
+            // a file. Keep explicit filesystem instructions and path checks.
+            if verb.as_str() == "DELETE" && raw.starts_with('/') && !raw.starts_with("//")
+                && cap.name("det").is_none_or(|d| d.as_str().trim().is_empty())
+                && (raw.contains("/:") || raw.contains("/{")
+                    || regex::Regex::new(r"\b(?:GET|POST|PUT|PATCH)\s+/").unwrap().is_match(request))
+            {
+                return None;
+            }
             let verb_end = verb.end();
             let mut list_end = cap.get(0)?.end();
             let clean = |s: &str| {
@@ -870,6 +879,15 @@ pub(crate) fn after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_methods_do_not_request_file_deletion() {
+        assert!(parsed("API GET /records, POST /records, DELETE /records/:id.").is_empty());
+        assert!(parsed("DELETE /records/{id}").is_empty());
+        assert!(!parsed("DELETE old.txt").is_empty());
+        assert!(!parsed("Create server.mjs, DELETE /items/:id").is_empty());
+    }
+
     fn policy(root: &Path) -> akasha_tools::ToolsPolicy {
         akasha_tools::ToolsPolicy {
             allowed_read_paths: vec![root.display().to_string()],
