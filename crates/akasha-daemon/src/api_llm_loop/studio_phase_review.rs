@@ -290,6 +290,8 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                         "Orion et Vega affichent uniquement ",
                         "Cumul ",
                         "Capacité négative ",
+                        "Capacité restante incohérente ",
+                        "Total monétaire absent ",
                         "POST /items ",
                         "Erreur navigateur : ",
                     ]

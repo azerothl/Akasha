@@ -67,6 +67,17 @@ async function checkPrices(rows){
   return prices.length>0&&(!deduction||prices.length>1);
  });
  result.lineEvidence=evidence.every(Boolean);
+ if(options.rowPrices && result.lineEvidence){
+  const outside=body.split(/\n/).filter(t=>!rows.some(r=>t.includes(r.name))).join(' ');
+  const count=amounts.flat().length;
+  const separate=cents(body).length>count;
+  if(separate)result.checks.push('currencyTotal');
+  else if(/total/i.test(outside)&&!/(?:€|euros?|eur\b)/i.test(outside)&&
+     !/\b(?:prix|coût|montant|tarif|factur|somme)\b/i.test(outside)&&
+     /total\s+\p{L}+/iu.test(outside)){
+   result.errors.push('Total monétaire absent : les montants individuels sont visibles mais le récapitulatif ne présente pas leur total en euros. Conserver les autres totaux.');
+  }else result.lineEvidence=false;
+ }
  if(options.rowDiscount&&amounts.every(v=>v.length===1)&&
     lines.every(t=>!/(?:remise|réduction|rabais|%)/i.test(t)&&rows.some(r=>r.qty!=null&&t.includes(r.name)&&
      !/\d/.test(t.replace(r.name,'').replace(String(r.qty),'').replace(/€\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*€/,'') )))&&
@@ -91,6 +102,16 @@ async function checkPrices(rows){
  if(totals.length!==1)return;
  const sum=amounts[0][0]+amounts[1][0];
  if(sum!==totals[0])result.errors.push('Montants par ligne '+amounts.map(v=>v[0]/100).join(' + ')+' = '+sum/100+' €, total affiché '+totals[0]/100+' €. Vérifier les frais et les calculs pour chaque entrée.');
+}
+// Compare the same persisted state before and after navigation. A stale
+// counter can be wrong even when every individual line is correct.
+function checkCapacitySnapshot(stage,before,after){
+ if(!options.remaining)return;
+ const read=s=>s.match(/(?:capacité\s+restante|restant(?:e)?|disponibles?|libres?)\s*[:=]\s*(\d+)\b/i)?.[1];
+ const old=read(before),fresh=read(after);
+ if(old!==undefined&&fresh!==undefined&&old!==fresh){
+  result.errors.push('Capacité restante incohérente '+stage+' : '+old+' avant rechargement, '+fresh+' après, mêmes données. Recalculer le compteur après chaque mutation sans recharger la page.');
+ }
 }
 async function exercise(){
  if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
@@ -163,6 +184,7 @@ async function exercise(){
  const rows=await api();await page.goto(base);await wait(300);
  const restored=(await page.locator('body').innerText());
  if(!check('persistence',fs.existsSync(db)&&fs.readFileSync(db).subarray(0,15).toString()==='SQLite format 3'&&rows.length===second.length&&second.every(x=>rows.some(y=>y.name===x.name&&y.id===x.id))&&restored.includes('Orion'),'Données perdues après redémarrage SQLite'))return;
+ if(rows.length===second.length&&rows.every(r=>second.some(x=>x.id===r.id&&x.qty===r.qty)))checkCapacitySnapshot('après ajout',full,restored);
  if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
  const remove=async row=>{
   if(deleteId)await fields.nth(2).fill(String(row.id));
@@ -181,6 +203,14 @@ async function exercise(){
  result.deleted=rows.filter(x=>!after.some(y=>y.id===x.id)).map(x=>x.name).slice(0,3);
  result.kept=after.map(x=>x.name).slice(0,3);
  check('delete',after.length===rows.length-1&&rows.some(x=>!after.some(y=>y.id===x.id)&&!last.includes(x.name)),'Suppression sans effet sur la liste ou la base');
+ if(options.remaining&&after.length===1){
+  await wait(350);
+  const settled=await page.locator('body').innerText();
+  await page.reload();await wait(600);
+  const refreshed=await api();
+  if(refreshed.length===1&&refreshed[0].id===after[0].id&&refreshed[0].qty===after[0].qty)
+   checkCapacitySnapshot('après suppression',settled,await page.locator('body').innerText());
+ }
  // A second independent sequence covers large values and non-linear ceilings.
  // Report observed outcomes; the numeric range alone never implies a global limit.
  if(options.max && !initial.length && after.length===1 && await buttons.count()===1){
