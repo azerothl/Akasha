@@ -1,3 +1,4 @@
+import { RouterDashboard, useRouterFilters, type Timeline } from "./components/RouterDashboard";
 import { useState, useEffect, useCallback, useRef, lazy, Suspense, useMemo, type CSSProperties, type MutableRefObject, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
 import { defaultExportBasename, exportChatPlainText, heuristicToolBatchSummary } from "./chatTranscriptExport";
 import { invoke } from "@tauri-apps/api/core";
@@ -40,6 +41,8 @@ import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
 import { FusionIcon, FusionMark } from "./components/FusionMark";
 import { FusionThreads } from "./components/FusionThreads";
+import { PersonalAgents } from "./components/PersonalAgents";
+import { usePersonalAgents, owner as chatOwner, newSession } from "./hooks/usePersonalAgents";
 import { FusionMission, type MissionDetails } from "./components/FusionMission";
 import { FusionWorkspace } from "./components/FusionWorkspace";
 import { FusionDialog, FusionProposal, FusionSaveNote } from "./components/FusionDialogs";
@@ -50,6 +53,7 @@ import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
 
 import { MonoIcon } from "./components/MonoIcon";
 import { useHashRoute } from "./hooks/useHashRoute";
+import { pendingRbitnet } from "./cookbookFilters";
 import { NAV_ITEMS } from "./navigation/types";
 
 
@@ -1441,7 +1445,7 @@ interface HealthState {
   port?: number;
 }
 
-interface ModelMetricsEntry {
+export interface ModelMetricsEntry {
   total_requests: number;
   successful_requests: number;
   failed_requests: number;
@@ -1496,6 +1500,14 @@ function App() {
   const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerModeInitial);
   const [chatWebSearch, setChatWebSearch] = useState(() => localStorage.getItem(CHAT_WEB_SEARCH_KEY) === "1");
   const [chatIncognito, setChatIncognito] = useState(() => localStorage.getItem(CHAT_INCOGNITO_KEY) === "1");
+  function changeChatIncognito(enabled: boolean) {
+    setChatIncognito(enabled);
+    try {
+      localStorage.setItem(CHAT_INCOGNITO_KEY, enabled ? "1" : "0");
+    } catch {
+      /* Storage unavailable. Keep the current session private. */
+    }
+  }
   const [chatDualPane, setChatDualPane] = useState(() => localStorage.getItem(CHAT_DUAL_PANE_KEY) === "1");
   const [dualPaneSessionId, setDualPaneSessionId] = useState<string | null>(null);
   const { ref: historyPanelRef, open: rightSidebarOpen, setOpen: setTaskSidebarOpen, dismiss: closeDrawer } =
@@ -1799,6 +1811,15 @@ function App() {
   const [messages, setMessages] = useState<ChatMessageRow[]>([]);
   const [modelPricingLookup, setModelPricingLookup] = useState<Map<string, ModelPriceRates>>(new Map());
   const [cookbookSubView, setCookbookSubView] = useState<"models" | "recipes">("models");
+  const [pendingInstall] = useState(pendingRbitnet);
+  const openedPendingInstall = useRef(false);
+  useEffect(() => {
+    if (health?.ok && pendingInstall && !openedPendingInstall.current) {
+      openedPendingInstall.current = true;
+      setCookbookSubView("models");
+      setTab("cookbook");
+    }
+  }, [health?.ok, pendingInstall, setTab]);
   const [comparePrefill, setComparePrefill] = useState<ComparePrefill | null>(null);
 
   const enrichUsageWithPricing = useCallback(
@@ -1885,6 +1906,9 @@ function App() {
   }, []);
 
   useConsumerProfile(fetchSystemEndpoint, !!health?.ok);
+  const personalAgents = usePersonalAgents(fetchSystemEndpoint, !!health?.ok);
+  const profileId = chatOwner(sessionId);
+  const activeProfile = personalAgents.profiles.find(p => p.id === profileId);
   useEffect(()=>{if(!health?.ok)return;let disposed=false;void fetchSystemEndpoint("/api/privacy").then(result=>{if(!disposed&&result.ok)setConsumerBuild(JSON.parse(result.text).consumer_beta_build===true);}).catch(()=>{});return()=>{disposed=true;};},[health?.ok,fetchSystemEndpoint]);
   const cookbookRecipeHandlers = useMemo<CookbookRecipeHandlers>(
     () => ({
@@ -1974,7 +1998,7 @@ function App() {
   /** Map visuals keyed by chat task_id — fallback when message.mapVisual was overwritten during streaming. */
   const [chatMapByTaskId, setChatMapByTaskId] = useState<Record<string, ChatMapVisual>>({});
   const [loading, setLoading] = useState(false);
-  const [routerMetrics, setRouterMetrics] = useState<RouterMetrics | null>(null);
+  const [allRouterMetrics, setRouterMetrics] = useState<RouterMetrics | null>(null);
   const [routerLoading, setRouterLoading] = useState(false);
   const [routerError, setRouterError] = useState<string | null>(null);
   const [docContent, setDocContent] = useState<string | null>(null);
@@ -2948,7 +2972,7 @@ function App() {
           }
           if (data.turns?.length) {
             setMessages(historyRows(data.session_id, data.turns));
-          } else {
+          } else if (!chatOwner(data.session_id)) {
             // Session empty: onboarding, proactive check-in, or first-today greeting.
             try {
               const profile = await invoke<{ how_to_call?: string; onboarding_completed?: boolean }>("get_user_profile", { port: DAEMON_PORT });
@@ -3115,7 +3139,7 @@ function App() {
     async (sourceId: string) => {
       const src = chatThreads.find((th) => th.id === sourceId);
       if (!src) return;
-      const newId = crypto.randomUUID();
+      const newId = newSession(chatOwner(sourceId));
       const now = new Date().toISOString();
       let copied: Array<{ role: "user" | "assistant" | "system"; text: string }> = [];
       if (sourceId === sessionIdRef.current) {
@@ -3189,9 +3213,9 @@ function App() {
     return set;
   }, [activeWorkTasks]);
 
-  const createChatThread = useCallback(() => {
+  const createChatThread = useCallback((agentId?: string) => {
     resetThreadContext();
-    const id = crypto.randomUUID();
+    const id = newSession(agentId);
     historyVersion.current++;
     setHistoryLoading(false);
     const now = new Date().toISOString();
@@ -3450,36 +3474,42 @@ function App() {
   }, [tab, fetchMission]);
 
   type MetricsPeriod = "all" | "day" | "week" | "month" | "year";
-  const [routerMetricsPeriod, setRouterMetricsPeriod] = useState<MetricsPeriod>("all");
+  const [routerMetricsPeriod, setRouterMetricsPeriod] = useState<MetricsPeriod>("week");
 
+  const [timeline, setTimeline] = useState<Timeline | null>(null);
+  const { metrics: routerMetrics, filteredTimeline, filters: routerFilters } = useRouterFilters(allRouterMetrics, timeline);
+  const metricsRequest = useRef(0);
   const fetchRouterMetrics = useCallback(async () => {
+    const request = ++metricsRequest.current;
     setRouterLoading(true);
     setRouterError(null);
     try {
-      const data = await invoke<RouterMetrics>("get_router_metrics", {
+      const data = await invoke<RouterMetrics | (Timeline & { models: RouterMetrics })>("get_router_metrics", {
+        dashboard: true,
         port: DAEMON_PORT,
         period: routerMetricsPeriod === "all" ? undefined : routerMetricsPeriod,
       });
-      const metrics = data as RouterMetrics;
-      setRouterMetrics(metrics);
-      setCached("router", metrics);
+      if (request !== metricsRequest.current) return;
+      // Older daemons only return per-model totals.
+      if ("history" in data && Array.isArray(data.history)) {
+        const dashboard = data as Timeline & { models: RouterMetrics };
+        setTimeline(dashboard);
+        setRouterMetrics(dashboard.models);
+      } else {
+        setTimeline(null);
+        setRouterMetrics(data as RouterMetrics);
+      }
     } catch (e) {
+      if (request !== metricsRequest.current) return;
       setRouterError(String(e));
       setRouterMetrics(null);
     } finally {
-      setRouterLoading(false);
+      if (request === metricsRequest.current) setRouterLoading(false);
     }
   }, [routerMetricsPeriod]);
 
   useEffect(() => {
     if (tab !== "router") return;
-    const cached = getCached<RouterMetrics>("router");
-    if (cached != null) {
-      setRouterMetrics(cached);
-      setRouterLoading(false);
-      setRouterError(null);
-      return;
-    }
     fetchRouterMetrics();
   }, [tab, fetchRouterMetrics]);
 
@@ -5862,7 +5892,7 @@ function App() {
     } else if (noteCtx) {
       messageToSend = buildMessageWithNoteContext(userMessage, noteCtx, locale);
     }
-    if (chatWebSearch && !userMessage.startsWith("/")) {
+    if (!profileId && chatWebSearch && !userMessage.startsWith("/")) {
       // A preference in the agent context; tools_policy remains the authority for web access.
       messageToSend += locale === "en"
         ? "\n\n[Response preference: prefer web_search to verify current information and cite the sources used. If web search is unavailable, say so explicitly.]"
@@ -5942,7 +5972,7 @@ function App() {
         queueMode: steerTarget ? deliveryMode : undefined,
         targetTaskId: steerTarget,
         incognito: chatIncognito ? true : undefined,
-        composerMode: composerMode !== "agent" ? composerMode : undefined,
+        composerMode: !profileId && composerMode !== "agent" ? composerMode : undefined,
         port: DAEMON_PORT,
       });
       // Changing conversations before IPC acknowledges must not switch us back
@@ -6220,7 +6250,17 @@ function App() {
               <FusionIcon name="search" /><span className="fusion-nav-label">{en ? "Search" : "Rechercher"}</span><kbd>Ctrl K</kbd>
             </button>
             <AppNavigation tab={tab} setTab={(t) => { setTab(t); setMobileSidebarOpen(false); }} t={t} simple={isSimpleMode} collapsed={sidebarNavCollapsed} />
-            <FusionThreads threads={sortedChatThreads} activeId={sessionId ?? ""} locale={locale}
+            <PersonalAgents agents={personalAgents} en={en} threads={sortedChatThreads} active={sessionId}
+              start={id => {
+                setTab("chat"); setConsumerHome(false); setMobileSidebarOpen(false);
+                createChatThread(id);
+                requestAnimationFrame(() => chatInputRef.current?.focus());
+              }}
+              select={id => {
+                setTab("chat"); setConsumerHome(false); setMobileSidebarOpen(false);
+                void selectChatThread(id);
+              }} />
+            <FusionThreads threads={sortedChatThreads.filter(t => !personalAgents.profiles.some(p => p.id === chatOwner(t.id)))} activeId={sessionId ?? ""} locale={locale}
               onSelect={id => {
                 setTab("chat");
                 setConsumerHome(false);
@@ -6940,8 +6980,8 @@ function App() {
                   parseAskUser={parseAskUserMessage}
                   onPathClick={handlePathClick}
                   userAvatar={userAvatar}
-                  agentAvatar={agentProfile.avatar}
-                  agentName={agentProfile.name || "Akasha"}
+                  agentAvatar={profileId ? undefined : agentProfile.avatar}
+                  agentName={activeProfile?.name || agentProfile.name || "Akasha"}
                   onOpenTaskDetail={openChatTaskDetail}
                   taskDetailLabel={t("chat.view_task_detail")}
                   renderAskUserChoice={(choice, j, row, ask) => {
@@ -7536,7 +7576,11 @@ function App() {
                   )}
                 </div>
                 <div className="fusion-composer-options">
-                  <ChatCompositionBar
+                  {profileId ? <div className="active-personal-agent">
+                    <strong>{activeProfile?.name ?? (en ? "Personal agent" : "Agent personnalisé")}</strong>
+                    <span>{activeProfile?.chat.provider === "default" ? "Akasha" : activeProfile?.chat.provider}</span>
+                    <label><input type="checkbox" checked={chatIncognito} onChange={e => changeChatIncognito(e.target.checked)} /> Incognito</label>
+                  </div> : <ChatCompositionBar
                     locale={locale}
                     agentMode={chatAgentMode}
                     onAgentModeChange={(v) => {
@@ -7566,16 +7610,9 @@ function App() {
                       }
                     }}
                     incognito={chatIncognito}
-                    onIncognitoChange={(v) => {
-                      setChatIncognito(v);
-                      try {
-                        localStorage.setItem(CHAT_INCOGNITO_KEY, v ? "1" : "0");
-                      } catch {
-                        /* ignore */
-                      }
-                    }}
+                    onIncognitoChange={changeChatIncognito}
                     disabled={loading}
-                  />
+                  />}
                   <div className="input-group-append">
                     <button
                       type="button"
@@ -7643,10 +7680,12 @@ function App() {
         {(tab === "cookbook" || visitedTabs.has("cookbook")) && (
           <section id="panel-cookbook" role="tabpanel" aria-labelledby="tab-cookbook" className="panel cookbook-panel-wrap" hidden={tab !== "cookbook"}>
             <CookbookPanel
+              pendingInstall={pendingInstall}
               fetchEndpoint={fetchSystemEndpoint}
               locale={locale}
               subView={cookbookSubView}
               onSubViewChange={setCookbookSubView}
+              onOpenChat={() => setTab("chat")}
               recipeHandlers={cookbookRecipeHandlers}
             />
           </section>
@@ -7729,7 +7768,33 @@ function App() {
             className="panel router-panel"
           >
             <h2 className="panel-title">Métriques du routeur LLM</h2>
-            <FreeModelsPanel port={DAEMON_PORT} />
+            <div className="router-metrics-toolbar">
+              <label htmlFor="router-metrics-period" className="router-metrics-period-label">
+                Période :
+              </label>
+              <select
+                id="router-metrics-period"
+                value={routerMetricsPeriod}
+                onChange={(e) => setRouterMetricsPeriod(e.target.value as MetricsPeriod)}
+                className="router-metrics-period-select"
+                aria-label="Filtrer les métriques par période"
+              >
+                <option value="all">Tout l’historique</option>
+                <option value="day">24 heures</option>
+                <option value="week">7 jours</option>
+                <option value="month">30 jours</option>
+                <option value="year">365 jours</option>
+              </select>
+              {routerFilters}
+              <button
+                type="button"
+                className="refresh-btn"
+                onClick={fetchRouterMetrics}
+                aria-label="Rafraîchir les métriques"
+              >
+                Rafraîchir
+              </button>
+            </div>
             {routerLoading && (
               <p className="panel-loading" aria-busy="true">
                 <span className="panel-loading-spinner" aria-hidden />
@@ -7738,75 +7803,63 @@ function App() {
             )}
             {!routerLoading && routerMetrics && (
               <>
-                <div className="router-metrics-toolbar">
-                  <label htmlFor="router-metrics-period" className="router-metrics-period-label">
-                    Période :
-                  </label>
-                  <select
-                    id="router-metrics-period"
-                    value={routerMetricsPeriod}
-                    onChange={(e) => setRouterMetricsPeriod(e.target.value as MetricsPeriod)}
-                    className="router-metrics-period-select"
-                    aria-label="Filtrer les métriques par période"
-                  >
-                    <option value="all">Toutes</option>
-                    <option value="day">Jour</option>
-                    <option value="week">Semaine</option>
-                    <option value="month">Mois</option>
-                    <option value="year">Année</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="refresh-btn"
-                    onClick={fetchRouterMetrics}
-                    aria-label="Rafraîchir les métriques"
-                  >
-                    Rafraîchir
-                  </button>
-                </div>
+                {timeline?.live_only && (
+                  <p role="status">
+                    Historique indisponible. Les totaux couvrent la session en cours du routeur,
+                    quelle que soit la période sélectionnée. Utilisez « Rafraîchir » pour réessayer.
+                  </p>
+                )}
                 {Object.keys(routerMetrics).length === 0 ? (
                   <p className="empty-state">
-                    {t("chat.empty")}
-                    pour générer des métriques.
+                    {timeline?.live_only
+                      ? "Aucune requête dans cette session pour ces filtres."
+                      : "Aucune requête pour cette période et ces filtres."}
                   </p>
                 ) : (
-                  <div className="metrics-table-wrap">
-                    <table className="metrics-table" role="table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Modèle</th>
-                          <th scope="col">Requêtes</th>
-                          <th scope="col">Réussies</th>
-                          <th scope="col">Échecs</th>
-                          <th scope="col">Latence (ms)</th>
-                          <th scope="col">Tokens</th>
-                          <th scope="col">Fallbacks</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {Object.entries(routerMetrics).map(([key, m]) => (
-                          <tr key={key}>
-                            <td data-label="Modèle">{key}</td>
-                            <td data-label="Requêtes">{m.total_requests}</td>
-                            <td data-label="Réussies">
-                              {m.successful_requests}
-                            </td>
-                            <td data-label="Échecs">{m.failed_requests}</td>
-                            <td data-label="Latence (ms)">
-                              {m.total_latency_ms}
-                            </td>
-                            <td data-label="Tokens">{m.total_tokens}</td>
-                            <td data-label="Fallbacks">
-                              {m.fallback_triggered} / {m.fallback_success}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <>
+                    <RouterDashboard metrics={routerMetrics} timeline={filteredTimeline} />
+                    <details className="router-breakdown">
+                      <summary>Détail par modèle ({Object.keys(routerMetrics).length})</summary>
+                      <div className="metrics-table-wrap">
+                        <table className="metrics-table" role="table">
+                          <thead>
+                            <tr>
+                              <th scope="col">Modèle</th>
+                              <th scope="col">Requêtes</th>
+                              <th scope="col">Réussies</th>
+                              <th scope="col">Échecs</th>
+                              <th scope="col">Latence (ms)</th>
+                              <th scope="col">Tokens</th>
+                              <th scope="col">Fallbacks</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {Object.entries(routerMetrics).map(([key, m]) => (
+                              <tr key={key}>
+                                <td data-label="Modèle">{key}</td>
+                                <td data-label="Requêtes">{m.total_requests}</td>
+                                <td data-label="Réussies">
+                                  {m.successful_requests}
+                                </td>
+                                <td data-label="Échecs">{m.failed_requests}</td>
+                                <td data-label="Latence (ms)">
+                                  {m.total_latency_ms}
+                                </td>
+                                <td data-label="Tokens">{m.total_tokens}</td>
+                                <td data-label="Fallbacks">
+                                  {m.fallback_triggered} / {m.fallback_success}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </details>
+                  </>
                 )}
               </>
             )}
+            <FreeModelsPanel port={DAEMON_PORT} />
           </section>
         )}
 

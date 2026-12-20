@@ -73,7 +73,7 @@ pub async fn handle_workspace_routes(
             .unwrap_or("unknown");
         let client = crate::cookbook_models::http_client();
         let local_runtimes =
-            crate::cookbook_models::local_runtime_status(&client, llm_router).await;
+            crate::cookbook_models::local_runtime_status(data_dir, &client, llm_router).await;
         let ollama_models: Vec<String> = local_runtimes
             .get("ollama")
             .and_then(|o| o.get("models"))
@@ -135,6 +135,25 @@ pub async fn handle_workspace_routes(
         ));
     }
 
+    if method == "GET" && path_only == "/api/cookbook/local/rbitnet/progress" {
+        return Some(json_response("200 OK", &crate::rbitnet_runtime::progress().to_string()));
+    }
+    if method == "POST" && path_only == "/api/cookbook/local/rbitnet/start" {
+        let base = crate::cookbook_models::resolve_rbitnet_base_url(llm_router);
+        let request = parse_json_body(body);
+        let model = request.as_ref().and_then(|v| v["auto_model"].as_str());
+        return Some(match crate::rbitnet_runtime::start(data_dir, &base, model).await {
+            Ok(()) => {
+                crate::http_get_cache::invalidate_router_models();
+                json_response("200 OK", r#"{"ok":true}"#)
+            }
+            Err(error) => json_response(
+                "502 Bad Gateway",
+                &serde_json::json!({"ok": false, "error": error}).to_string(),
+            ),
+        });
+    }
+
     if method == "POST" && path_only == "/api/cookbook/local/pull" {
         let Some(v) = parse_json_body(body) else {
             return Some(json_response(
@@ -157,7 +176,7 @@ pub async fn handle_workspace_routes(
                 .map(|msg| serde_json::json!({ "ok": true, "runtime": "ollama", "message": msg }))
                 .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }))
         } else {
-            crate::cookbook_models::install_rbitnet_model(model)
+            crate::cookbook_models::install_rbitnet_model(data_dir, model)
                 .map(|msg| serde_json::json!({ "ok": true, "runtime": "rbitnet", "message": msg }))
                 .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e }))
         };
@@ -253,7 +272,7 @@ pub async fn handle_workspace_routes(
             .unwrap_or("unknown");
         let client = crate::cookbook_models::http_client();
         let local_runtimes =
-            crate::cookbook_models::local_runtime_status(&client, llm_router).await;
+            crate::cookbook_models::local_runtime_status(data_dir, &client, llm_router).await;
         let ollama_models: Vec<String> = local_runtimes
             .get("ollama")
             .and_then(|o| o.get("models"))
@@ -659,6 +678,20 @@ async fn run_compare(
             }),
         };
         results.push(outcome);
+    }
+
+    // A single-model run has nothing to compare. Return its answer immediately.
+    if results.len() == 1 {
+        return json_response(
+            "200 OK",
+            &serde_json::json!({
+                "prompt": prompt,
+                "blind": blind,
+                "results": results,
+                "synthesis": ""
+            })
+            .to_string(),
+        );
     }
 
     let synthesis_prompt = format!(

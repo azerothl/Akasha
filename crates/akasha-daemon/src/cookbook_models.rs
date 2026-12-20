@@ -1369,7 +1369,12 @@ pub fn resolve_rbitnet_base_url(llm_router: &Arc<akasha_llm::LLMRouter>) -> Stri
         .provider_configs()
         .get("bitnet")
         .and_then(|c| c.base_url.clone())
-        .or_else(|| std::env::var("RBITNET_CHAT_BASE_URL").ok())
+        .or_else(rbitnet_env_url)
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
+}
+
+pub fn rbitnet_env_url() -> Option<String> {
+    std::env::var("RBITNET_CHAT_BASE_URL").ok()
         .or_else(|| {
             std::env::var("RBITNET_BIND").ok().map(|b| {
                 let host = b.trim();
@@ -1380,7 +1385,6 @@ pub fn resolve_rbitnet_base_url(llm_router: &Arc<akasha_llm::LLMRouter>) -> Stri
                 }
             })
         })
-        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string())
 }
 
 fn rbitnet_models_url(base: &str) -> String {
@@ -1431,19 +1435,18 @@ pub async fn probe_rbitnet(client: &reqwest::Client, base_url: &str) -> (bool, V
     let Ok(json) = resp.json::<Value>().await else {
         return (false, Vec::new());
     };
-    let models = json
-        .get("data")
-        .and_then(|d| d.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let Some(entries) = json.get("data").and_then(Value::as_array) else {
+        return (false, Vec::new());
+    };
+    let models = entries
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+        .collect();
     (true, models)
 }
 
 pub async fn local_runtime_status(
+    data_dir: &std::path::Path,
     client: &reqwest::Client,
     llm_router: &Arc<akasha_llm::LLMRouter>,
 ) -> Value {
@@ -1451,6 +1454,16 @@ pub async fn local_runtime_status(
     let rbitnet_base = resolve_rbitnet_base_url(llm_router);
     let (ollama_running, ollama_models) = probe_ollama(client, &ollama_base).await;
     let (rbitnet_running, rbitnet_models) = probe_rbitnet(client, &rbitnet_base).await;
+    let ready = if rbitnet_running {
+        let root = rbitnet_base.trim_end_matches('/').trim_end_matches("/v1");
+        match client.get(format!("{root}/ready")).send().await {
+            Ok(r) if r.status().is_success() => Some(true),
+            Ok(r) if r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let configs = llm_router.provider_configs();
     serde_json::json!({
         "ollama": {
@@ -1462,6 +1475,20 @@ pub async fn local_runtime_status(
         "rbitnet": {
             "base_url": rbitnet_base,
             "running": rbitnet_running,
+            "ready": ready,
+            "cuda_selected": crate::rbitnet_runtime::cuda(),
+            "configured_model": std::env::var_os("RBITNET_MODEL").and_then(|path| {
+                std::path::Path::new(&path).file_name()?.to_str().map(str::to_owned)
+            }),
+            "hybrid": std::env::var("RBITNET_BACKEND").as_deref() == Ok("hybrid"),
+            "default_system": !data_dir.join("llm_router.yaml").exists()
+                && llm_router.routes_by_category().get("system")
+                    .and_then(|route| route.primary.as_ref())
+                    .is_some_and(|entry| entry.provider == "akasha_embedded" && entry.model == "default"),
+            "profile_id": crate::rbitnet_runtime::profile_id(data_dir),
+            "auto_model": if rbitnet_running { None } else { crate::rbitnet_runtime::recommendation(data_dir) },
+            "can_start": crate::rbitnet_runtime::can_start(data_dir, &rbitnet_base),
+            "cli_installed": crate::rbitnet_runtime::executable(data_dir).is_some(),
             "configured": configs.contains_key("bitnet"),
             "models": rbitnet_models,
         }
@@ -1776,8 +1803,9 @@ pub async fn pull_ollama_model(base_url: &str, model: &str) -> Result<String, St
     Ok(format!("Ollama pull completed for '{model}'"))
 }
 
-pub fn install_rbitnet_model(model: &str) -> Result<String, String> {
-    let output = std::process::Command::new("rbitnet")
+pub fn install_rbitnet_model(data_dir: &std::path::Path, model: &str) -> Result<String, String> {
+    let cli = crate::rbitnet_runtime::executable(data_dir).ok_or("Rbitnet CLI missing")?;
+    let output = std::process::Command::new(cli)
         .args(["models", "install", model])
         .output()
         .map_err(|e| format!("rbitnet CLI not found or failed to start: {e}"))?;

@@ -245,6 +245,70 @@ if method == "GET" && path.starts_with("/api/router/metrics") {
         .nth(1)
         .and_then(|q| q.split('&').find(|p| p.starts_with("period=")))
         .and_then(|p| p.strip_prefix("period="));
+    if path.split('?').nth(1).is_some_and(|q| q.split('&').any(|v| v == "dashboard=1")) {
+        let now = chrono::Utc::now();
+        let days = match period {
+            Some("day") => Some(1),
+            Some("week") => Some(7),
+            Some("month") => Some(30),
+            Some("year") => Some(365),
+            _ => None,
+        };
+        let start = days.map(|d| now - chrono::Duration::days(d));
+        let step = match days {
+            Some(1) => 3600,
+            Some(7 | 30) => 86400,
+            _ => 86400 * 30,
+        };
+        // Rolling intervals ending at the current instant, newest first.
+        let mut by_model = std::collections::BTreeMap::<String, Vec<[u64; 3]>>::new();
+        let mut history = vec![[0u64; 3]; days.map_or(1, |d| ((d * 86400 + step - 1) / step) as usize)];
+        let result = akasha_store::MetricsStore::open(store_path).and_then(|store| {
+            store.aggregate_observing(start, Some(now), |key, at, success, tokens| {
+                let age = (now - at).num_milliseconds().saturating_sub(1).max(0);
+                let index = (age / (step * 1000)) as usize;
+                if index >= history.len() {
+                    history.resize(index + 1, [0; 3]);
+                }
+                let series = by_model.entry(key.to_owned()).or_default();
+                if index >= series.len() {
+                    series.resize(index + 1, [0; 3]);
+                }
+                for bucket in [&mut history[index], &mut series[index]] {
+                    bucket[0] += 1;
+                    if success {
+                        bucket[1] += 1;
+                        bucket[2] += tokens;
+                    }
+                }
+            })
+        });
+        return Some(match result {
+            Ok(models) => {
+                history.reverse();
+                for series in by_model.values_mut() {
+                    series.resize(history.len(), [0; 3]);
+                    series.reverse();
+                }
+                let body = serde_json::json!({
+                    "models": models, "history": history, "step": step,
+                    "history_by_model": by_model,
+                    "end": now.timestamp(), "start": start.map(|t| t.timestamp())
+                });
+                json_response("200 OK", &body.to_string())
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Router history unavailable, returning live totals");
+                // In-memory counters cannot be restricted to the requested period.
+                let body = serde_json::json!({
+                    "models": llm_router.metrics().list(),
+                    "live_only": true, "history": [], "start": null,
+                    "end": now.timestamp(), "step": step
+                });
+                json_response("200 OK", &body.to_string())
+            }
+        });
+    }
     let list: std::collections::HashMap<String, akasha_llm::ModelMetrics> =
         if let Some(period) = period {
             let (from_ts, to_ts) = match period {
@@ -690,6 +754,11 @@ if method == "GET" && path == "/api/router/models" {
     }
     let mut providers: std::collections::HashMap<String, Vec<String>> =
         llm_router.list_models_from_config();
+    for name in ["codex", "claude-code"] {
+        if llm_router.is_provider_registered(name) {
+            providers.entry(name.into()).or_insert_with(||vec!["default".into()]);
+        }
+    }
     if let Some(base_url) = ollama_base_url
         .map(String::from)
         .or_else(|| llm_router.ollama_base_url())
@@ -727,6 +796,12 @@ if method == "GET" && path == "/api/router/models" {
                 }
             }
         }
+    }
+    let base = crate::cookbook_models::resolve_rbitnet_base_url(llm_router);
+    if crate::rbitnet_runtime::bind_address(&base).is_some() {
+        let client = crate::cookbook_models::http_client();
+        let (_, models) = crate::cookbook_models::probe_rbitnet(&client, &base).await;
+        crate::cookbook_models::inject_live_local_models(&mut providers, &[], &models);
     }
     let body = serde_json::json!({ "providers": providers });
     let body_str = body.to_string();
@@ -863,6 +938,32 @@ if method == "GET" && path.starts_with("/api/router/ollama/show") {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dashboard_returns_live_totals_when_history_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = std::sync::Arc::new(akasha_llm::LLMRouter::new(
+            akasha_llm::RoutingConfig::default_config(),
+        ));
+        router.metrics().record_success("local", "demo", 42, 17, 0.0);
+        let usage = crate::api::TaskUsageStore::new();
+        let response = super::try_handle(
+            "GET", "/api/router/metrics", Some("period=week&dashboard=1"), None,
+            &super::RouteCtx {
+                data_dir: dir.path(),
+                store_path: dir.path(), // SQLite cannot open a directory as a database.
+                llm_router: &router,
+                ollama_base_url: None,
+                task_usage_store: &usage,
+            },
+        ).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["live_only"], true);
+        assert_eq!(body["models"]["local::demo"]["total_tokens"], 17);
+        assert_eq!(body["history"], serde_json::json!([]));
+    }
+
     #[test]
     fn router_paths_smoke() {
         for p in [

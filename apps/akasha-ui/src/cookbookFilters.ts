@@ -1,4 +1,24 @@
+export const PENDING_RBITNET = "akasha.rbitnet.pending.v1";
+export function pendingRbitnet(): { profile: string; size: string; useSystem: boolean } | null {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PENDING_RBITNET) ?? "null");
+    if (typeof saved?.profile === "string" && ["1B", "3B", "35B-A3B"].includes(saved.size)) {
+      return { profile: saved.profile, size: saved.size, useSystem: saved.useSystem === true };
+    }
+  } catch { /* Storage may be unavailable. */ }
+  return null;
+}
+
 export type LocalRuntimeInfo = {
+  profile_id?: string;
+  can_start?: boolean;
+  cuda_selected?: boolean;
+  configured_model?: string | null;
+  hybrid?: boolean;
+  default_system?: boolean;
+  auto_model?: { size: "1B" | "3B" | "35B-A3B"; cuda: boolean; cached: boolean; remaining?: Record<string, number> } | null;
+  ready?: boolean | null;
+  cli_installed?: boolean;
   base_url?: string;
   running?: boolean;
   configured?: boolean;

@@ -234,6 +234,29 @@ fn sanitized_tool_transport_error(error: &str, provider_parse_error: bool) -> St
 
 const TOOL_TRANSPORT: &str = "\n[Tool transport] Prefer the advertised native functions. Text fallback is one TOOL: line per call, or TOOL_JSON: followed by a complete object with schema_version:1, tool and arguments. Never put proposed calls in code fences or invent tool_use JSON wrappers. A call is complete only after the runtime returns its result.\n";
 
+fn rbitnet_general_question(request: &str) -> bool {
+    let text = request.trim().to_lowercase();
+    let (question, suffix) = text.split_once('?').unwrap_or((&text, ""));
+    let suffix = suffix.trim();
+    (suffix.is_empty() || suffix.starts_with("réponds en ") || suffix.starts_with("answer in "))
+        && ["quel est ", "quelle est ", "quels sont ", "quelles sont ", "pourquoi ",
+            "comment fonctionne ", "what is ", "what are ", "why ", "how does "]
+            .iter().any(|prefix| question.starts_with(prefix))
+        && !question.contains(['/', '\\', ':', '\n', ';'])
+        && !question.split_whitespace().any(|word| matches!(word,
+            "mon"|"ma"|"mes"|"notre"|"nos"|"ton"|"ta"|"tes"|"my"|"our"|"your"|
+            "actuel"|"actuelle"|"dernier"|"dernière"|"aujourd'hui"|"current"|"latest"|
+            "fichier"|"file"|"agenda"|"calendrier"|"dossier"|"projet"|"repo"))
+}
+
+#[test]
+fn rbitnet_questions_keep_action_and_personal_context() {
+    assert!(rbitnet_general_question("Comment fonctionne un aimant ?"));
+    assert!(!rbitnet_general_question("Quelle est ma prochaine réunion ?"));
+    assert!(!rbitnet_general_question("What is gravity? Save the answer."));
+    assert!(!rbitnet_general_question("Lis le fichier."));
+}
+
 fn compact_tool_hint(
     policy: &akasha_tools::ToolsPolicy,
     role: &str,
@@ -758,7 +781,23 @@ pub(crate) async fn run_message_via_llm(
     if !started {notify_task_completion(&task_completion_registry,task_id).await;return;}
     insert_task_tracking_event(&store_path, task_id, "worker_performance_started",
         serde_json::json!({"dispatch_ms": dispatch_ms, "queued_ms": queued_ms}));
-    if crate::short_answer::selected(&store_path, task_id) {
+    let personal = if crate::chat_agents::is_personal(&session_id) {
+        let executor = match &tools_executor {Some(lock)=>Some(lock.read().await.clone()), None=>None};
+        match crate::chat_agents::PersonalChat::prepare(store_path.parent().unwrap_or(&store_path),
+            &session_id,&message,short_term.as_deref().filter(|_| !incognito),executor.as_deref()).await {
+            Ok(chat) => Some(chat),
+            Err(error) => {
+                if let Ok((_, outcome))=crate::document_conversation::finish(&store_path,task_id,Err(error)) {
+                    let _=bus.send(EventEnvelope::new(EventType::TaskFailed,Some(serde_json::json!({
+                        "task_id":task_id,"reason":outcome["reason"],"outcome":outcome
+                    }))).with_correlation(task_id));
+                }
+                notify_task_completion(&task_completion_registry,task_id).await;
+                return;
+            }
+        }
+    } else {None};
+    if personal.is_none() && crate::short_answer::selected(&store_path, task_id) {
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
             short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref()).await;
         notify_task_completion(&task_completion_registry, task_id).await;
@@ -775,7 +814,7 @@ pub(crate) async fn run_message_via_llm(
         .as_ref()
         .and_then(|t| t.parent_task_id)
         .is_some();
-    let logistics_request = if !is_subagent && assigned_agent == "conversation" {
+    let logistics_request = if personal.is_none() && !is_subagent && assigned_agent == "conversation" {
         TaskStore::open(&store_path)
             .and_then(|store| store.get_events(task_id))
             .ok()
@@ -848,7 +887,7 @@ pub(crate) async fn run_message_via_llm(
         return;
     }
     if !is_subagent && matches!(assigned_agent.as_str(), "ask" | "conversation")
-        && crate::session_fact::is_query(original)
+        && crate::session_fact::is_chat_query(original, personal.is_some())
     {
         // A miss or ambiguity must never fall back to global recall, tools or generation.
         let history = short_term.as_ref().filter(|_| !incognito);
@@ -877,7 +916,10 @@ pub(crate) async fn run_message_via_llm(
     // Only trusted persisted source snapshots select these read-only branches.
     let data=store_path.parent().unwrap_or(&store_path);
     let workflow_message=crate::consumer_workflow::user_text(&message);
-    if let Some(result)=crate::consumer_workflow::run(&bus,data,&store_path,task_id,workflow_message,&llm_router).await {
+    let workflow_result = if personal.is_none() {
+        crate::consumer_workflow::run(&bus,data,&store_path,task_id,workflow_message,&llm_router).await
+    } else { None };
+    if let Some(result)=workflow_result {
         if let Ok((status,outcome))=crate::document_conversation::finish(&store_path,task_id,result) {
             if status == TaskStatus::Completed
                 && !incognito
@@ -904,8 +946,6 @@ pub(crate) async fn run_message_via_llm(
         }
         notify_task_completion(&task_completion_registry,task_id).await;return;
     }
-
-
     let _ = bus.send(
         EventEnvelope::new(
             EventType::ProgressUpdate,
@@ -957,6 +997,7 @@ pub(crate) async fn run_message_via_llm(
     }}}
     let studio_execution=match crate::studio_execution::load(&store_path,task_id){Ok(value)=>value,Err(error)=>{abort_recovery!(error);}};
     let selected_model_route=match studio_execution.model.as_ref().map(|model|crate::studio_execution::validate_model(&llm_router,model)).transpose(){Ok(value)=>value,Err(error)=>{abort_recovery!(error);}};
+    let selected_model_route = personal.as_ref().and_then(|chat|chat.route.clone()).or(selected_model_route);
     let mut goal_tracker=match studio_execution.goal.clone().map(|goal|crate::studio_execution::GoalTracker::new(&store_path,task_id,goal)).transpose(){Ok(value)=>value,Err(error)=>{abort_recovery!(error);}};
     let recovery_checkpoint=match crate::studio_recovery::load(&store_path,task_id,true){Ok(value)=>value,Err(error)=>{abort_recovery!(error);}};
     if let Some(checkpoint)=recovery_checkpoint.as_ref(){
@@ -1009,6 +1050,9 @@ pub(crate) async fn run_message_via_llm(
         };
     }
     // A path shape is not a project identity. Match the dispatcher/ledger gate.
+    if let Some(chat)=&personal {
+        tool_disk_workspace_root=chat.root.clone();
+    }
     let code_studio_disk_task = TaskStore::open(&store_path).ok()
             .and_then(|store| store.lineage_root_studio_project_id(task_id).ok().flatten()).is_some();
     let mut studio_disk_system_append = {
@@ -1221,8 +1265,8 @@ pub(crate) async fn run_message_via_llm(
 
     // Mode instructions are still sent to the model, but must not trigger tools or memory recall.
     let structured = interpret_message(user_request);
-    let web_account_task = !code_studio_disk_task && crate::web_account_task::matches(clean_message);
-    let direct_tool = if code_studio_disk_task || web_account_task {None}else{crate::direct_tool_task::named_tool(clean_message)};
+    let web_account_task = personal.is_none() && !code_studio_disk_task && crate::web_account_task::matches(clean_message);
+    let direct_tool = if personal.is_some() || code_studio_disk_task || web_account_task {None}else{crate::direct_tool_task::named_tool(clean_message)};
     let durable_tool_task = web_account_task || direct_tool.is_some();
     let orch_disk_deliverables = clean_message.contains(ORCH_DISK_DELIVERABLES_MARKER);
     let guarded_stage = if is_subagent && clean_message.contains(crate::orchestration_acceptance::WRITE_SCOPE_MARKER) {
@@ -1245,7 +1289,7 @@ pub(crate) async fn run_message_via_llm(
     };
     // Never treat Code Studio disk tasks as « session recap » — injected prefixes can contain
     // words like « rappellent » (substring « rappel » used to trigger the recap fast path).
-    let session_recall_intent = if code_studio_disk_task || incognito {
+    let session_recall_intent = if personal.is_some() || code_studio_disk_task || incognito {
         None
     } else {
         detect_session_recall_intent(user_request)
@@ -1254,7 +1298,7 @@ pub(crate) async fn run_message_via_llm(
         ?session_recall_intent,
         "[RECALL_DEBUG] session_recall_intent"
     );
-    let is_small_talk_fast_lane = if code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
+    let is_small_talk_fast_lane = if personal.is_some() || code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
         false
     } else {
         small_talk_fast_lane(user_request).is_some()
@@ -1303,7 +1347,7 @@ pub(crate) async fn run_message_via_llm(
     // This cap is unconditional — it does NOT require a guardrail prefix to be active.
     let intent_flags = super::studio_conversation::conversational_intents(user_request, code_studio_disk_task);
     let (web_read, scrolling) = super::chat_context::web_read_intent(user_request);
-    let public_web = web_read && !code_studio_disk_task && !web_account_task && !is_subagent
+    let public_web = personal.is_none() && web_read && !code_studio_disk_task && !web_account_task && !is_subagent
         && !is_session_recall && !intent_flags.save_file && !intent_flags.code_generation
         && input.source.is_none();
     if public_web {
@@ -1363,7 +1407,9 @@ pub(crate) async fn run_message_via_llm(
     let tools_executor_snapshot = match &tools_executor {
         Some(r) => {
             let executor = crate::studio_policy::executor((*r.read().await).clone(), studio_policy_root);
-            if assigned_agent == "ask" {
+            if let Some(chat)=&personal {
+                Some(chat.executor(&executor))
+            } else if assigned_agent == "ask" {
                 let mut policy = executor.policy.clone();
                 crate::chat_contract::apply_role_policy(&mut policy, &assigned_agent);
                 Some(std::sync::Arc::new(akasha_tools::ToolExecutor::new(policy)))
@@ -1410,6 +1456,10 @@ pub(crate) async fn run_message_via_llm(
             .unwrap_or(default_cap);
         completion_max_tokens = completion_max_tokens.min(cap);
     }
+    // Qwen4's sparse indexer has a 2048-token budget including the reply.
+    if planned_primary.as_ref().is_some_and(|(p, m)| p == "bitnet" && m == "rbitnet-qwen4exp") {
+        completion_max_tokens = completion_max_tokens.min(512);
+    }
     // Prefer a visible answer over long silent reasoning on local/Ollama compact paths.
     let completion_thinking_level: Option<String> = if embedded_compact {
         Some("off".to_string())
@@ -1437,8 +1487,16 @@ pub(crate) async fn run_message_via_llm(
         memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(4_000);
     }
     let mut code_studio_system_tools_block = String::new();
-    let mut compact_text_only = false;
-    let tool_instruction = if is_small_talk_fast_lane {
+    // Small Llama chat models can copy the ask_user example verbatim even
+    // when the user asks a self-contained question. Keep action turns intact.
+    let local_question = embedded_compact && assigned_agent == "conversation"
+        && planned_primary.as_ref().is_some_and(|(p, m)| p == "bitnet" && matches!(m.as_str(), "rbitnet-llama" | "rbitnet-qwen4exp"))
+        && usage == "conversation" && !is_subagent && !is_session_recall
+        && !durable_tool_task && !web_read && input.source.is_none()
+        && crate::api::active_intents_from_flags(&intent_flags).is_empty()
+        && rbitnet_general_question(user_request);
+    let mut compact_text_only = local_question;
+    let tool_instruction = if is_small_talk_fast_lane || local_question {
         String::new()
     } else if web_account_task && tools_executor_snapshot.is_some() {
         crate::web_account_task::tools(&tools_executor_snapshot.as_ref().unwrap().policy)
@@ -1945,7 +2003,7 @@ pub(crate) async fn run_message_via_llm(
         },
         ..Default::default()
     };
-    if memory_profile.semantic_top_k > 0
+    if personal.is_none() && memory_profile.semantic_top_k > 0
         && !is_small_talk_fast_lane
         && !code_studio_disk_task
     {
@@ -1992,12 +2050,12 @@ pub(crate) async fn run_message_via_llm(
             recall_params.workspace_graph_lines = graph_lines;
         }
     }
-    if memory_profile.semantic_top_k > 0
+    if personal.is_none() && (memory_profile.semantic_top_k > 0
         || memory_profile.episodic_limit > 0
         || memory_profile.facts_limit > 0
         || recall_params.user_identity_prefix.is_some()
         || recall_params.task_outcomes_limit > 0
-        || !recall_params.workspace_graph_lines.is_empty()
+        || !recall_params.workspace_graph_lines.is_empty())
     {
         let _ = bus.send(
             EventEnvelope::new(
@@ -2111,7 +2169,7 @@ pub(crate) async fn run_message_via_llm(
     let (tok_prov, tok_model) = planned_primary.clone()
         .unwrap_or_else(|| ("default".to_string(), "default".to_string()));
     if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
-        if memory_profile.compact_before_prompt {
+        if personal.is_none() && memory_profile.compact_before_prompt {
             let new_msg_tokens = ShortTermStore::estimate_tokens_calibrated(
                 tok_prov.as_str(),
                 tok_model.as_str(),
@@ -2378,6 +2436,12 @@ pub(crate) async fn run_message_via_llm(
             user_message
         )
     };
+    if let Some(chat) = &personal {
+        current_prompt = message.clone();
+        // Replace the main agent's context once. Later rounds append their
+        // read-only source results to this same conversation.
+        auxiliary_context.clone_from(&chat.history);
+    }
     let mut run_outcome = crate::task_outcome::RunOutcome::default();
     use crate::task_outcome::TerminationReason;
     let restricted_studio_role = crate::studio_role_policy::restricted_role(&assigned_agent);
@@ -2658,7 +2722,7 @@ pub(crate) async fn run_message_via_llm(
                 written: false,
             })
         });
-        let mut literal_file_task = if prepared_json_task.is_some() {
+        let mut literal_file_task = if personal.is_some() {None} else if prepared_json_task.is_some() {
             prepared_json_task
         } else if guarded_stage.is_none() && !code_studio_disk_task && is_subagent
             && tools_executor_snapshot.is_some()
@@ -2674,7 +2738,7 @@ pub(crate) async fn run_message_via_llm(
         } else {
             None
         };
-        reconciliation = if literal_file_task.is_none() && !code_studio_disk_task && !is_subagent
+        reconciliation = if personal.is_none() && literal_file_task.is_none() && !code_studio_disk_task && !is_subagent
             && matches!(assigned_agent.as_str(), "ask" | "conversation") && tools_executor_snapshot.is_some()
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
         {
@@ -2698,7 +2762,7 @@ pub(crate) async fn run_message_via_llm(
             Some((task, request)) => (Some(task), Some(request)),
             None => (None, None),
         };
-        let mut file_json_task = if scoped_json_task.is_some() {
+        let mut file_json_task = if personal.is_some() {None} else if scoped_json_task.is_some() {
             scoped_json_task
         } else if literal_file_task.is_none() && reconciliation.is_none()
             && !code_studio_disk_task && !is_subagent
@@ -3372,6 +3436,15 @@ pub(crate) async fn run_message_via_llm(
                         && ((scroll_searches < 3 && consecutive_searches < 2) || t["function"]["name"] != "web_search"));
                 }
             }
+            // Keep the personal conversation isolated from the main agent's
+            // instructions and native tool catalogue, including on retries.
+            let candle_prompt = if let Some(chat)=&personal {
+                request.prompt=current_prompt.clone();
+                request.system_prompt=Some(chat.instructions.clone());
+                request.tools=None;
+                request.require_tool=false;
+                None
+            } else {candle_prompt};
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
             let can_compact_chat_tools = request_had_native_tools && !request.require_tool
@@ -4567,6 +4640,9 @@ pub(crate) async fn run_message_via_llm(
                         let current_executor = if let Some(registry) = tools_executor.as_ref() {
                             crate::studio_policy::executor(registry.read().await.clone(), studio_policy_root)
                         } else { exec.clone() };
+                        let current_executor=if let Some(chat)=&personal {
+                            chat.executor(&current_executor)
+                        } else {current_executor};
                         let exec = &current_executor;
                         if matches!(store.get(task_id).ok().flatten().map(|t| t.status),
                             Some(TaskStatus::Paused | TaskStatus::Cancelled | TaskStatus::Interrupted | TaskStatus::WaitingUserInput | TaskStatus::Failed)) {
@@ -4608,6 +4684,12 @@ pub(crate) async fn run_message_via_llm(
                         let effective_role_tool = if actual_tool.is_empty() {
                             if tool_args.is_empty() { "read_skill" } else { "run_command" }
                         } else { actual_tool.as_str() };
+                        // Check the resolved tool before approval, interceptors and dispatch.
+                        if personal.as_ref().is_some_and(|chat| !chat.allows(&exec.policy,effective_role_tool)) {
+                            run_outcome.failed_tool_calls+=1;
+                            tool_results.push(format!("[{effective_role_tool}] Outil non autorisé pour cet agent."));
+                            continue;
+                        }
                         if let Some(scope) = guarded_stage.as_ref() {
                             let paths = scope["paths"].as_array().into_iter().flatten()
                                 .filter_map(serde_json::Value::as_str).collect::<Vec<_>>();
@@ -5363,6 +5445,8 @@ pub(crate) async fn run_message_via_llm(
                         let (success, res, captured_image): (bool, String, Option<String>) =
                             if requested_page.is_some_and(|url| denied_pages.contains(url)) {
                                 (false, "[browser] Already denied. No request sent. Use the alternative source or report the limitation.".into(), None)
+                            } else if personal.is_some() && actual_tool == "date_time" {
+                                (true,chrono::Local::now().to_rfc3339(),None)
                             } else if actual_tool == "ask_user" {
                                 // Human in the loop: register pending request, emit event, wait for user reply.
                                 match &human_input_store {
@@ -5849,7 +5933,7 @@ pub(crate) async fn run_message_via_llm(
                                     }
                                 }
                             } else {
-                                let current_chat_executor = if !code_studio_disk_task
+                                let current_chat_executor = if personal.is_none() && !code_studio_disk_task
                                     && assigned_agent == "conversation"
                                     && (actual_tool.starts_with("mcp_") || actual_tool == "list_tools")
                                 {
@@ -7247,7 +7331,7 @@ pub(crate) async fn run_message_via_llm(
     }
 
     // Extract and promote personal facts to long-term memory (spec 06: nom, préférences, décisions).
-    if !run_outcome.failed() && !incognito && !is_small_talk_fast_lane
+    if personal.is_none() && !run_outcome.failed() && !incognito && !is_small_talk_fast_lane
         && !is_subagent && !is_orchestrated_task_msg && !crate::session_fact::is_session_scoped(user_request)
     {
         if let Some(ref long_term) = long_term_client {
@@ -7862,7 +7946,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                 );
             }
         }
-        if !is_small_talk_fast_lane {
+        if personal.is_none() && !is_small_talk_fast_lane {
             let outcome_label = final_status.as_str();
             let summary_preview: String = if let Some(ref m) = studio_verify_display_message {
                 m.chars().take(300).collect()

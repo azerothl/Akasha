@@ -375,7 +375,10 @@ impl Daemon {
         let anthropic_cfg = router_config.providers.get("anthropic").cloned();
         let azure_openai_cfg = router_config.providers.get("azure_openai").cloned();
         let google_cfg = router_config.providers.get("google").cloned();
-        let bitnet_url = router_config.providers.get("bitnet").and_then(|c| c.base_url.clone());
+        let bitnet_url = router_config.providers.get("bitnet").and_then(|c| c.base_url.clone())
+            .or_else(|| crate::cookbook_models::rbitnet_env_url().filter(|url| {
+                crate::rbitnet_runtime::bind_address(url).is_some()
+            }));
         let metrics_persistence: Option<Arc<dyn akasha_llm::MetricsPersistence>> = match MetricsStore::open(&db_path) {
             Ok(store) => {
                 info!("LLM metrics persistence enabled (akasha.db)");
@@ -389,6 +392,9 @@ impl Daemon {
         let mut llm_router = akasha_llm::LLMRouter::new_with_persistence(router_config, metrics_persistence);
         llm_router.register_provider(Arc::new(akasha_llm::OllamaProvider::new(ollama_url)));
         llm_router.register_provider(Arc::new(akasha_llm::AkashaCoreProvider::new()));
+        for account in [crate::account_provider::Account::Codex, crate::account_provider::Account::Claude] {
+            llm_router.register_provider(Arc::new(account));
+        }
         llm_router.register_provider(Arc::new(akasha_llm::AkashaEmbeddedProvider::new()));
         
         // Log global LLM configuration with sources
@@ -1481,6 +1487,10 @@ impl Daemon {
                 RestartRequested,
                 LostLeadership,
             }
+            crate::rbitnet_runtime::enable_startup();
+            let restore_rbitnet = tokio::spawn(crate::rbitnet_runtime::restore(
+                self.data_dir.clone(), llm_router.clone(),
+            ));
             let reason = loop {
                 let recv_fut = match &mut leader_rx_opt {
                     Some(rx) => Either::Left(rx.recv()),
@@ -1675,6 +1685,8 @@ impl Daemon {
 
             self.shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
             healthcheck_handle.abort();
+            crate::rbitnet_runtime::shutdown().await;
+            let _ = restore_rbitnet.await;
 
             if cluster_enabled && reason == ShutdownReason::LostLeadership {
                 continue;
