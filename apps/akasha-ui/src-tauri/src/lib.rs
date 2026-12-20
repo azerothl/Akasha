@@ -82,12 +82,15 @@ async fn check_health(port: Option<u16>) -> Result<serde_json::Value, String> {
 /// Router metrics: GET /api/router/metrics returns { "provider::model": { total_requests, ... } }.
 /// If period is Some("day"|"week"|"month"|"year"), appends ?period= for filtered aggregates from persisted store.
 #[tauri::command]
-async fn get_router_metrics(port: Option<u16>, period: Option<String>) -> Result<serde_json::Value, String> {
+async fn get_router_metrics(port: Option<u16>, period: Option<String>, dashboard: Option<bool>) -> Result<serde_json::Value, String> {
     let port = port.unwrap_or_else(default_daemon_port);
-    let url = match period.as_deref().filter(|p| !p.is_empty()) {
+    let mut url = match period.as_deref().filter(|p| !p.is_empty()) {
         Some(p) => format!("{}/api/router/metrics?period={}", daemon_base_url(port), p),
         None => format!("{}/api/router/metrics", daemon_base_url(port)),
     };
+    if dashboard.unwrap_or(false) {
+        url.push_str(if url.contains('?') { "&dashboard=1" } else { "?dashboard=1" });
+    }
     let client = http_client();
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {

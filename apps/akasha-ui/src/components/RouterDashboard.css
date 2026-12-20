@@ -1,0 +1,86 @@
+.router-panel.panel { overflow-y: auto; }
+.router-panel > * { flex-shrink: 0; }
+.router-dashboard { container-type: inline-size; }
+.router-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: .75rem;
+}
+.router-cards article, .router-activity {
+  background: var(--akasha-bg-surface);
+  border: 1px solid var(--akasha-border);
+  border-radius: 16px;
+  padding: 1rem;
+}
+.router-cards article {
+  display: flex;
+  flex-direction: column;
+  min-height: 10rem;
+  font-size: .88rem;
+  color: var(--akasha-text-muted);
+  overflow-wrap: anywhere;
+}
+.router-cards strong {
+  color: var(--akasha-text);
+  margin: .65rem 0;
+  font-size: clamp(1.25rem, 2.2cqw, 1.8rem);
+  font-variant-numeric: tabular-nums;
+}
+.router-cards svg { width: 100%; height: 3rem; }
+.router-cards progress { width: 100%; height: .55rem; margin: auto 0; accent-color: #efb449; }
+.router-cards footer {
+  margin-top: auto;
+  border-top: 1px solid var(--akasha-border);
+  padding-top: .65rem;
+  font-size: .82rem;
+}
+.router-activity, .router-breakdown { margin-top: 1rem; }
+.router-breakdown summary { cursor: pointer; padding: .6rem 0; }
+.router-activity h3 { margin: 0; font-size: 1rem; }
+.router-legend, .router-ticks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .6rem;
+  color: var(--akasha-text-muted);
+  font-size: .8rem;
+  font-variant-numeric: tabular-nums;
+}
+.router-legend { margin: .7rem 0 1rem; }
+.router-legend span { padding: .2rem .5rem; border-radius: 1rem; }
+.router-legend span:nth-child(2) { background: #429aff22; border-left: 4px solid #429aff; }
+.router-legend span:nth-child(3) { background: #20c99722; border-left: 4px solid #20c997; }
+.router-legend span:nth-child(4) { background: #efb44922; border-left: 4px solid #efb449; }
+.router-legend b { color: var(--akasha-text); }
+.router-plot {
+  position: relative;
+  height: clamp(9rem, 23vh, 17rem);
+  background: linear-gradient(var(--akasha-border) 1px, transparent 1px) 0 0 / 100% 25%;
+}
+.router-plot svg, .router-plot input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; }
+.router-plot input { opacity: 0; cursor: crosshair; }
+.router-plot:focus-within { outline: 2px solid #429aff; }
+.router-ticks { justify-content: space-between; margin-top: .5rem; }
+@container (max-width: 850px) {
+  .router-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (max-width: 590px) {
+  .router-ticks span:not(:first-child):not(:last-child) { display: none; }
+}
+@container (max-width: 360px) {
+  .router-cards { grid-template-columns: 1fr; }
+}
+
+.router-filter {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  max-width: 100%;
+  min-width: 0;
+  color: var(--akasha-text-muted);
+  font-size: .875rem;
+}
+.router-filter select {
+  min-width: 0;
+  max-width: 19rem;
+  text-overflow: ellipsis;
+}
