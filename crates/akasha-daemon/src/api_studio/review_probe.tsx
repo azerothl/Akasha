@@ -7,6 +7,7 @@ import {test} from "vitest";
 import App from "./App";
 
 type Plan = {
+  priorInput?:number[];
   add:string; remove:string; valid:number[][]; invalid:number[][];
   row:string[]; totals:string[]; sort:string; order:string; action:string; effect:string;
 };
@@ -174,9 +175,18 @@ function exercise() {
     check(count()===rows.length,stage+" : nombre de lignes attendu "+rows.length);
     check(!/\b(NaN|Infinity|undefined)\b/.test(textOf(view.container)),stage+" : valeur invalide visible");
     const keys:number[]=[];
-    for(const [i,r] of records.entries()) {
+    // On a disputed row failure, test another input first. Keep the actual
+    // insertion order, sort keys, totals and every original assertion intact.
+    const indices=records.map((_,i)=>i);
+    if(stage==="Après ajouts" && p.priorInput){
+      const prior=JSON.stringify(p.priorInput);
+      const seen=(i:number)=>Number(JSON.stringify(rows[i].slice(0,-1))===prior);
+      indices.sort((a,b)=>seen(a)-seen(b));
+    }
+    for(const i of indices) {
+      const r=records[i];
       compare(textOf(lines[i]),p.row.map(expr=>calculate(expr,rows,i)),stage+" ligne "+r.name+" "+JSON.stringify(r.values.slice(0,-1)),p.row);
-      if(p.sort) keys.push(calculate(p.sort,rows,i));
+      if(p.sort) keys[i]=calculate(p.sort,rows,i);
     }
     if(p.sort || p.effect==="up"){
       const order=lines.map(e=>buttons(p.remove).findIndex(b=>e.contains(b)));

@@ -443,8 +443,11 @@ impl Session {
         self.submitted = true;
         Ok(Step::Submit(envelope(body)))
     }
-    async fn execute(&mut self, root: &Path, id: &str, proposal: Value) -> Result<(), String> {
+    async fn execute(&mut self, root: &Path, id: &str, mut proposal: Value) -> Result<(), String> {
         self.fresh(root, id)?;
+        if let Some((prior, _)) = self.rejected_witness.as_deref().and_then(row_discrepancy) {
+            proposal["priorInput"] = json!(prior);
+        }
         let result = runner::probe(root, &proposal, &self.brief).await?;
         studio_append_ticket_event(
             root,
@@ -715,20 +718,45 @@ impl Session {
         Ok(None)
     }
 }
-fn repeated_discrepancy(first: &str, second: &str) -> bool {
-    fn discrepancy(text: &str) -> Option<(&str, &str)> {
-        let (input, result) = text.split_once(" pour ")?;
-        let (expr, _) = result.split_once(" attendu ")?;
-        Some((input, expr))
+fn row_discrepancy(text: &str) -> Option<(Vec<f64>, &str)> {
+    let (_, observation) = text.strip_prefix("Après ajouts ligne ")?.split_once(' ')?;
+    let (input, result) = observation.split_once(" pour ")?;
+    let (expr, _) = result.split_once(" attendu ")?;
+    let row = serde_json::from_str::<Vec<f64>>(input).ok()?;
+    (row.len() <= 6 && !row.is_empty() && !expr.is_empty()).then_some((row, expr))
+}
+
+// The interpreter has already evaluated both expressions. Accept the exact
+// same formula or a swap of two individual factors only. Never reassociate
+// terms, normalize division or infer equivalence from similar output numbers.
+fn same_calculation(x: &str, y: &str) -> bool {
+    if x == y {
+        return true;
     }
-    discrepancy(first)
-        .zip(discrepancy(second))
-        .is_some_and(|((a, x), (b, y))| {
-            a != b
-                && x == y
-                && a.starts_with("Après ajouts ligne ")
-                && b.starts_with("Après ajouts ligne ")
-        })
+    fn terms(s: &str) -> Option<Vec<Vec<&str>>> {
+        s.split('+')
+            .map(|term| {
+                let mut parts: Vec<_> = term.split('*').map(str::trim).collect();
+                if parts.len() > 2
+                    || !parts.iter().all(|atom| {
+                        matches!(*atom, "a" | "b" | "c" | "d" | "e" | "f" | "x")
+                            || (!atom.is_empty() && atom.bytes().all(|b| b.is_ascii_digit()))
+                    })
+                {
+                    return None;
+                }
+                parts.sort_unstable();
+                Some(parts)
+            })
+            .collect()
+    }
+    terms(x).zip(terms(y)).is_some_and(|(a, b)| a == b)
+}
+
+fn repeated_discrepancy(first: &str, second: &str) -> bool {
+    row_discrepancy(first)
+        .zip(row_discrepancy(second))
+        .is_some_and(|((a, x), (b, y))| a.len() == b.len() && a != b && same_calculation(x, y))
 }
 fn verdict(raw: &str) -> Result<Value, String> {
     let s = raw.trim();
@@ -823,6 +851,26 @@ mod regression {
     use super::super::{studio_tool_apply_ticket_review_json, studio_upsert_ticket};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn corroboration_needs_distinct_values_and_the_same_calculation() {
+        let a = "Après ajouts ligne Alto [8,2] pour a*3+9*b attendu 42";
+        assert!(repeated_discrepancy(
+            a,
+            "Après ajouts ligne Alto [7,3] pour 3*a + b*9 attendu 48"
+        ));
+        assert!(!repeated_discrepancy(
+            a,
+            "Après ajouts ligne Bravo [8,2] pour a*3+9*b attendu 42"
+        ));
+        assert!(!repeated_discrepancy(
+            a,
+            "Après ajouts ligne Bravo [7,3] pour a*3+8*b attendu 45"
+        ));
+        assert!(!same_calculation("a/b", "b/a"));
+        assert!(!same_calculation("a*b*c", "c*b*a"));
+        assert!(!same_calculation("a-b", "b-a"));
+    }
 
     #[test]
     fn declared_tools_are_checked_independently_of_the_build() {
