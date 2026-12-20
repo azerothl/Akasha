@@ -456,7 +456,9 @@ fn local_correction_goal(
         // A scheduled retry otherwise loses the original goal and reloads the
         // entire tool catalogue. Restore only the fixed bootstrap commands.
         let retry = ticket.status == "blocked"
-            && ticket.evidence.resume_status.as_deref() == Some("in_progress");
+            && (ticket.evidence.resume_status.as_deref() == Some("in_progress")
+                || (ticket.evidence.resume_status.is_none()
+                    && ticket.evidence.summary.as_deref().is_some_and(|s|s.starts_with("Vérification incomplète"))));
         let correction = ticket.status == "in_progress"
             && ticket.review_outcome.as_deref() == Some("changes_requested")
             && !ticket.corrective_steps.is_empty();
@@ -1039,6 +1041,7 @@ fn record_completed_task_without_review(
     if ticket.status == "in_progress" {
         let mut blocked = ticket.clone();
         blocked.status = "blocked".to_string();
+        blocked.evidence.resume_status = Some("in_progress".into());
         blocked.evidence.summary = Some(format!("Vérification incomplète : {context}"));
         blocked.updated_at = chrono::Utc::now().to_rfc3339();
         let _ = api_studio::studio_upsert_ticket(project_root, blocked);
@@ -1287,6 +1290,13 @@ mod tests {
         assert!(goal.objective.contains("Afficher le cumul"));
         assert_eq!(goal.criteria.criteria.len(), 3);
         assert!(local_correction_goal(root, &t, "studio_reviewer").is_none());
+        let mut legacy=t.clone();
+        legacy.status="blocked".into();
+        legacy.evidence.summary=Some("Vérification incomplète".into());
+        legacy.evidence.resume_status=None;
+        assert!(local(&legacy).is_some());
+        legacy.evidence.resume_status=Some("review".into());
+        assert!(local(&legacy).is_none());
         let mut changed = scripts;
         changed["scripts"]["pretest"] = serde_json::json!("echo unexpected");
         std::fs::write(manifest, changed.to_string()).unwrap();

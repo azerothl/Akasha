@@ -43,7 +43,8 @@ async function checkLimit(rows){
   result.errors.push('Cumul '+counts.join(' + ')+' = '+sum+' '+options.unit+' affiché pour '+rows.map(r=>r.name).join(', ')+', capacité '+options.limit+'. Vérifier la somme des consommations individuelles avant insertion et dans le rendu.');
 }
 async function checkPrices(rows){
- if(!options.rowPrices||rows.length!==2)return;
+ if(!(options.rowPrices||options.lineAmount)||rows.length!==2)return;
+ result.lineEvidence=false;
  let lines=await page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i}).evaluateAll(bs=>bs.map(b=>
   (b.closest('li,tr,article')||b.parentElement)?.innerText||''));
  if(lines.length===1){
@@ -54,6 +55,18 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ // For individually requested prices require separate evidence on both rows.
+ // Ambiguous layouts block an approval without inventing a repair instruction.
+ const evidence=rows.map(row=>{
+  const line=lines.find(t=>t.includes(row.name));
+  if(!line||rows.some(other=>other!==row&&line.includes(other.name)))return false;
+  const local=line.replace(row.name,'');
+  const prices=cents(local);
+  const deduction=/(?:remise|réduction|rabais|discount)/i.test(local);
+  if(options.rowDiscount&&(!deduction||prices.length<2))return false;
+  return prices.length>0&&(!deduction||prices.length>1);
+ });
+ result.lineEvidence=evidence.every(Boolean);
  if(options.rowDiscount&&amounts.every(v=>v.length===1)&&
     lines.every(t=>!/(?:remise|réduction|rabais|%)/i.test(t)&&rows.some(r=>r.qty!=null&&t.includes(r.name)&&
      !/\d/.test(t.replace(r.name,'').replace(String(r.qty),'').replace(/€\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*€/,'') )))&&
@@ -72,6 +85,7 @@ async function checkPrices(rows){
   result.errors.push('Aucun montant par ligne pour Orion et Vega. Seul le montant global est affiché.');
   return;
  }
+ if(!options.rowPrices)return;
  if(!amounts.every(v=>v.length===1)||cents(body).length!==3||/[−-](?:€|\d)|\d\s+\d{3}\b/.test(body))return;
  const totals=body.split(/\n/).filter(t=>/\btotal\b/i.test(t)&&!rows.some(r=>t.includes(r.name))).flatMap(cents);
  if(totals.length!==1)return;
@@ -114,6 +128,7 @@ async function exercise(){
  const first=await add('Orion',a);
  const text=await view();
  if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),'Ajout de Orion avec '+a+' absent de la page ou de GET /items'))return;
+ if((options.blank||options.unique||options.integer)&&(!payload||payload.name!=='Orion'||(options.integer&&Number(payload.qty)!==a)))result.unverifiedInput=true;
  if(payload && payload.name==='Orion'){
   const cases=[];
   if(options.integer && Number(payload.qty)===a){

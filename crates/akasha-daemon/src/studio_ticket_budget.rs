@@ -27,8 +27,14 @@ impl Budget {
         Ok(c)
     }
     pub fn ready(&self, db: &Path, limit: u64) -> rusqlite::Result<bool> {
-        Ok(Self::open(db)?.query_row("SELECT exhausted=0 AND spent+last_input < ?2 FROM studio_ticket_usage WHERE scope=?1",
-            params![self.key,limit],|r|r.get(0)).optional()?.unwrap_or(true))
+        Ok(Self::open(db)?
+            .query_row(
+                "SELECT exhausted=0 AND spent < ?2 FROM studio_ticket_usage WHERE scope=?1",
+                params![self.key, limit],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
     }
     // Debit before network I/O. A crash or missing receipt leaves the estimate charged.
     pub fn reserve(
@@ -49,7 +55,10 @@ impl Budget {
             [&self.key],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let input = estimate.max(last);
+        // A compact retry may follow a turn with the full tool catalogue.
+        // Keep the historical safety margin for comparable calls, but never
+        // reserve more than twice the new estimate solely due to old context.
+        let input = estimate.max(last.min(estimate.saturating_mul(2)));
         let output = limit
             .saturating_sub(spent)
             .saturating_sub(input)
@@ -91,6 +100,18 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_retry_does_not_inherit_the_full_previous_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("budget.sqlite");
+        let b = Budget::new("p", "t", false);
+        let r = b.reserve(&db, 50000, 16000, 25000).unwrap().unwrap();
+        assert!(b.settle(&db, r, 16000, 41000, 50000).unwrap());
+        assert!(b.ready(&db, 50000).unwrap());
+        let r = b.reserve(&db, 50000, 2000, 6000).unwrap().unwrap();
+        assert_eq!((r.input, r.output), (4000, 5000));
+        assert!(!b.ready(&db, 50000).unwrap());
+    }
     #[test]
     fn concurrent_attempts_share_the_same_limit() {
         let path = std::env::temp_dir().join(format!(

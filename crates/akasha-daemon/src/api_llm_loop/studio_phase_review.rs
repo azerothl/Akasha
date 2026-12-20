@@ -336,6 +336,10 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         if !(16..=1200).contains(&note.len()) {
             return None;
         }
+        if pass && (evidence["lineEvidence"] == false || evidence["unverifiedInput"] == true) {
+            self.feedback="No approval without evidence of requested amounts on both rows and API checks. Only report an error if visible evidence proves it.".into();
+            return None;
+        }
         if pass && (!errors.is_empty() || evidence["views"].as_array()?.len() != 3) {
             self.feedback="The browser reported a failure. Compare the error to the original requirement. No approval with missing evidence.".into();
             return None;
@@ -465,6 +469,16 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         json!({"views":["a","b","c"],"errors":[],"boundaryView":"Total 250","boundary":[{"stored":["LotA","LotB"]}]}),
     );
     assert!(audit.decide(dir.path(),"id",r#"{"decision":"FAIL","requirement":"prix total","stage":"boundaryView","observed":"Total 250","reason":"Après LotA le prix devrait être 175."}"#).is_none());
+    for flag in [
+        json!({"lineEvidence":false}),
+        json!({"unverifiedInput":true}),
+    ] {
+        let mut evidence = flag;
+        evidence["views"] = json!(["ok", "ok", "ok"]);
+        evidence["errors"] = json!([]);
+        audit.observation = Some(evidence);
+        assert!(audit.decide(dir.path(), "id", pass).is_none());
+    }
     audit.attempts = 2;
     audit.observation = Some(json!({"errors":["Erreur navigateur : X is not defined"]}));
     assert!(audit
