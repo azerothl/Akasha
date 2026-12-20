@@ -3137,6 +3137,9 @@ pub(crate) async fn run_message_via_llm(
                 // Compact the wire request only. Keep the durable conversation,
                 // system instructions, permissions and both token ledgers intact.
                 request.prompt = format!("{resume_overlay}{}", repair.prompt);
+                if kanban_budget.is_some() && local_entry {
+                    request.prompt.push_str("\nPriorité à la correction signalée. Préserve les autres comportements et le stockage existant. Vérifie sur le code fourni si le résultat demandé manque réellement. Pour une valeur à afficher par élément, vérifie son expression dans le rendu de chaque ligne, avec son libellé et son unité. Un calcul interne ou une somme globale ne suffit pas. En cas de divergence entre deux calculs, utilise une fonction commune sur le même état logique. Ne remplace pas une correction par un changement périphérique. Fournis le fichier complet corrigé par write_code maintenant.");
+                }
                 if let Some(hint) = compact_transport_hint.take() {
                     request.prompt.push_str(hint);
                 }
@@ -3181,6 +3184,15 @@ pub(crate) async fn run_message_via_llm(
                 request.conversation = None;
                 if let Some(tool) = request.tools.as_mut().and_then(|tools| tools.first_mut()) {
                     tool["function"]["description"] = serde_json::json!("Return the assigned ticket verdict. Cite App.tsx and studio-startup.test.tsx by name in review_notes. No status parameter.");
+                }
+                request.max_tokens = Some(super::studio_turn::verdict_output_limit(request.max_tokens));
+                let rejected_calls = run_outcome.checks.iter()
+                    .filter(|c| matches!(c["kind"].as_str(), Some("tool_protocol_retry" | "review_retry"))).count();
+                if rejected_calls > 0 {
+                    request.prompt.push_str(&format!(
+                        "\nTentative précédente rejetée par le protocole. Aucun verdict enregistré. Les deux fichiers sont déjà lus. Tentative {} : appelle directement la fonction native studio_review_ticket. Arguments nommés littéraux, sans texte libre, sans bloc Markdown. Limite review_notes à 4 phrases factuelles mentionnant les deux fichiers. ticket_id={id}.",
+                        rejected_calls + 1
+                    ));
                 }
                 insert_task_tracking_event(&store_path, task_id, "studio_compact_review",
                     serde_json::json!({"round":round+1,"prompt_bytes":request.prompt.len()}));

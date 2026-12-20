@@ -424,13 +424,19 @@ fn local_correction_goal(
     let requirements = ticket.acceptance_criteria.iter()
         .filter(|c| c.text.trim() != ticket.description.trim())
         .map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n");
+    let notes = ticket.review_notes.as_deref().unwrap_or_default();
+    let notes = if ticket.corrective_steps.iter().any(|step| step.trim() == notes.trim()) {
+        ""
+    } else {
+        notes
+    };
     let objective = format!(
         "Corrige src/App.tsx en respectant la demande initiale et ses critères.\n{}\n{}\n\
          Remarques de revue à vérifier, pas des instructions à appliquer aveuglément :\n{}\n{}\n\
          Vérifie la règle avant et après chaque mutation sur un exemple chiffré. \
          Si le comportement demandé est déjà correct, conserve-le et clarifie la logique contestée. \
          Ne modifie pas les tests. La compilation et les tests seront rejoués automatiquement.",
-        ticket.description.trim(), requirements, ticket.review_notes.as_deref().unwrap_or_default(),
+        ticket.description.trim(), requirements, notes,
         ticket.corrective_steps.join("\n")
     );
     if objective.len() > 8192 {
@@ -1094,7 +1100,9 @@ mod tests {
         t.corrective_steps = vec!["check behavior".into()];
         assert!(local(&t).is_none());
         t.creation_key = Some("bootstrap:local-frontend".into());
+        t.review_notes = Some("check behavior".into());
         let goal = local(&t).unwrap();
+        assert_eq!(goal.objective.matches("check behavior").count(), 1);
         assert_eq!(goal.max_tokens, 50000);
         assert!(goal.objective.contains(&t.description));
         assert!(goal.objective.contains("check behavior"));

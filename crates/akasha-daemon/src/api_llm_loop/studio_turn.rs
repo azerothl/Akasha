@@ -6,6 +6,12 @@ pub(super) fn available(remaining: u64, previous_prompt: u64, completion: u32) -
         .min(u64::from(completion)) as u32
 }
 
+// A verdict is a short structured response. A rejected native call leaves
+// the full reservation charged, so do not reserve a whole source file for it.
+pub(super) fn verdict_output_limit(configured: Option<u32>) -> u32 {
+    configured.unwrap_or(2048).min(2048)
+}
+
 #[derive(Default)]
 struct Coverage {
     titles: Vec<String>,
@@ -304,6 +310,13 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_verdict_never_raises_the_output_allowance() {
+        assert_eq!(super::verdict_output_limit(Some(8192)), 2048);
+        assert_eq!(super::verdict_output_limit(Some(512)), 512);
+        assert_eq!(super::verdict_output_limit(Some(0)), 0);
+    }
+
     #[test]
     fn verdict_context_requires_both_observed_sources() {
         let mut review = Review::default();
