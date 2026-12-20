@@ -1,0 +1,35 @@
+{
+  "ref": "œuvre",
+  "unit": "heures",
+  "min": 2,
+  "max": 80,
+  "start": "déposé",
+  "edges": [
+    [
+      "déposé",
+      "expertisé",
+      "responsable"
+    ],
+    [
+      "expertisé",
+      "confirmé",
+      "membre"
+    ],
+    [
+      "confirmé",
+      "restauré",
+      "responsable"
+    ],
+    [
+      "restauré",
+      "récupéré",
+      "membre"
+    ],
+    [
+      "expertisé",
+      "annulé",
+      "membre"
+    ]
+  ],
+  "brief": "Atelier de restauration de tableaux. Référence : œuvre. Valeur : heures de 2 à 80. Parcours : déposé puis expertisé par le responsable puis confirmé par le membre puis restauré par le responsable puis récupéré par le membre. Alternative : expertisé vers annulé par le membre. Application web française avec serveur HTTP et SQLite, plusieurs tables relationnelles avec clés étrangères pour comptes, dossiers et historique horodaté. Authentification par inscription locale, connexion, déconnexion. Premier inscrit responsable, suivants membres. Un membre crée et consulte uniquement ses dossiers. Le responsable voit tous les dossiers. Refuser les étapes interdites et les valeurs hors limites côté serveur. Un dossier comporte une référence texte obligatoire et une valeur entière. Afficher les actions autorisées et tout l'historique par dossier. Les parcours alternatifs partent du même état indiqué."
+}

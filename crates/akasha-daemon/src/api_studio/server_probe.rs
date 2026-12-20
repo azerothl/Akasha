@@ -58,6 +58,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     });
     let options = json!({
         "strictRange":bounds.as_ref().is_some_and(|b|s[b.get(0).unwrap().end()..].split(['.', '\n']).next().is_some_and(|suffix|suffix.contains("(qty)"))),
+        "workflow":source.contains("const spec=")&&source.contains("CREATE TABLE IF NOT EXISTS dossiers("),
         "extra":extra,
         "collection":source.contains("const cfg=rules(1);") && source.contains("function rules("),
         "pricingBrief":s,

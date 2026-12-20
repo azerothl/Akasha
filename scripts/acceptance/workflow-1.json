@@ -1,0 +1,30 @@
+{
+  "ref": "spectacle",
+  "unit": "projecteurs",
+  "min": 1,
+  "max": 12,
+  "start": "demandé",
+  "edges": [
+    [
+      "demandé",
+      "accepté",
+      "responsable"
+    ],
+    [
+      "accepté",
+      "retiré",
+      "membre"
+    ],
+    [
+      "retiré",
+      "restitué",
+      "responsable"
+    ],
+    [
+      "demandé",
+      "refusé",
+      "responsable"
+    ]
+  ],
+  "brief": "Prêt de matériel scénique. Référence : spectacle. Valeur : projecteurs de 1 à 12. Parcours : demandé puis accepté par le responsable puis retiré par le membre puis restitué par le responsable. Alternative : demandé vers refusé par le responsable. Application web française avec serveur HTTP et SQLite, plusieurs tables relationnelles avec clés étrangères pour comptes, dossiers et historique horodaté. Authentification par inscription locale, connexion, déconnexion. Premier inscrit responsable, suivants membres. Un membre crée et consulte uniquement ses dossiers. Le responsable voit tous les dossiers. Refuser les étapes interdites et les valeurs hors limites côté serveur. Un dossier comporte une référence texte obligatoire et une valeur entière. Afficher les actions autorisées et tout l'historique par dossier. Les parcours alternatifs partent du même état indiqué."
+}

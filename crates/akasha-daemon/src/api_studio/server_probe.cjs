@@ -248,7 +248,115 @@ function checkCapacitySnapshot(stage,before,after){
   result.errors.push('Capacité restante incohérente '+stage+' : '+old+' avant rechargement, '+fresh+' après, mêmes données. Recalculer le compteur après chaque mutation sans recharger la page.');
  }
 }
+// Read explicit transitions from the original brief, independently of generated code.
+// Ambiguous prose stays on the blind reviewer path.
+function explicitWorkflow(brief){
+ const s=brief.toLowerCase().normalize('NFC');
+ const ref=s.match(/référence\s*:\s*([\p{L} -]+)\./u);
+ const bounds=s.match(/valeur\s*:\s*([\p{L} -]+?)\s+de\s+(\d+)\s+à\s+(\d+)\./u);
+ const path=s.match(/parcours\s*:\s*([^.]+)\./u);
+ if(!ref||!bounds||!path||'référence valeur parcours'.split(' ').some(k=>s.split(k+' :').length>2))return null;
+ const [start,...steps]=path[1].trim().split(/\s+puis\s+/);
+ const edges=[];let from=start;
+ if(!steps.length||/\b(?:par|ensuite|vers)\b/u.test(start)||!/^[\p{L} -]+$/u.test(start))return null;
+ for(const step of steps){
+  const m=step.match(/^([\p{L} -]+?)\s+par\s+(?:le |la )?(membre|responsable)$/u);
+  if(!m||/\b(?:par|ensuite|vers)\b/u.test(m[1]))return null;
+  edges.push([from,m[1],m[2]]);from=m[1]
+ }
+ const branches=[...s.matchAll(/alternative\s*:\s*([^.]+)\./gu)];
+ if(branches.length!==(s.match(/\balternative\b/g)||[]).length)return null;
+ for(const [,branch] of branches){
+  const m=branch.match(/^([\p{L} -]+?)\s+vers\s+([\p{L} -]+?)\s+par\s+(?:le |la )?(membre|responsable)(?: pour [\p{L} -]+)?$/u);
+  if(!m)return null;
+  edges.push([m[1],m[2],m[3]])
+ }
+ return {ref:ref[1].trim(),unit:bounds[1].trim(),min:Number(bounds[2]),max:Number(bounds[3]),start,edges}
+}
+function verifyExplicitWorkflow(expected,spec){
+ for(const k of ['ref','unit','min','max','start']){
+  if(String(spec[k]).toLowerCase().normalize('NFC')!==String(expected[k]))throw Error('Contrat de parcours : '+k+' attendu '+expected[k]);
+ }
+ const keys=edges=>edges.map(e=>JSON.stringify(e).toLowerCase().normalize('NFC')).sort();
+ if(JSON.stringify(keys(spec.edges))!==JSON.stringify(keys(expected.edges)))throw Error('Contrat de parcours : transitions et rôles attendus '+JSON.stringify(expected.edges));
+}
+async function workflow(){
+ result.workflow=true;
+ result.required=['start','login','isolation','bounds','transitions','history','logout','restart','persistence','sqliteIntegrity'];
+ const assert=(v,s)=>{if(!v)throw Error(s)};
+ const ok=k=>result.checks.push(k);
+ assert(await start(),'Démarrage du serveur impossible');ok('start');
+ const password=require('node:crypto').randomBytes(16).toString('hex');
+ const jar={};
+ async function send(actor,url,data,status=200){
+  const r=await fetch(base+url,{method:data?'POST':'GET',headers:{cookie:jar[actor]||'','content-type':'application/json'},body:JSON.stringify(data),signal:AbortSignal.timeout(3500)});
+  assert(r.status===status,url+' '+actor+' HTTP '+r.status+' attendu '+status);
+  if(r.headers.has('set-cookie'))jar[actor]=r.headers.get('set-cookie').split(';')[0];
+  return r.json()
+ }
+ const session=a=>send(a,'/session');
+ const auth=(a,first)=>send(a,first?'/register':'/login',{login:a,password,role:'responsable'});
+ await page.goto(base);
+ await page.locator('[name=login]').fill('chef');
+ await page.locator('[name=password]').fill(password);
+ await page.getByText('Inscription',{exact:true}).click();
+ await page.locator('#exit:visible').waitFor();
+ result.views.push((await page.locator('body').innerText()).slice(0,320));
+ await page.locator('#exit').click();await page.locator('#auth:visible').waitFor();
+ assert((await auth('chef',false)).role==='responsable','Premier rôle');
+ assert((await auth('alice',true)).role==='membre','Inscription membre');
+ await auth('bob',true);
+ await send('anon','/login',{login:'alice',password:password+'x'},401);
+ await send('anon','/cases',{ref:'secret',qty:1},401);ok('login');
+ const {spec}=await session('alice');result.spec=spec;
+ const expected=explicitWorkflow(options.pricingBrief||'');
+ if(expected){
+  verifyExplicitWorkflow(expected,spec);
+  result.explicitWorkflow=expected;
+  ok('explicitWorkflow')
+ }
+ const {min,max,start:initial,edges}=spec;
+ assert(min===options.min&&max===options.max,'Bornes demandées '+options.min+' à '+options.max);
+ for(const q of [min-1,max+1,min+.5,String(min)])await send('alice','/cases',{ref:'test',qty:q},400);
+ assert(!(await session('alice')).rows.length,'Insertion invalide');ok('bounds');
+ await page.locator('[name=login]').fill('alice');await page.locator('[name=password]').fill(password);
+ await page.getByText('Connexion',{exact:true}).click();
+ await page.locator('[name=ref]').fill('Orion');await page.locator('[name=qty]').fill(String(min));await page.locator('#create button').click();
+ await page.locator('article').waitFor();
+ result.views.push((await page.locator('body').innerText()).slice(0,400));
+ const d=(await session('alice')).rows[0];assert(d.ref==='Orion'&&d.state===initial,'État initial');
+ assert(!(await session('bob')).rows.length&&!(await session('anon')).rows.length,'Dossier privé exposé');
+ await send('bob','/cases/'+d.id,{state:edges[0][1],version:0},403);
+ await send('alice','/cases/'+d.id,{state:'!',version:0},403);ok('isolation');
+ const paths=new Map([[initial,[]]]);
+ for(let i=0;i<edges.length;i++)for(const e of edges)if(paths.has(e[0])&&!paths.has(e[1]))paths.set(e[1],[...paths.get(e[0]),e]);
+ for(const [index,edge] of edges.entries()){
+  assert(paths.has(edge[0]),'Étape inaccessible '+edge[0]);
+  const {id}=await send('alice','/cases',{ref:'Parcours '+index,qty:max});
+  let v=0;
+  for(const [from,state,role] of [...paths.get(edge[0]),edge]){
+   const actor=role==='responsable'?'chef':'alice',other=actor==='chef'?'alice':'chef',path='/cases/'+id;
+   await send(other,path,{state,version:v},403);
+   await send(actor,path,{state,version:v});await send(actor,path,{state,version:v},409);v++;
+   const item=(await session('alice')).rows.find(row=>row.id===id);
+   assert(item.state===state&&item.history.length===v+1&&item.history.at(-1).login===actor,'Journal ou transition incohérent');
+  }
+ }
+ ok('transitions');ok('history');
+ const before=(await session('chef')).rows;
+ await send('alice','/logout',{});assert(!(await session('alice')).user,'Session toujours active');ok('logout');
+ await stop();
+ const dbh=new (require('node:sqlite').DatabaseSync)(db,{readOnly:true});
+ try{assert(dbh.prepare('pragma integrity_check').get().integrity_check==='ok'&&!dbh.prepare('pragma foreign_key_check').all().length&&dbh.prepare('pragma foreign_key_list(history)').all().length>=2&&dbh.prepare('pragma foreign_key_list(dossiers)').all().length>=1,'Clés étrangères ou intégrité SQLite')}finally{dbh.close()}
+ ok('sqliteIntegrity');
+ assert(await start(),'Redémarrage impossible');ok('restart');
+ await auth('chef',false);
+ assert(JSON.stringify(before)===JSON.stringify((await session('chef')).rows),'Perte de données après redémarrage');
+ ok('persistence');result.views.push(JSON.stringify(before[0]).slice(0,500));
+}
+
 async function exercise(){
+ if(options.workflow)return workflow();
  if(!check('start',await start(),'Serveur inaccessible sur PORT. '+startError.split('\n').filter(t=>/Error|server\.mjs/.test(t)).join(' ').slice(0,420)))return;
  const initial=await api();
  if(initial.length!==0){result.errors.push('La base de contrôle neuve contient déjà des lignes. Vérifier DB_PATH et GET /items.');return}

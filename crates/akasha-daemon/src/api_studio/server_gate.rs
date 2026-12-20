@@ -58,7 +58,9 @@ fn complete(v: &Value) -> bool {
         && v["unverifiedInput"] != true
         && v["lineEvidence"] != false
         && v.get("unsupported").is_none()
-        && [
+        && (if v["workflow"] == true {
+            &["start","login","isolation","bounds","transitions","history","logout","restart","persistence","sqliteIntegrity"][..]
+        } else { &[
             "start",
             "add",
             "second",
@@ -68,7 +70,7 @@ fn complete(v: &Value) -> bool {
             "controls",
             "delete",
             "deletePersistence",
-        ]
+        ][..] })
         .iter()
         .all(|s| checks.iter().any(|c| c == *s))
         && v["required"]

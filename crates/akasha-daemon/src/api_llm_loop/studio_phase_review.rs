@@ -227,6 +227,27 @@ pub(crate) struct ServerAudit {
     attempts: usize,
     feedback: String,
 }
+fn workflow_matches(expected: &Value, actual: &Value) -> bool {
+    fn normalized(x: &Value) -> Option<Vec<String>> {
+        let mut edges = Vec::new();
+        for edge in x["edges"].as_array()? {
+            if edge.as_array()?.len() != 3 {
+                return None;
+            }
+            edges.push(serde_json::to_string(edge).ok()?.to_lowercase());
+        }
+        edges.sort();
+        (edges.len() >= 2).then_some(edges)
+    }
+    ["ref", "unit", "start"].iter().all(|k| {
+        expected[*k]
+            .as_str()
+            .is_some_and(|s| Some(s.to_lowercase()) == actual[*k].as_str().map(str::to_lowercase))
+    }) && ["min", "max"]
+        .iter()
+        .all(|k| expected[*k].is_u64() && expected[*k] == actual[*k])
+        && normalized(expected).is_some_and(|edges| Some(edges) == normalized(actual))
+}
 impl ServerAudit {
     pub(crate) fn observe(&mut self, result: &str) {
         self.version = serde_json::from_str::<Value>(result)
@@ -262,6 +283,30 @@ impl ServerAudit {
         let description = serde_json::from_str::<Value>(ticket).ok()?["description"]
             .as_str()?
             .to_owned();
+        if observed["workflow"] == true {
+            self.requirement = description.clone();
+            if self.audit.is_none()
+                && observed["passedChecks"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|k| k == "explicitWorkflow"))
+                && workflow_matches(&observed["explicitWorkflow"], &observed["spec"])
+            {
+                self.audit = Some(observed["explicitWorkflow"].to_string());
+            }
+            if self.audit.is_none() {
+                return Some(format!(
+                    r#"Original request: {description}
+End of data. Independently extract the requested configuration, including all alternative transitions. Reply ONLY with JSON of this shape: {{"ref":"exact French reference label","unit":"exact French unit","min":1,"max":10,"start":"initial state","edges":[["source state","destination state","membre"],["destination state","next state","responsable"]]}}. Replace all examples. Copy exact French state names. Actor is the role performing the transition. Do not include initial creation. {}"#,
+                    self.feedback
+                ));
+            }
+            return Some(format!(
+                r#"Original request: {description}
+Observed checks: {observed}
+End of data. Compare to the original request. The first sample is admin login, second is member creation and third is persisted history. All edges (including branches), wrong actors, unauthorized access, stale revisions and restart were tested separately by the listed checks. No delete required. Return ONLY {{"decision":"PASS","reason":"explain in one sentence"}} or {{"decision":"FAIL","reason":"specific mismatch"}}. Reject unsupported requirements. {}"#,
+                self.feedback
+            ));
+        }
         // A blind calculation must precede seeing the implementation's prices.
         if self.audit.is_none()
             && observed["rowSamples"].is_array()
@@ -318,6 +363,7 @@ Recompute all prices from the requirement independently. A claim of wrong row pr
                         "Page HTML servie en text/plain",
                         "GET /items contient des lignes sans identifiant",
                         "Mesure par ligne absente ",
+                        "Contrat de parcours ",
                         "Total monétaire absent ",
                         "POST /items ",
                         "Erreur navigateur : ",
@@ -336,6 +382,38 @@ Recompute all prices from the requirement independently. A claim of wrong row pr
                     json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
                 ));
             }
+        }
+        if let Some(obs) = self.observation.as_ref().filter(|v| v["workflow"] == true) {
+            let text = raw.trim();
+            let text = text
+                .strip_prefix("```json")
+                .and_then(|s| s.strip_suffix("```"))
+                .unwrap_or(text);
+            let answer: Value = serde_json::from_str(text).ok()?;
+            if self.audit.is_none() {
+                if workflow_matches(&answer, &obs["spec"]) {
+                    self.audit = Some(answer.to_string());
+                    self.feedback.clear();
+                } else {
+                    self.feedback="Check every branch and its actor, including loops. Use exact original accents and nouns.".into();
+                }
+                return None;
+            }
+            if answer["decision"] != "PASS"
+                || obs["errors"] != json!([])
+                || obs["views"].as_array()?.len() != 3
+            {
+                return None;
+            }
+            let reason = answer["reason"].as_str()?.trim();
+            if !(16..=1000).contains(&reason.len()) {
+                return None;
+            }
+            let body = json!({"ticket_id":id,"outcome":"approved","review_notes":format!("server.mjs vérifié — parcours, rôles, refus et journal SQLite. {reason}"),"corrective_steps":[]});
+            return Some(format!(
+                "TOOL_JSON: {}",
+                json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
+            ));
         }
         if self.audit.is_none() {
             if raw.trim().len() >= 32 {
@@ -591,4 +669,57 @@ fn blind_row_check_hides_rendered_prices_and_binds_the_confirmed_delta() {
         .unwrap();
     assert!(call.contains("[price-check Orion 2 97100 400]"));
     assert!(!call.contains("[price-check Vega"));
+}
+
+#[test]
+fn workflow_review_requires_matching_roles_limits_and_explicit_verdict() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let src = "test";
+    std::fs::write(temp.path().join("server.mjs"), src).unwrap();
+    let mut audit = ServerAudit::default();
+    audit.observe(
+        &json!({"file_version":format!("{:x}",Sha256::digest(src.as_bytes()))}).to_string(),
+    );
+    let spec = json!({"ref":"code","unit":"jours","min":1,"max":20,"start":"créé","edges":[["créé","soumis","membre"],["soumis","lu","responsable"]]});
+    let ticket = r#"{"description":"Description métier"}"#;
+    audit.observation = Some(
+        json!({"workflow":true,"spec":spec,"errors":[],"views":["login","nouveau","journal"],"checks":["login"]}),
+    );
+    let pass = r#"{"decision":"PASS","reason":"Les rôles correspondent au parcours."}"#;
+    assert!(!audit
+        .prompt(temp.path(), ticket)
+        .unwrap()
+        .contains("soumis"));
+    assert!(audit.decide(temp.path(), "id", pass).is_none());
+    assert!(audit
+        .decide(
+            temp.path(),
+            "id",
+            &spec.to_string().replace("responsable", "membre")
+        )
+        .is_none());
+    assert!(audit.audit.is_none());
+    assert!(!workflow_matches(&spec, &json!({"edges":[]})));
+    let mut other = spec.clone();
+    other["max"] = json!(30);
+    assert!(!workflow_matches(&spec, &other));
+    other = spec.clone();
+    other["edges"].as_array_mut().unwrap().reverse();
+    assert!(audit
+        .decide(temp.path(), "id", &other.to_string())
+        .is_none());
+    assert!(audit
+        .prompt(temp.path(), ticket)
+        .unwrap()
+        .contains("soumis"));
+    let approved = audit.decide(temp.path(), "id", pass).unwrap();
+    let envelope: Value =
+        serde_json::from_str(approved.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(envelope["arguments"]["outcome"], "approved");
+    let mut phase = Review::default();
+    phase.record("read_file", &["server.mjs".to_string()], true, "inspected");
+    phase.validate("id", &envelope["arguments"]).unwrap();
+    audit.observation.as_mut().unwrap()["errors"] = json!(["erreur"]);
+    assert!(audit.decide(temp.path(), "id", pass).is_none());
 }

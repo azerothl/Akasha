@@ -172,3 +172,22 @@ test("collection distinguishes requested measures from duplicate labels and rate
   assert.deepEqual(duration(2).details,{"minutes":3});
   assert.throws(()=>compute(()=>({price:NaN,used:0}),{})(3));
 });
+
+test("explicit workflow uses the brief and rejects changed branches or permissions", () => {
+  const script=source("server_probe.cjs");
+  const [parse,verify]=new Function(script.slice(script.indexOf("function explicitWorkflow("),
+    script.indexOf("async function workflow("))+";return [explicitWorkflow,verifyExplicitWorkflow];")();
+  for(const n of [1,2,3]){
+    const plan=JSON.parse(readFileSync(new URL("../../../scripts/acceptance/workflow-"+n+".json",import.meta.url),"utf8"));
+    const expected=parse(plan.brief);
+    assert(expected);
+    verify(expected,{...plan,edges:[...plan.edges].reverse()});
+    const invalid=structuredClone(plan);
+    invalid.edges[0][2]="autre";
+    assert.throws(()=>verify(expected,invalid));
+    assert.throws(()=>verify(expected,{...plan,edges:plan.edges.slice(1)}));
+    assert.throws(()=>verify(expected,{...plan,max:plan.max+1}));
+    assert.equal(parse(plan.brief.replace(" puis "," ensuite ")),null);
+  }
+  assert.equal(parse("Texte sans parcours structuré"),null);
+});

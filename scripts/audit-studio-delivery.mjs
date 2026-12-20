@@ -3,7 +3,8 @@ import { mkdirSync, readFileSync, mkdtempSync, writeFileSync, rmSync, lstatSync 
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -120,26 +121,38 @@ try {
   const initial=inspect();
   Object.assign(report,{ticket:initial.ticket,revision:initial.digest,review:initial.approved});
   assert.equal(plan.brief,initial.brief,'Cahier des charges différent');
-  assert(plan.steps.every(s=>s.id)&&new Set(plan.steps.map(s=>s.id)).size===plan.steps.length,'Identifiants de tests invalides');
-  const actions=plan.steps.map(s=>{
-    const ops=['add','remove','reject','restart'].filter(key=>s[key]);
-    assert.equal(ops.length,1,'Opération ambiguë '+s.id);
-    if(!s.reject) assert(Array.isArray(s.expect)&&s.expect.length>0&&s.expect.every(e=>typeof e==='string'&&e.trim()&&!new RegExp(e,'imu').test('')),'Attente vide '+s.id);
-    return ops[0];
-  });
-  assert(actions.filter(op=>op==='add').length>=2 && actions.includes('reject')&&actions.includes('add')&&actions.indexOf('remove')>actions.indexOf('add')&&actions.lastIndexOf('restart')>actions.indexOf('remove'),'Parcours incomplet');
-  writeFileSync(join(dir,'server.mjs'),initial.source);
-  const {chromium}=createRequire(import.meta.url)(join(homedir(),'akasha/tools/studio-browser/1.59.1/playwright-core'));
-  await start();
-  browser=await chromium.launch({channel:process.platform==='win32'?'msedge':undefined,chromiumSandbox:true});
-  page=await browser.newPage({serviceWorkers:'block',viewport:{width:390,height:850}});
-  page.setDefaultTimeout(4000);
-  await page.route('**/*',r=>new URL(r.request().url()).origin===url?r.continue():r.abort());
-  page.on('pageerror',e=>report.errors.push(e.message));
-  page.on('dialog',d=>d.accept().catch(()=>{}));
-  await page.goto(url);
-  assert.deepEqual(await api(),[],'Base initiale non vide');
-  for(const s of plan.steps) await check(s);
+  if(Array.isArray(plan.edges)) {
+    assert(plan.edges.length>=2,'Parcours incomplet');
+    writeFileSync(join(dir,'server.mjs'),initial.source);
+    writeFileSync(join(dir,'plan.json'),bytes);
+    const runner=fileURLToPath(new URL('./audit-studio-workflow.mjs',import.meta.url));
+    const result=JSON.parse(execFileSync(process.execPath,[runner,dir,join(dir,'plan.json')],{
+      encoding:'utf8',windowsHide:true,timeout:60000
+    }));
+    assert.equal(result.passed,true);
+    report.checks.push(...result.checks);
+  } else {
+    assert(plan.steps.every(s=>s.id)&&new Set(plan.steps.map(s=>s.id)).size===plan.steps.length,'Identifiants de tests invalides');
+    const actions=plan.steps.map(s=>{
+      const ops=['add','remove','reject','restart'].filter(key=>s[key]);
+      assert.equal(ops.length,1,'Opération ambiguë '+s.id);
+      if(!s.reject) assert(Array.isArray(s.expect)&&s.expect.length>0&&s.expect.every(e=>typeof e==='string'&&e.trim()&&!new RegExp(e,'imu').test('')),'Attente vide '+s.id);
+      return ops[0];
+    });
+    assert(actions.filter(op=>op==='add').length>=2 && actions.includes('reject')&&actions.includes('add')&&actions.indexOf('remove')>actions.indexOf('add')&&actions.lastIndexOf('restart')>actions.indexOf('remove'),'Parcours incomplet');
+    writeFileSync(join(dir,'server.mjs'),initial.source);
+    const {chromium}=createRequire(import.meta.url)(join(homedir(),'akasha/tools/studio-browser/1.59.1/playwright-core'));
+    await start();
+    browser=await chromium.launch({channel:process.platform==='win32'?'msedge':undefined,chromiumSandbox:true});
+    page=await browser.newPage({serviceWorkers:'block',viewport:{width:390,height:850}});
+    page.setDefaultTimeout(4000);
+    await page.route('**/*',r=>new URL(r.request().url()).origin===url?r.continue():r.abort());
+    page.on('pageerror',e=>report.errors.push(e.message));
+    page.on('dialog',d=>d.accept().catch(()=>{}));
+    await page.goto(url);
+    assert.deepEqual(await api(),[],'Base initiale non vide');
+    for(const s of plan.steps) await check(s);
+  }
   const final=inspect();
   assert.equal(final.digest,initial.digest,'Version modifiée pendant la recette');
   assert(final.approved && initial.approved,'Preuve Kanban absente ou périmée');
@@ -164,6 +177,7 @@ try {
         'Le port est choisi automatiquement. Pour le fixer sous PowerShell, utiliser `$env:PORT=3100` avant le démarrage.',
         'Les données sont créées dans data/application.sqlite. Arrêter le serveur avant de sauvegarder le dossier data.',
         'Les fichiers acceptance.json et verification.json décrivent la demande et les contrôles réalisés. Relire le cahier des charges avant de partager ce dossier.',
+        ...(plan.edges?['Usage local uniquement. Inscrivez immédiatement le premier compte responsable. Déconnectez-vous puis inscrivez un membre pour créer les dossiers. Utilisez deux profils de navigateur pour travailler en parallèle. Sessions de 60 minutes, invalidées au redémarrage. Ne pas exposer sur le réseau.']:[]),
         'Version vérifiée '+initial.digest
       ].join('\n'));
       report.delivery=dest;

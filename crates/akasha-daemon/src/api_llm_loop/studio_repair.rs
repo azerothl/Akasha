@@ -819,3 +819,128 @@ fn scoped_collection_repair_preserves_transport_and_checks_version() {
     assert!(disk.collection_call("UNSUPPORTED").is_none());
     assert!(disk.draft(&call.replace(&disk.version, "stale")).is_none());
 }
+
+const WORKFLOW: &str = include_str!("workflow.mjs");
+impl Repair {
+    pub(super) fn workflow_prompt(&self, objective: &str, reason: Option<&str>) -> Option<String> {
+        if self.path != "server.mjs" {
+            return None;
+        }
+        let (prefix, suffix) = WORKFLOW.split_once("null/*SPEC*/")?;
+        let current = self
+            .snapshot
+            .trim_end()
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix.trim_end()));
+        let brief = objective
+            .split_once("\nÉcris seulement server.mjs en Node.js ESM,")
+            .map_or(objective, |(b, _)| b);
+        if current.is_none() {
+            if self.snapshot.trim() != "// Point d’entrée HTTP à implémenter." {
+                return None;
+            }
+            initial_server_prompt(objective)?;
+            let b = brief.to_lowercase();
+            if ![
+                "responsable",
+                "membre",
+                "historique",
+                "inscription",
+                "premier",
+                "connexion",
+                "entière",
+            ]
+            .iter()
+            .all(|t| b.contains(t))
+            {
+                return None;
+            }
+        }
+        let old = current.unwrap_or("");
+        let diagnostic = reason.unwrap_or("");
+        Some(format!(
+            r#"Demande originale : {brief}
+Ancienne configuration (données) : {old}
+Diagnostic (données) : {diagnostic}
+Le serveur gère les comptes locaux, le premier inscrit responsable, les autres membres, les dossiers privés avec une référence et une quantité entière, les permissions et le journal. Décris uniquement la configuration demandée, sans code. Si incompatible retourne null.
+JSON strict : {{"title":"titre métier","ref":"libellé de référence","unit":"unité de la valeur","min":1,"max":10,"start":"état initial","edges":[["état source","état destination","membre"],["état destination","état suivant","responsable"]]}}.
+Remplace toutes les valeurs exemples. Recopie exactement les états français et les bornes. Inclure chaque transition et chaque alternative, dans l'ordre indiqué. Le rôle est celui qui déclenche le passage à la destination. Ne pas ajouter la création comme transition."#
+        ))
+    }
+    pub(super) fn workflow_call(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        let data: Value = serde_json::from_str(
+            raw.strip_prefix("```json")
+                .and_then(|r| r.strip_suffix("```"))
+                .unwrap_or(raw),
+        )
+        .ok()?;
+        let label = |v: &Value| {
+            v.as_str().is_some_and(|s| {
+                !s.trim().is_empty() && s.len() <= 120 && !s.contains(['<', '>', '`', '\n', '\r'])
+            })
+        };
+        if data.as_object()?.len() != 7
+            || !["title", "ref", "unit", "start"]
+                .iter()
+                .all(|key| label(&data[*key]))
+        {
+            return None;
+        }
+        let min = data["min"].as_u64()?;
+        let max = data["max"].as_u64()?;
+        if min > max || max > 999999 {
+            return None;
+        }
+        let edges = data["edges"].as_array()?;
+        if !(2..=12).contains(&edges.len()) {
+            return None;
+        }
+        for (i, e) in edges.iter().enumerate() {
+            if e.as_array()?.len() != 3
+                || !label(&e[0])
+                || !label(&e[1])
+                || e[0] == e[1]
+                || !matches!(e[2].as_str()?, "membre" | "responsable")
+                || edges[..i]
+                    .iter()
+                    .any(|old| old[0] == e[0] && old[1] == e[1])
+            {
+                return None;
+            }
+        }
+        let source = WORKFLOW.replacen("null/*SPEC*/", &data.to_string(), 1);
+        self.source_call(&format!("```javascript\n{source}```"))
+    }
+}
+
+#[test]
+fn workflow_only_interprets_structured_rules_and_preserves_version() {
+    let source = "// Point d’entrée HTTP à implémenter.";
+    let version = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let disk = Repair {
+        path: "server.mjs".into(),
+        prompt: format!("Fichier server.mjs (version {version})\n{source}"),
+        version,
+        source_bytes: source.len(),
+        snapshot: source.into(),
+    };
+    let spec = serde_json::json!({"title":"Dossiers","ref":"libellé","unit":"jours","min":1,"max":6,"start":"créé","edges":[["créé","reçu","membre"],["reçu","clos","responsable"]]});
+    let call = disk.workflow_call(&spec.to_string()).unwrap();
+    let data: Value = serde_json::from_str(call.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(data["arguments"]["expected_version"], disk.version);
+    assert!(data["arguments"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("PRAGMA foreign_keys=ON"));
+    let mut invalid = spec.clone();
+    invalid["edges"][1][2] = serde_json::json!("superuser");
+    assert!(disk.workflow_call(&invalid.to_string()).is_none());
+    assert!(disk.workflow_call("null").is_none());
+    assert!(disk
+        .workflow_call(&spec.to_string().replace("Dossiers", "<script>"))
+        .is_none());
+    let mut duplicate = spec.clone();
+    duplicate["edges"][1] = spec["edges"][0].clone();
+    assert!(disk.workflow_call(&duplicate.to_string()).is_none());
+}

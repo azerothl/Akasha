@@ -85,3 +85,20 @@ Sur une amorce vide reconnue, le générateur local peut isoler les règles de c
 Ce chemin vise une collection de noms uniques et de quantités entières avec plafond cumulé et prix par entrée. Il ne valide pas les applications à plusieurs tables, les comptes utilisateurs ou les workflows complexes. Pour une réparation, les deux parties fixes du fichier doivent correspondre à la version embarquée. Un changement extérieur au bloc de règles désactive ce remplacement ciblé. Le contrôle de version avant écriture et les tests sur copie restent actifs.
 
 Utiliser les plans `festival`, `lithographies` et `tissage` dans `scripts/acceptance`. Soumettre uniquement le champ `brief` depuis la création de projet. Vérifier séparément le nombre de demandes au modèle, les candidats rejetés, le résultat de la revue et la recette indépendante après redémarrage. Pour tester une réparation, utiliser une copie isolée, rendre les règles incohérentes et comparer les parties fixes avant et après. Conserver les originaux.
+
+### Dossiers privés avec historique et transitions
+
+Le modèle de projet Node.js et SQLite dispose d’un parcours spécialisé pour les demandes en français avec inscription locale, premier compte responsable, membres et quantité entière. Décrire le rôle de chaque transition et les alternatives. Le modèle local produit le titre, la référence, l’unité, les bornes, l’état initial et les transitions. Les mêmes fonctions HTTP et SQLite servent tous les projets de cette famille. Les dossiers ont un propriétaire et un numéro de version. Chaque changement accepté ajoute un événement dans la même transaction. Les dossiers privés sont accessibles via la session. Le catalogue public de compatibilité reste vide.
+
+Ces exemples sont conçus pour une machine locale de confiance. Inscrire immédiatement le premier responsable sur une base neuve. L’inscription est ouverte et le premier compte n’exige aucune invitation. Les mots de passe utilisent scrypt avec un sel aléatoire par compte. Les sessions restent en mémoire, expirent après une heure et sont perdues au redémarrage. Le serveur écoute en HTTP sur 127.0.0.1. Ne pas publier sur le réseau. Les cookies sont nommés par port pour éviter les collisions de noms. Les ports ne constituent pas une frontière de sécurité entre services sur un même hôte. Il n’y a ni limitation de fréquence, ni récupération de mot de passe, ni provisionnement de rôles personnalisés.
+
+Tester à partir des plans `scripts/acceptance/workflow-1.json`, `workflow-2.json` et `workflow-3.json`. Déposer uniquement le texte de `brief` dans le formulaire de création. Le contrat de génération prend en charge deux rôles et deux à douze transitions. Le test indépendant attend un parcours principal suivi d’une branche alternative en dernière position dans le plan. Les transitions du projet peuvent être rendues dans un ordre différent.
+
+```powershell
+node scripts/audit-studio-workflow.mjs PROJET scripts/acceptance/workflow-1.json capture.png
+node scripts/audit-studio-delivery.mjs PROJET scripts/acceptance/workflow-1.json DOSSIER_NEUF
+```
+
+Le premier test utilise trois sessions et une copie du serveur, compare les actions au plan, contrôle les refus, le journal et le redémarrage. Le second contrôle aussi la preuve de revue liée à la révision avant export. Les bases des essais et les comptes créés restent hors des livraisons.
+
+Le reviewer compare les transitions sans tenir compte de leur ordre dans le JSON. Pour une demande structurée, employer des phrases de la forme « Référence : libellé. Valeur : unité de 1 à 20. Parcours : créé puis soumis par le membre puis validé par le responsable. Alternative : soumis vers refusé par le responsable. » La sonde reconstruit ces règles depuis la demande initiale et les compare à la configuration réellement chargée. En dehors de cette forme, le reviewer extrait le parcours sans voir celui du serveur. L’accord sur les transitions ne remplace ni les contrôles d’exécution, ni le verdict explicite lié au fichier lu.
