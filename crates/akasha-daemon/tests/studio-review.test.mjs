@@ -1,0 +1,67 @@
+// Optional pure-function checks: node --test tests/studio-review.test.mjs (Node 22.13+).
+// Use only the bundled, static sources. No project, model or browser is needed.
+import { strict as assert } from "node:assert";
+import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
+import { test } from "node:test";
+
+const source = name => readFileSync(new URL("../src/api_studio/" + name, import.meta.url), "utf8");
+const probe = source("review_probe.tsx");
+const start = probe.indexOf("const fold =");
+const end = probe.indexOf("function exercise()");
+assert.ok(start > 0 && end > start, "Cannot locate the independent probe helpers");
+const moduleSource = [
+  source("review_math.ts"),
+  "export { calculate };",
+  "export function scenario(spec: string) {",
+  probe.slice(start, end),
+  "return { compare, requirements }; }",
+].join("\n");
+const { calculate, scenario } = await import(
+  "data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(moduleSource)).toString("base64")
+);
+
+function plan() {
+  return {
+    add: "Ajouter", remove: "Supprimer", row: ["a+b", "abs(a-b)"], totals: ["sum(a+b)"],
+    valid: [[1, 1], [3, 5], [8, 8]], invalid: [[5, 5]], sort: "", order: "", action: "", effect: "",
+  };
+}
+test("an interval is not a field and cannot turn an interior point into a refusal", () => {
+  for (const range of ["de 1 à 8", "entre 1 et 8"]) {
+    const p = plan();
+    scenario("Formulaire Nom, X et Y entiers " + range + ", bouton Ajouter.").requirements(p)();
+    assert.ok(!p.invalid.some(row => row.every(x => Number.isInteger(x) && x >= 1 && x <= 8)));
+    for (const col of [0, 1]) {
+      for (const value of [0, 9]) assert.ok(p.invalid.some(row => row[col] === value));
+    }
+  }
+});
+test("only an unambiguous output named by the sort clause resolves to a formula", () => {
+  const normalize = (label, fields) => {
+    const p = { ...plan(), sort: label, order: "desc" };
+    scenario("Liste par total décroissant avec " + fields + " et bouton Supprimer.").requirements(p)();
+    return p.sort;
+  };
+  assert.equal(normalize("total", "total, différence"), "a+b");
+  assert.equal(normalize("total", "total, total"), "total");
+  assert.equal(normalize("autre", "total, autre"), "autre");
+  assert.equal(normalize("b-a", "total, différence"), "b-a");
+});
+test("formula operands cannot satisfy a missing output", () => {
+  const { compare } = scenario("");
+  const formula = "floor(min(a/3,b/2,c))";
+  const label = "Formule " + formula + " : ";
+  assert.throws(() => compare(label + "4", [3], "ligne", [formula]), /attendu 3/);
+  compare(label + "3", [3], "ligne", [formula]);
+  assert.throws(() => compare("Résultat 3", [3, 3], "ligne", ["a", "b"]), /attendu 3/);
+});
+test("row expressions, independent aggregates and malformed calculations", () => {
+  const rows = [[3, 8, 5, 0], [1, 10, 4, 1]];
+  assert.equal(calculate("highest(a+b+c-min(a,b,c))", rows), 14);
+  assert.equal(calculate("sum(max(a,b,c)-min(a,b,c))", rows), 14);
+  assert.equal(calculate("sum(x*b)", rows), 10);
+  for (const s of ["sum(sum(a))", "0/0", "constructor()", "sum(f)", "a", "1 +", "max(1)"]) {
+    assert.throws(() => calculate(s, rows), /Invalid formula/);
+  }
+});
