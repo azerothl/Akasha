@@ -287,6 +287,7 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                     [
                         "Montants par ligne ",
                         "Aucun montant par ligne ",
+                        "Orion et Vega affichent uniquement ",
                         "Cumul ",
                         "Capacité négative ",
                         "POST /items ",

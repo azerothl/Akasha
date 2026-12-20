@@ -44,12 +44,23 @@ async function checkLimit(rows){
 }
 async function checkPrices(rows){
  if(!options.rowPrices||rows.length!==2)return;
- const lines=await page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i}).evaluateAll(bs=>bs.map(b=>
+ let lines=await page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i}).evaluateAll(bs=>bs.map(b=>
   (b.closest('li,tr,article')||b.parentElement)?.innerText||''));
+ if(lines.length===1){
+  const visible=(await page.locator('body').innerText()).split(/\n/);
+  lines=visible.filter(line=>rows.some(r=>line.includes(r.name)));
+ }
  if(lines.length!==rows.length||!rows.every(r=>lines.filter(t=>t.includes(r.name)).length===1))return;
  const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ // A labelled discount is not a displayed net price. Require each line
+ // to contain only the name, raw quantity and explicitly labelled discount.
+ if(options.discount && lines.every(t=>rows.some(r=>r.qty!=null&&t.includes(r.name)&&
+   /^[\s:()=,-]*\d+(?:[.,]\d+)?\s*€\s*(?:remise|réduction)[\s)]*$/i.test(t.replace(r.name,'').replace(String(r.qty),''))))){
+  result.errors.push('Orion et Vega affichent uniquement la quantité et la remise. Ajouter le montant final par ligne en conservant la remise.');
+  return;
+ }
  if(lines.every(t=>!/[€]|euros?/i.test(t)&&rows.some(r=>t.replace(r.name,'').replace(String(r.qty),'').match(/^\D*$/)))&&cents(body).length===1){
   result.errors.push('Aucun montant par ligne pour Orion et Vega. Seul le montant global est affiché.');
   return;
@@ -67,8 +78,10 @@ async function exercise(){
  const fields=page.locator('input:visible');
  const count=await fields.count();
  const deleteId=count===3 && await fields.nth(2).evaluate(el=>
-  ['number','text'].includes(el.type) && (el.name==='id'||/^(delete|remove)[-_]?id$/i.test(el.id)) &&
-  el.form && !!el.form.querySelector('button') && /\bsuppr(?:imer)?\b/i.test(el.form.innerText));
+  ['number','text'].includes(el.type) && (el.name==='id'||/^(delete|remove|del)[-_]?id$/i.test(el.id)) &&
+  ((el.form && !!el.form.querySelector('button') && /\bsuppr(?:imer)?\b/i.test(el.form.innerText)) ||
+   (el.nextElementSibling?.matches('button') && /\bsuppr(?:imer)?\b/i.test(el.nextElementSibling.innerText)
+    && /\bid\b/i.test(el.placeholder))));
  if(count!==2&&!deleteId){result.unsupported='Formulaire non reconnu';return}
  const name=fields.nth(0),num=fields.nth(1);
  if(await num.getAttribute('type')!=='number'){result.unsupported='Champ numérique non identifié';return}
