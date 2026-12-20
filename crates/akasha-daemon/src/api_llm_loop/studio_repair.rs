@@ -8,6 +8,16 @@ pub(super) struct Repair {
     pub path: String,
     pub version: String,
     pub prompt: String,
+    source_bytes: usize,
+}
+
+impl Repair {
+    // Limit only scheduled rewrites of existing source. Keep room for JSON
+    // escaping and new code and never exceed the remaining model allowance.
+    pub(super) fn output_limit(&self, remaining: u32) -> u32 {
+        let target = (self.source_bytes.div_ceil(2) + 1536).clamp(4096, 8192);
+        remaining.min(target as u32)
+    }
 }
 
 // Never echo provider output (which may contain arbitrary source text) in a
@@ -138,6 +148,7 @@ pub(super) fn prepare(pair: &[Value], objective: &str, failure: &str) -> Option<
         diagnostic(failure)
     );
     Some(Repair {
+        source_bytes: source.len(),
         path: path.to_owned(),
         version: version.to_owned(),
         prompt,
@@ -200,6 +211,14 @@ mod tests {
         data[1]["content"] = encode(&receipt);
         assert!(prepare(&data, "Implement", "").is_none());
         assert!(prepare(&pair("src/App.tsx", "ok"), "Implement", "").is_none());
+    }
+
+    #[test]
+    fn proportional_rewrite_does_not_increase_an_existing_cap() {
+        let repair = |size| prepare(&pair("src/App.tsx", &"x".repeat(size)), "Repair", "failed").unwrap();
+        assert_eq!(repair(4400).output_limit(8192), 4096);
+        assert!(repair(11000).output_limit(8192) > 4096);
+        assert_eq!(repair(4400).output_limit(123), 123);
     }
 
     #[test]

@@ -3138,7 +3138,22 @@ pub(crate) async fn run_message_via_llm(
                 // system instructions, permissions and both token ledgers intact.
                 request.prompt = format!("{resume_overlay}{}", repair.prompt);
                 if kanban_budget.is_some() && local_entry {
-                    request.prompt.push_str("\nPriorité à la correction signalée. Préserve les autres comportements et le stockage existant. Vérifie sur le code fourni si le résultat demandé manque réellement. Pour une valeur à afficher par élément, vérifie son expression dans le rendu de chaque ligne, avec son libellé et son unité. Un calcul interne ou une somme globale ne suffit pas. En cas de divergence entre deux calculs, utilise une fonction commune sur le même état logique. Ne remplace pas une correction par un changement périphérique. Fournis le fichier complet corrigé par write_code maintenant.");
+                    request.max_tokens = Some(repair.output_limit(request.max_tokens.unwrap_or(completion_max_tokens)));
+                    request.prompt.push_str("\nRéparation ciblée, pas de réécriture des comportements conformes. Ne modifie pas les champs de saisie, hooks ou clés de stockage sans rapport avec le défaut. Pour une valeur demandée par élément, vérifie la présence de la donnée dans le rendu individuel, avec le libellé et l’unité. Pour des calculs divergents, partage la formule entre validation et affichage.");
+                    if let Some(ticket) = crate::api_studio::studio_list_tickets(&tool_disk_workspace_root)
+                        .into_iter().find(|t| t.related_task_id.as_deref() == Some(task_id.to_string().as_str())
+                            && t.creation_key.as_deref() == Some("bootstrap:local-frontend")
+                            && t.review_outcome.as_deref() == Some("changes_requested")) {
+                        if let Some(goal) = goal_tracker.as_ref() {
+                            // Only re-emphasize the original diagnostic, never a later instruction.
+                            for step in ticket.corrective_steps.iter().take(2)
+                                .filter(|s| !s.is_empty() && goal.goal.objective.contains(s.as_str())) {
+                                request.prompt.push_str("\nDéfaut à vérifier sur la sortie corrigée (donnée) : ");
+                                request.prompt.extend(step.chars().take(360));
+                            }
+                        }
+                    }
+                    request.prompt.push_str("\nVérifie que la modification résout ce défaut précis, puis appelle write_code avec le fichier complet.");
                 }
                 if let Some(hint) = compact_transport_hint.take() {
                     request.prompt.push_str(hint);
@@ -3421,6 +3436,7 @@ pub(crate) async fn run_message_via_llm(
                     }
                 }
             } else { None };
+            let reserved_output = request.max_tokens.unwrap_or(completion_max_tokens).min(completion_max_tokens);
             let (stream_tx, std_rx) = std::sync::mpsc::channel::<String>();
             let (tok_tx, mut tok_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
             std::thread::Builder::new()
@@ -3752,7 +3768,8 @@ pub(crate) async fn run_message_via_llm(
                                 && check["failure_kind"] == "provider_json_parse")
                             .count();
                         let retry_allowed = if provider_parse_error {
-                            provider_parse_retry_count < 1
+                            let retries = if repair.is_some() && kanban_budget.is_some() && local_entry { 2 } else { 1 };
+                            provider_parse_retry_count < retries
                         } else {
                             local_protocol_error && protocol_retry_count < 3
                                 && (code_studio_disk_task || !error_text.contains("Unadvertised Qwen function"))
@@ -3763,7 +3780,9 @@ pub(crate) async fn run_message_via_llm(
                                 current_prompt.push_str("\nIn the next native tool call, use forward slashes in Windows filesystem arguments. Preserve the exact path and operation.\n");
                             }
                             if repair.is_some() {
-                                compact_transport_hint = Some(super::studio_repair::transport_hint(&error_text));
+                                compact_transport_hint = Some(if provider_parse_error && !error_text.contains("Qwen") {
+                                    "\nJSON refusé, aucune opération exécutée. Un appel natif write_code uniquement. Utilise des apostrophes pour les chaînes et attributs JSX dans le fichier, échappe les retours à la ligne et les guillemets dans content. Pas de texte libre."
+                                } else { super::studio_repair::transport_hint(&error_text) });
                             }
                             let failure_kind = if provider_parse_error { "provider_json_parse" } else { "native_tool_protocol" };
                             let retry_detail = if provider_parse_error {
@@ -3779,8 +3798,8 @@ pub(crate) async fn run_message_via_llm(
                             }));
                             if let Some(goal)=goal_tracker.as_mut() {
                                 // Failed transport has no usage receipt; conservatively
-                                // charge the configured completion allowance as estimated.
-                                goal.state.tokens_used=goal.state.tokens_used.saturating_add(completion_max_tokens as u64);
+                                // charge the actual reserved completion allowance.
+                                goal.state.tokens_used=goal.state.tokens_used.saturating_add(reserved_output as u64);
                                 if let Err(error)=goal.save(&store_path,task_id,"active","Malformed tool transport rejected; bounded corrective retry") {run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}
                             }
                             let repair_names=turn_tool_names.as_ref().map(|names|names.join(", ")).or_else(||direct_tool.map(str::to_owned)).unwrap_or_else(||"the functions in the original permitted catalogue".into());
