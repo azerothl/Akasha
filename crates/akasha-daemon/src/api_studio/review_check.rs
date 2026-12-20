@@ -17,6 +17,52 @@ const CHECK: &str = "studio_review_check";
 const ACTOR: &str = "studio_acceptance";
 const ATTEMPT: &str = "studio_review_attempt";
 const MAX_CALLS: usize = 4;
+pub(crate) fn foundation_revision(root: &Path, id: &str) -> Option<String> {
+    let t = studio_get_ticket(root, id)?;
+    let parent = t.parent_ticket_id.as_deref()?;
+    if t.status != "review"
+        || t.review_agent != "studio_reviewer"
+        || t.assigned_agent != "studio_scaffold"
+        || t.requested_by != "system_initial_backlog"
+        || t.creation_key.as_deref() != Some(format!("initial:{parent}:foundation").as_str())
+        || !root.join("STUDIO_SCAFFOLD.md").is_file()
+        || !runner::stock_foundation(root)
+    {
+        return None;
+    }
+    functional::fingerprint(root, &contract(&t)).ok()
+}
+
+pub(crate) async fn check_foundation(root: &Path, id: &str, revision: &str) -> Result<(), String> {
+    if foundation_revision(root, id).as_deref() != Some(revision) {
+        return Err("Sources ou critères modifiés. Revue du socle interrompue.".into());
+    }
+    runner::foundation_build(root, id).await
+}
+
+pub(crate) fn foundation_decision(
+    root: &Path,
+    id: &str,
+    revision: &str,
+    answer: &str,
+) -> Result<String, String> {
+    if foundation_revision(root, id).as_deref() != Some(revision) {
+        return Err("Sources ou critères modifiés. Revue du socle interrompue.".into());
+    }
+    let result = verdict(answer)?;
+    let passed = result["approved"] == true;
+    let note = if passed {
+        &result["evidence"]
+    } else {
+        &result["defect"]
+    };
+    let steps = if passed { json!([]) } else { json!([note]) };
+    Ok(envelope(
+        json!({"ticket_id":id,"outcome":if passed{"approved"}else{"changes_requested"},
+        "review_notes":format!("package.json examiné. npm run build réussi. {}",note.as_str().unwrap_or_default()),
+        "corrective_steps":steps}),
+    ))
+}
 fn contract(t: &StudioTicket) -> String {
     let mut h = Sha256::new();
     h.update(PROMPT);
@@ -647,9 +693,11 @@ mod tests {
     }
     #[test]
     fn interval_conjunction_does_not_add_a_phantom_field() {
-        let hints = |range| constraints(&format!(
-            "Formulaire Nom, Largeur et Hauteur en entiers {range}, bouton Ajouter."
-        ));
+        let hints = |range| {
+            constraints(&format!(
+                "Formulaire Nom, Largeur et Hauteur en entiers {range}, bouton Ajouter."
+            ))
+        };
         let expected = hints("de -4 à 10");
         assert!(expected.contains("Exactly 2 numeric inputs"));
         assert_eq!(hints("entre -4 et 10"), expected);

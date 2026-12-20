@@ -2416,6 +2416,9 @@ pub(crate) async fn run_message_via_llm(
         .map(|t| serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
             "criteria":t.acceptance_criteria,"author_report":t.evidence.summary}).to_string());
     let mut phase_review = super::studio_turn::phase::Review::default();
+    let phase_foundation = phase_ticket.as_ref().and(scheduled_review.as_deref())
+        .and_then(|id| crate::api_studio::review_check::foundation_revision(&tool_disk_workspace_root,id));
+    let mut foundation_checked=false;
     // Only the local bootstrap owns a known implementation entry point.
     // A project-wide or verification-only request must keep its normal scope.
     let local_entry = code_studio_disk_task && goal_tracker.as_ref().is_some_and(|goal| {
@@ -3151,14 +3154,37 @@ pub(crate) async fn run_message_via_llm(
                 tools: native_tools,
             };
             let mut scheduled_source = false;
+            let mut foundation_verdict = None;
+            let phase_manifest = phase_context.is_some() && phase_foundation.is_some() && !scheduled_review_reads.contains("package.json")
+                && turn_tool_names.as_ref().is_some_and(|tools|tools.iter().any(|t|t=="read_file"))
+                && round < max_tool_rounds;
             if let Some(ticket) = phase_context {
-                let Some(prompt) = phase_review.prompt(ticket) else {
+                let prompt = if phase_manifest {
+                    Some(String::new())
+                } else if let Some((revision,id)) = phase_foundation.as_deref().zip(scheduled_review.as_deref()) {
+                    if !foundation_checked {
+                        if let Err(error)=crate::api_studio::review_check::check_foundation(&tool_disk_workspace_root,id,revision).await {
+                            run_outcome.termination=TerminationReason::VerificationFailed;
+                            reply_text=error;
+                            break 'tool_rounds;
+                        }
+                        foundation_checked=true;
+                    }
+                    foundation_verdict=Some((revision,id));
+                    phase_review.foundation_prompt(ticket)
+                } else { phase_review.prompt(ticket) };
+                let Some(prompt) = prompt else {
                     run_outcome.termination=TerminationReason::VerificationFailed;
                     reply_text="Revue de phase non concluante dans la limite de vérification. Aucune approbation.".into();
                     break 'tool_rounds;
                 };
                 request.prompt = prompt;
                 request.system_prompt = Some(super::studio_turn::phase::SYSTEM.to_owned());
+                if foundation_verdict.is_some() {
+                    request.system_prompt=Some("Read-only verification of the supplied evidence. Return one line beginning PASS| or FAIL|. Never output a tool call.".into());
+                    request.tools=None;
+                    request.require_tool=false;
+                }
                 request.conversation = None;
                 request.thinking_level = Some("off".into());
                 request.temperature = Some(0.0);
@@ -3365,7 +3391,9 @@ pub(crate) async fn run_message_via_llm(
                 && round < max_tool_rounds && tools_executor_snapshot.is_some()
                 && turn_tool_names.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "read_file"))
                 && scheduled_review_reads.insert("src/App.tsx")).then_some("src/App.tsx");
-            let scheduled_read = recovery_call.or_else(|| review_read.or(entry_path).map(|path| {
+            let manifest_path=(phase_manifest && literal_file_call.is_none() && recovery_call.is_none()
+                && scheduled_review_reads.insert("package.json")).then_some("package.json");
+            let scheduled_read = recovery_call.or_else(|| review_read.or(entry_path).or(manifest_path).map(|path| {
                 ("read_file".to_string(), vec![path.to_string(), "--full".to_string()])
             })).or_else(|| {
                 if scope_unchanged && literal_file_call.is_none() && round < max_tool_rounds {
@@ -3893,7 +3921,12 @@ pub(crate) async fn run_message_via_llm(
             response
             };
 
-            let response = if scheduled_source {
+            let response = if let Some((revision,id))=foundation_verdict {
+                match crate::api_studio::review_check::foundation_decision(&tool_disk_workspace_root,id,revision,&response) {
+                    Ok(call)=>call,
+                    Err(_)=>continue 'tool_rounds,
+                }
+            } else if scheduled_source {
                 match repair.as_ref().and_then(|r| r.source_call(&response)) {
                     Some(call) => call,
                     None if !run_outcome.checks.iter().any(|c|c["kind"]=="studio_source_retry") => {

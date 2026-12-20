@@ -15,13 +15,14 @@ const SUITE: &str = concat!(
 type Check = Result<Option<String>, String>;
 
 fn settings(root: &Path) -> Result<(u64, bool), String> {
+    settings_for(root, "src/test/studio-startup.test.tsx")
+}
+fn settings_for(root: &Path, marker: &str) -> Result<(u64, bool), String> {
     let base = root.canonicalize().map_err(|e| e.to_string())?;
     for path in [
         base.join("package.json"),
         base.join("src").join("App.tsx"),
-        base.join("src")
-            .join("test")
-            .join("studio-startup.test.tsx"),
+        base.join(marker),
     ] {
         if !path.is_file() || path.canonicalize().map_err(|e| e.to_string())? != path {
             return Err("Fichiers du projet Studio absents ou liés".into());
@@ -52,6 +53,84 @@ fn settings(root: &Path) -> Result<(u64, bool), String> {
         Some(v) => v.as_bool().ok_or("Mode conteneur Studio invalide")?,
     };
     Ok((studio_project_verify_timeout_sec(root), container))
+}
+
+// Only recheck the stock, locked frontend foundation, before product tests
+// exist. Never turn a ticket string into a command or accept alternate hooks.
+pub(super) fn stock_foundation(root: &Path) -> bool {
+    let Ok(base) = root.canonicalize() else {
+        return false;
+    };
+    let files = [
+        (
+            "package.json",
+            include_str!("../studio_templates/vite-react-ts/package.json"),
+        ),
+        (
+            "package-lock.json",
+            include_str!("../studio_templates/vite-react-ts/package-lock.json"),
+        ),
+        (
+            "tsconfig.json",
+            include_str!("../studio_templates/vite-react-ts/tsconfig.json"),
+        ),
+        (
+            "index.html",
+            include_str!("../studio_templates/vite-react-ts/index.html"),
+        ),
+        (
+            "src/main.tsx",
+            include_str!("../studio_templates/vite-react-ts/main.tsx"),
+        ),
+        (
+            "src/App.tsx",
+            include_str!("../studio_templates/vite-react-ts/App.tsx"),
+        ),
+        (
+            "vitest.config.ts",
+            include_str!("../studio_templates/vite-react-ts/vitest.config.ts"),
+        ),
+        (
+            "src/test/setup.ts",
+            include_str!("../studio_templates/vite-react-ts/setup.ts"),
+        ),
+    ];
+    files.iter().all(|(name, original)| {
+        let path = base.join(name);
+        path.canonicalize().is_ok_and(|p| p == path)
+            && path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 2 * original.len() as u64)
+            && fs::read_to_string(path)
+                .is_ok_and(|s| s.replace("\r\n", "\n") == original.replace("\r\n", "\n"))
+    }) && fs::read_dir(&base).is_ok_and(|entries| {
+        entries.into_iter().all(|e| {
+            e.is_ok_and(|e| {
+                let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                !(n.starts_with("vite.config.")
+                    || n.starts_with("postcss.config.")
+                    || n == ".npmrc")
+            })
+        })
+    })
+}
+
+pub(super) async fn foundation_build(root: &Path, id: &str) -> Result<(), String> {
+    let _permit = studio_ops_semaphore()
+        .acquire()
+        .await
+        .map_err(|e| e.to_string())?;
+    let (timeout, container) = settings_for(root, "STUDIO_SCAFFOLD.md")?;
+    let argv = ["npm", "run", "build"].map(str::to_string);
+    if !stock_foundation(root) || !argv_looks_safe(&argv) {
+        return Err("Le socle a changé avant vérification.".into());
+    }
+    let (status, _, _) =
+        functional::run_for_ticket(root, &argv, timeout, container, Some(id)).await?;
+    if status != Some(0) {
+        return Err("Compilation du socle non vérifiée. Aucune approbation.".into());
+    }
+    Ok(())
 }
 
 async fn execute(
@@ -256,6 +335,37 @@ mod tests {
 #[cfg(test)]
 mod regression {
     use super::*;
+
+    #[test]
+    fn foundation_build_cannot_use_an_altered_manifest_or_extra_vite_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src/test")).unwrap();
+        let template =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/studio_templates/vite-react-ts");
+        for file in [
+            "package.json",
+            "package-lock.json",
+            "index.html",
+            "tsconfig.json",
+            "vitest.config.ts",
+            "src/main.tsx",
+            "src/App.tsx",
+            "src/test/setup.ts",
+        ] {
+            fs::copy(
+                template.join(Path::new(file).file_name().unwrap()),
+                root.join(file),
+            )
+            .unwrap();
+        }
+        assert!(stock_foundation(root));
+        fs::write(root.join("vite.config.mts"), "export default {}").unwrap();
+        assert!(!stock_foundation(root));
+        fs::remove_file(root.join("vite.config.mts")).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+        assert!(!stock_foundation(root));
+    }
     use serde_json::json;
     #[test]
     fn settings_exclude_script_hooks_skip_and_unknown_container_mode() {
