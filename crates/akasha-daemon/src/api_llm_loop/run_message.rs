@@ -4145,7 +4145,10 @@ pub(crate) async fn run_message_via_llm(
                         if targeted_patch {
                             insert_task_tracking_event(&store_path,task_id,"studio_patch_prepared",serde_json::json!({"round":round,"bytes":response.len()}));
                         }
-                        if server_entry && (kanban_budget.is_some() || targeted_patch) {
+                        // Preserve a runnable baseline even when a patch falls back to a full rewrite.
+                        let browser_baseline = run_outcome.checks.iter()
+                            .any(|check| check["kind"] == "studio_browser_preflight");
+                        if server_entry && (kanban_budget.is_some() || targeted_patch || browser_baseline) {
                             let r=repair.as_ref().expect("source call from repair");
                             let brief=goal_tracker.as_ref().map(|g|g.goal.objective.as_str()).unwrap_or_default();
                             match crate::api_studio::server_probe::compare(&tool_disk_workspace_root,&r.version,&call,brief).await {
