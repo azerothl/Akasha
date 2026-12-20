@@ -1,0 +1,122 @@
+{
+  "brief": "Atelier de tissage. Chaque client demande de 1 à 18 écharpes entières (qty). Chaque commande consomme 5 mètres fixes plus 2 mètres par écharpe et 1 mètre supplémentaire par lot de 3 écharpes commencé. Afficher les mètres par ligne. Facturer 3 euros par mètre consommé plus 4 euros par commande. Capacité totale de 67 mètres. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 19
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 10
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b10\\b",
+        "Aurore[^\\n]*\\b91\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b91\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*38\\s*mètre",
+        "Aurore[^\\n]*\\b29\\s*mètre"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 14
+      },
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b118\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b209\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*mètre",
+        "Rive[^\\n]*\\b38\\s*mètre"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b118\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b209\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*mètre",
+        "Rive[^\\n]*\\b38\\s*mètre"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b118\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b118\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*29\\s*mètre",
+        "Rive[^\\n]*\\b38\\s*mètre"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b118\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b118\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*29\\s*mètre",
+        "Rive[^\\n]*\\b38\\s*mètre"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 10
+      },
+      "expect": [
+        "Retour[^\\n]*\\b10\\b",
+        "Retour[^\\n]*\\b91\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b209\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*mètre",
+        "Retour[^\\n]*\\b29\\s*mètre"
+      ]
+    }
+  ]
+}

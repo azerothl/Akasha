@@ -121,6 +121,15 @@ async function checkPrices(rows){
   lines=visible.filter(line=>rows.some(r=>line.includes(r.name)));
  }
  if(lines.length!==rows.length||!rows.every(r=>lines.filter(t=>t.includes(r.name)).length===1))return;
+ if(options.collection&&options.extra){
+  const key=options.extra.toLowerCase().replace(/s$/,'');
+  const label=new RegExp('\\d\\s+'+key+'s?(?!\\p{L})','iu');
+  if(lines.some(t=>!label.test(t))){
+   result.errors.push('Mesure par ligne absente : '+options.extra+'. Dans rules(qty), renvoyer details avec la clé exacte "'+options.extra+'" et sa valeur numérique calculée par entrée.');
+   return;
+  }
+  result.checks.push('rowMetric');
+ }
  const cents=t=>[...t.matchAll(/(?:€\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);

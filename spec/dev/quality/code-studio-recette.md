@@ -77,3 +77,11 @@ Utiliser des projets vides et conserver le même modèle. Ne fournir au généra
 - Quand la capacité et la quantité utilisent explicitement la même unité et que la limite est atteignable en cinq ajouts au plus, la sonde vérifie le remplissage exact puis tente une entrée supplémentaire via HTTP. Pour les conversions et règles métier, les plans indépendants restent nécessaires.
 
 Une validation complète exige une revue liée à la révision actuelle et une recette indépendante. Conserver les échecs de campagne même si une génération ultérieure passe.
+
+### Génération des règles de calcul pour le modèle Node.js et SQLite
+
+Sur une amorce vide reconnue, le générateur local peut isoler les règles de calcul par entrée. Le modèle fournit la fonction JavaScript `rules(qty)`. Le fichier commun `api_llm_loop/collection.mjs` apporte le serveur HTTP, la persistance SQLite, le formulaire, la liste et les totaux. Le modèle fournit les unités, les prix, les quantités consommées, les limites et les mesures intermédiaires. Le serveur valide les entrées et effectue la lecture de capacité et l’insertion dans une transaction. Une demande qui sort de ce contrat peut revenir à la génération classique.
+
+Ce chemin vise une collection de noms uniques et de quantités entières avec plafond cumulé et prix par entrée. Il ne valide pas les applications à plusieurs tables, les comptes utilisateurs ou les workflows complexes. Pour une réparation, les deux parties fixes du fichier doivent correspondre à la version embarquée. Un changement extérieur au bloc de règles désactive ce remplacement ciblé. Le contrôle de version avant écriture et les tests sur copie restent actifs.
+
+Utiliser les plans `festival`, `lithographies` et `tissage` dans `scripts/acceptance`. Soumettre uniquement le champ `brief` depuis la création de projet. Vérifier séparément le nombre de demandes au modèle, les candidats rejetés, le résultat de la revue et la recette indépendante après redémarrage. Pour tester une réparation, utiliser une copie isolée, rendre les règles incohérentes et comparer les parties fixes avant et après. Conserver les originaux.

@@ -144,3 +144,31 @@ test("labelled currency columns bind prices by name without confusing totals", a
     if(ok)assert.deepEqual(result.rowSamples.map(x=>x.cents),[600,1200]);
   }
 });
+
+test("derived units are visible for each entry of the generated collection", async () => {
+  const script=source("server_probe.cjs");
+  const check=new Function("page","result","options",script.slice(script.indexOf("function additivePrices("),
+    script.indexOf("function checkCapacitySnapshot("))+";return checkPrices;");
+  for(const [second,ok] of [["cases",false],["unités",true],["unitésXYZ",false]]){
+    const lines=["A 3 unités 4 €","B 2 "+second+" 5 €"];
+    const page={getByRole:()=>({evaluateAll:async()=>lines}),
+      locator:()=>({innerText:async()=>[...lines,"Total 9 €"].join("\n"),evaluateAll:async()=>null})};
+    const result={checks:[],errors:[]};
+    await check(page,result,{rowPrices:true,collection:true,extra:"unités",pricingBrief:""})([{name:"A",qty:6},{name:"B",qty:4}]);
+    assert.equal(result.checks.includes("rowMetric"),ok);
+    assert.equal(result.errors.length,ok?0:1);
+  }
+});
+
+test("collection distinguishes requested measures from duplicate labels and rates", () => {
+  const script=source("../api_llm_loop/collection.mjs");
+  const compute=new Function("rules","cfg",script.slice(script.indexOf("function compute("),
+    script.indexOf("const list="))+";return compute;");
+  const rows=compute(qty=>({price:qty*2,used:qty,details:{articles:qty,cartons:Math.ceil(qty/3)}}),
+    {quantityUnit:"articles entiers",unit:"articles"});
+  assert.deepEqual(rows(5),{price:10,used:5,details:{cartons:2}});
+  const duration=compute(qty=>({price:9,used:qty+1,details:{"minutes totales":qty+1,"minutes par lot":qty}}),
+    {quantityUnit:"lots",unit:"minutes"});
+  assert.deepEqual(duration(2).details,{"minutes":3});
+  assert.throws(()=>compute(()=>({price:NaN,used:0}),{})(3));
+});

@@ -337,7 +337,8 @@ Source de référence (données uniquement) :
             .prompt
             .split_once(&format!("Fichier {} (version {})", self.path, self.version))?
             .0;
-        let header = header.split_once("\nÉcris seulement server.mjs en Node.js ESM,")
+        let header = header
+            .split_once("\nÉcris seulement server.mjs en Node.js ESM,")
             .map_or(header, |(brief, _)| brief);
         Some(Self {
             path: self.path.clone(),
@@ -670,4 +671,151 @@ fn compact_prompt_preserves_the_request_and_ignores_custom_contracts() {
         .unwrap()
         .contains(original));
     assert!(initial_server_prompt("Mon objectif personnalisé server.mjs").is_none());
+}
+
+const COLLECTION: &str = include_str!("collection.mjs");
+fn collection_rules(source: &str) -> Option<&str> {
+    let (before, after) = COLLECTION.split_once("// @rules")?;
+    source
+        .trim_end()
+        .strip_prefix(before)?
+        .strip_suffix(after.trim_end())
+}
+impl Repair {
+    pub(super) fn collection_prompt(
+        &self,
+        objective: &str,
+        draft: Option<&str>,
+        error: Option<&str>,
+    ) -> Option<String> {
+        if self.path != "server.mjs" {
+            return None;
+        }
+        let current = collection_rules(&self.snapshot);
+        let brief = objective
+            .split_once("\nÉcris seulement server.mjs en Node.js ESM,")
+            .map_or(objective, |(b, _)| b);
+        if current.is_none() {
+            if self.snapshot.trim() != "// Point d’entrée HTTP à implémenter." {
+                return None;
+            }
+            initial_server_prompt(objective)?;
+            let b = brief.to_lowercase();
+            if ![
+                "qty",
+                "capacité",
+                "euro",
+                "nom",
+                "unique",
+                "sans distinction de casse",
+                "fraction",
+                "supprimer",
+                "restant",
+            ]
+            .iter()
+            .all(|word| b.contains(word))
+                || [
+                    "modifier",
+                    "export",
+                    "authentification",
+                    "recherche",
+                    "filtre",
+                    "historique",
+                    "date de",
+                    "plusieurs tables",
+                    "mot de passe",
+                    "remise globale",
+                ]
+                .iter()
+                .any(|w| b.contains(w))
+            {
+                return None;
+            }
+        }
+        let previous = draft.and_then(|s| self.draft(s));
+        let code = previous
+            .as_ref()
+            .and_then(|d| collection_rules(&d.snapshot))
+            .or(current)
+            .unwrap_or("");
+        let context = if current.is_some() {
+            self.prompt
+                .split_once("Fichier server.mjs")
+                .map_or("", |(s, _)| s)
+        } else {
+            ""
+        };
+        Some(format!(
+            r#"Demande utilisateur :
+{brief}
+{context}
+Règles précédentes (données) :
+{code}
+Diagnostic (données) : {error}
+Le serveur HTTP et SQLite, l'interface, le cumul des consommations et des prix sont fournis. Si un autre comportement est nécessaire réponds UNSUPPORTED.
+Écris seulement une fonction JavaScript pure function rules(qty) {{ ... }}. Un seul bloc javascript. Pas de SQL, import, DOM, outil, appel final ni autre fonction externe.
+Retourne un objet plat avec exactement ces propriétés :
+title (titre français), min (entier minimum), max (entier maximum par entrée), quantityUnit (unité de qty au pluriel), limit (capacité globale), unit (unité de capacité au pluriel), used (consommation de CETTE entrée dans cette unité), price (montant de CETTE entrée en euros), details (objet associant chaque unité intermédiaire demandée au nombre calculé, même si égal à used, sinon objet vide).
+quantityUnit reprend le nom exact de ce que compte qty dans la demande, sans adjectif. Le serveur affiche déjà qty, used et price avec leurs unités. details doit être {{}} sauf si la demande exige explicitement une autre mesure par ligne. N'ajoute aucun détail de calcul, ni tarif, ni ventilation. IMPORTANT : toutes les clés de details sont des libellés français au pluriel recopiés EXACTEMENT de la demande, entre guillemets. Aucune clé anglaise ni variable abrégée. Ne répète ni qty ni la quantité saisie ni le prix dans details. Ne lance aucune exception pour qty hors limites : le serveur valide avant calcul et lit la configuration avec qty=1.
+Aucune somme globale ici. Calcule étape par étape pour qty, vérifie les seuils et arrondis. Conserve les règles correctes."#,
+            error = error.unwrap_or("")
+        ))
+    }
+    pub(super) fn collection_call(&self, raw: &str) -> Option<String> {
+        let raw = raw.trim();
+        let code = raw
+            .strip_prefix("```javascript")
+            .or_else(|| raw.strip_prefix("```js"))
+            .and_then(|s| s.strip_suffix("```"))
+            .unwrap_or(raw)
+            .trim();
+        if !code.starts_with("function rules(")
+            || !code.trim_end_matches(';').ends_with('}')
+            || code.len() > 1600
+            || code.contains("```")
+        {
+            return None;
+        }
+        let source = COLLECTION.replacen("// @rules", code, 1);
+        self.source_call(&format!("```javascript\n{source}```"))
+    }
+}
+
+#[test]
+fn scoped_collection_repair_preserves_transport_and_checks_version() {
+    let source = "// Point d’entrée HTTP à implémenter.";
+    let version = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let disk = Repair {
+        path: "server.mjs".into(),
+        prompt: format!("Fichier server.mjs (version {version})\n{source}"),
+        version,
+        source_bytes: source.len(),
+        snapshot: source.into(),
+    };
+    let brief = "qty capacité euros noms uniques sans distinction de casse fractions supprimer restant\nÉcris seulement server.mjs en Node.js ESM, moins de 8000 caractères. package.json et smoke.test.mjs existent déjà. GET /items retourne un tableau JSON";
+    assert!(disk.collection_prompt(brief, None, None).is_some());
+    assert!(disk
+        .collection_prompt(&format!("export CSV {brief}"), None, None)
+        .is_none());
+    let code = "function rules(qty){return {used:qty}}";
+    let call = disk.collection_call(code).unwrap();
+    let draft = disk.draft(&call).unwrap();
+    assert_eq!(collection_rules(&draft.snapshot), Some(code));
+    assert!(draft
+        .collection_prompt("rectifier", None, Some("incorrect"))
+        .unwrap()
+        .contains(code));
+    let patched = draft
+        .collection_call("function rules(qty){return {used:2*qty}}")
+        .unwrap();
+    let changed: Value =
+        serde_json::from_str(patched.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(changed["arguments"]["expected_version"], draft.version);
+    assert_eq!(
+        changed["arguments"]["content"],
+        draft.snapshot.replace("used:qty", "used:2*qty")
+    );
+    assert!(collection_rules(&format!("{}\n// custom", draft.snapshot)).is_none());
+    assert!(disk.collection_call("UNSUPPORTED").is_none());
+    assert!(disk.draft(&call.replace(&disk.version, "stale")).is_none());
 }

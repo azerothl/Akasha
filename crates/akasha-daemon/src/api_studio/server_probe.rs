@@ -35,7 +35,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
         regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]").unwrap();
     let limit = capacity.captures(&s);
     let metric =
-        regex::Regex::new(r"afficher (?:aussi )?les ([\p{L}]{3,30}) par [\p{L}]+").unwrap();
+        regex::Regex::new(r"afficher (?:aussi )?(?:les |le nombre de )([\p{L}]{3,30}) par [\p{L}]+").unwrap();
     // Only infer a missing derived measure when the original input has a
     // different explicit unit, and the task also requires a price per row.
     let input_unit = regex::Regex::new(r"\d+ ([\p{L}]+) (?:entiers|entières) \(qty\)").unwrap();
@@ -59,6 +59,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let options = json!({
         "strictRange":bounds.as_ref().is_some_and(|b|s[b.get(0).unwrap().end()..].split(['.', '\n']).next().is_some_and(|suffix|suffix.contains("(qty)"))),
         "extra":extra,
+        "collection":source.contains("const cfg=rules(1);") && source.contains("function rules("),
         "pricingBrief":s,
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "explicitRemainingUnit": s.contains("dans son unité") || s.contains("avec son unité"),
