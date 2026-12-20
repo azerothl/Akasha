@@ -54,6 +54,13 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ if(options.rowDiscount&&amounts.every(v=>v.length===1)&&
+    lines.every(t=>!/(?:remise|réduction|rabais|%)/i.test(t)&&rows.some(r=>r.qty!=null&&t.includes(r.name)&&
+     !/\d/.test(t.replace(r.name,'').replace(String(r.qty),'').replace(/€\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*€/,'') )))&&
+    /(?:remise|réduction)\s*[:=]?\s*€?\s*[1-9]/i.test(body)){
+  result.errors.push('Orion et Vega affichent uniquement la quantité et le montant. Afficher aussi la remise par ligne, actuellement visible seulement dans le total.');
+  return;
+ }
  // A labelled discount is not a displayed net price. Require each line
  // to contain only the name, raw quantity and explicitly labelled discount.
  if(options.discount && lines.every(t=>rows.some(r=>r.qty!=null&&t.includes(r.name)&&
@@ -144,7 +151,15 @@ async function exercise(){
  if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
  const remove=async row=>{
   if(deleteId)await fields.nth(2).fill(String(row.id));
-  await buttons.first().click();await wait(300);
+  const previous=await api();
+  await buttons.first().click();
+  // Wait for both the committed server deletion and the follow-up render.
+  for(let n=0;n<12;n++){
+   await wait(150);
+   const current=await api();
+   const removed=previous.find(x=>!current.some(y=>y.id===x.id));
+   if(removed&&!(await page.locator('body').innerText()).includes(removed.name))break;
+  }
  };
  await remove(rows[0]);
  const after=await api();const last=await view();
