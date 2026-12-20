@@ -47,6 +47,18 @@ function requirements(p:Plan) {
     p.valid=p.valid.map(row=>row.map(n=>Math.ceil(n)));
     for(let i=0;i<size;i++)p.invalid.push(p.valid[0].map((x,j)=>i===j?x+0.5:x));
   }
+  // A shared inclusive interval defines both positive and negative
+  // examples. Discard invented refusals strictly inside that interval.
+  const ranges=Array.from(form.matchAll(/\b(?:de|entre)\s+(-?\d+)\s+(?:a|et)\s+(-?\d+)\b/g));
+  if(integers && ranges.length===1 && !/superieur|inferieur|depass|somme|cumule/.test(briefText.split("refuse ")[1]?.split(".")[0]||"")){
+    const lo=Number(ranges[0][1]),hi=Number(ranges[0][2]);
+    if(Number.isSafeInteger(lo-1) && Number.isSafeInteger(hi+1) && hi>lo){
+      p.valid=p.valid.map(row=>row.map(n=>Math.max(lo,Math.min(hi,n))));
+      p.invalid=p.invalid.filter(r=>r.some(n=>!Number.isInteger(n) || n<lo || n>hi));
+      for(let i=0;i<size;i++)for(const invalid of [lo-1,hi+1])
+        p.invalid.push(p.valid[0].map((n,j)=>i===j?invalid:n));
+    }
+  }
   // With no stated ceiling or relation, an arbitrary positive integral
   // example has no basis as a refusal test.
   const bounded=/\d+\s*(?:a|et|to|-)\s*\d+|superieur|inferieur|depass|maximum|limite|au moins|entre|egal a|at most|less than/.test(briefText);
@@ -171,7 +183,11 @@ function exercise() {
   // Collect distinct violations before exercising positive inputs. Re-mount
   // a clean application after any accidental insertion.
   const violations:string[]=[];
+  const attempted=new Set<string>();
   for(const row of p.invalid){
+    const sample=JSON.stringify(row);
+    if(attempted.has(sample))continue;
+    attempted.add(sample);
     try{add("Refus",row,false)}
     catch(e){
       if(!(e instanceof Error) || !e.message.startsWith("Saisie à refuser"))throw e;
