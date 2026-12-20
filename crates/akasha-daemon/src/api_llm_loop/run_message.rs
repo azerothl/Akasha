@@ -2407,7 +2407,20 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
         .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
         .map(|t| super::studio_turn::Review::for_ticket(&t.description));
+    // Only the local bootstrap owns a known implementation entry point.
+    // A project-wide or verification-only request must keep its normal scope.
+    let local_entry = code_studio_disk_task && goal_tracker.as_ref().is_some_and(|goal| {
+        let intent = goal.goal.objective.to_lowercase();
+        let implementation = clean_message.contains("Première opération write_code path=src/App.tsx expected_version=")
+            || ["répare ", "corrige ", "repair ", "fix "].iter().any(|v| intent.trim_start().starts_with(v));
+        implementation && crate::api_studio::studio_list_tickets(&tool_disk_workspace_root)
+            .iter().any(|ticket| ticket.creation_key.as_deref() == Some("bootstrap:local-frontend")
+                && ticket.related_task_id.as_deref() == Some(task_id.to_string().as_str())
+                && !ticket.description.trim().is_empty()
+                && goal.goal.objective.contains(ticket.description.trim()))
+    });
     let mut last_prompt_tokens = 0u64;
+    let mut compact_transport_hint: Option<&'static str> = None;
     let mut scheduled_review_reads = std::collections::HashSet::new();
     let retry_review = |prompt: &mut String, outcome: &mut crate::task_outcome::RunOutcome| {
         let Some(id) = scheduled_review.as_ref() else { return false };
@@ -2957,6 +2970,27 @@ pub(crate) async fn run_message_via_llm(
                 && run_outcome.failed_tool_calls == 0 && !literal_only && compiler_repair.is_none()
                 && clean_message.contains("Première opération write_code path=src/App.tsx expected_version=")
                 && clean_message.contains("Application en préparation");
+            let entry_read = local_entry && execution_worker && scope_unchanged
+                && active_repository_rules.is_empty() && !literal_only && guarded_stage.is_none()
+                && compiler_repair.is_none() && foundation_boundary.is_none()
+                && run_outcome.successful_tool_calls == 0 && run_outcome.failed_tool_calls == 0;
+            // Reconstruct from the durable receipt on every attempt, including
+            // checkpoint recovery. Never compact a changed or literal task.
+            let repair = goal_tracker.as_ref().filter(|_| {
+                execution_worker && scope_unchanged && active_repository_rules.is_empty()
+                    && !literal_only && !initial_write && compiler_repair.is_none()
+                    && build_repair.is_none() && foundation_boundary.is_none()
+                    && !inspection_focus && guarded_stage.is_none()
+                    && conversation.len() >= 2
+            }).and_then(|goal| {
+                let failure = match run_outcome.checks.iter().rev().find(|c| c["kind"] == "acceptance") {
+                    Some(check) if check["status"] == "failed" => check["detail"].as_str()?,
+                    None if local_entry && run_outcome.successful_tool_calls == 1 => "",
+                    _ => return None,
+                };
+                let pair = serde_json::to_value(&conversation[conversation.len()-2..]).ok()?;
+                super::studio_repair::prepare(pair.as_array()?, &goal.goal.objective, failure)
+            });
             if let Some(review) = local_review.as_ref() {
                 if let Some(path) = review.next() {
                     current_prompt.push_str(&format!("\nRevue indépendante : lis maintenant {path} avec read_file full=true. Pas de verdict avant lecture des deux fichiers."));
@@ -2978,7 +3012,9 @@ pub(crate) async fn run_message_via_llm(
                         crate::studio_capabilities::select_native_names(names,
                             run_outcome.checks.iter().rev().find(|check|check["kind"]=="native_catalogue_discovery").and_then(|check|check["tool"].as_str()))
                     };
-                    if initial_write && names.iter().any(|n| n == "write_code") {
+                    if entry_read && names.iter().any(|n| n == "read_file") {
+                        names.retain(|n| n == "read_file");
+                    } else if initial_write && names.iter().any(|n| n == "write_code") {
                         names.retain(|n| n == "write_code");
                     }
                     if local_review.as_ref().and_then(|r| r.next()).is_some() && names.iter().any(|n| n == "read_file") {
@@ -3000,6 +3036,9 @@ pub(crate) async fn run_message_via_llm(
                     if let Some(repair) = compiler_repair.as_ref() { names.retain(|name|repair.names().contains(&name.as_str())); }
                     if foundation_boundary.is_some() {names.retain(|name|name==if foundation_ready {"studio_update_ticket"}else{"run_command"});}
                     if inspection_focus {names.retain(|name|crate::studio_tool_contract::is_file_mutation(name)||matches!(name.as_str(),"run_command"|"run_terminal"));}
+                    if repair.is_some() && names.iter().any(|name| name == "write_code") {
+                        names.retain(|name| name == "write_code");
+                    }
 
                     if literal_only {
                         names.retain(|name|matches!(name.as_str(),"read_file"|"write_file"|"write_code"));
@@ -3030,9 +3069,10 @@ pub(crate) async fn run_message_via_llm(
                 }
             }
             let mut turn_tool_names: Option<Vec<String>> = native_tools.as_ref().and_then(|tools|tools.first()?.pointer("/function/parameters/properties/tool/enum")?.as_array().map(|names|names.iter().filter_map(|name|name.as_str().map(str::to_owned)).collect()));
+            let repair = repair.filter(|_| turn_tool_names.as_ref().is_some_and(|n| n.len() == 1 && n[0] == "write_code"));
             // Workflow tools use the text protocol. Include their effective
             // announced names for ordinary turns, without widening literal-only turns.
-            if !literal_only && !studio_initial_kanban_planning && build_missing_target.is_none() && compiler_repair.is_none() && foundation_boundary.is_none() && !inspection_focus {
+            if repair.is_none() && !literal_only && !studio_initial_kanban_planning && build_missing_target.is_none() && compiler_repair.is_none() && foundation_boundary.is_none() && !inspection_focus {
                 if let (Some(names),Some(exec))=(turn_tool_names.as_mut(),tools_executor_snapshot.as_ref()) {
                     names.extend(crate::studio_capabilities::catalogue(&exec.policy,&assigned_agent).into_iter().filter(|row|row.announced && !crate::studio_tool_contract::supports_typed(&row.name)).map(|row|row.name));
                 }
@@ -3085,6 +3125,27 @@ pub(crate) async fn run_message_via_llm(
                 thinking_level: completion_thinking_level.clone(),
                 tools: native_tools,
             };
+            if let Some(repair) = &repair {
+                // Compact the wire request only. Keep the durable conversation,
+                // system instructions, permissions and both token ledgers intact.
+                request.prompt = format!("{resume_overlay}{}", repair.prompt);
+                if let Some(hint) = compact_transport_hint.take() {
+                    request.prompt.push_str(hint);
+                }
+                request.conversation = None;
+                request.require_tool = true;
+                if let Some(tool) = request.tools.as_mut().and_then(|tools| tools.first_mut()) {
+                    tool["function"]["description"] = serde_json::json!("File already read and versioned. Use write_code now with path and complete content. Omit expected_version to use this task's checked snapshot.");
+                    tool["function"]["parameters"]["oneOf"][0]["properties"]["arguments"]["properties"]["path"]["enum"] = serde_json::json!([repair.path]);
+                }
+                let event = if run_outcome.checks.iter().any(|c| c["kind"] == "acceptance" && c["status"] == "failed") {
+                    "studio_compact_repair"
+                } else {
+                    "studio_compact_implementation"
+                };
+                insert_task_tracking_event(&store_path, task_id, event,
+                    serde_json::json!({"round":round+1,"path":repair.path,"version":repair.version,"prompt_bytes":request.prompt.len()}));
+            }
             let file_json_prompt = file_json_task.as_ref()
                 .filter(|_| scope_unchanged)
                 .and_then(|task| task.prompt(scoped_json_request.unwrap_or(clean_message)));
@@ -3199,7 +3260,11 @@ pub(crate) async fn run_message_via_llm(
                     && turn_tool_names.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "read_file"))
                     && scheduled_review_reads.insert(*path)
             });
-            let scheduled_read = recovery_call.or_else(|| review_read.map(|path| {
+            let entry_path = (entry_read && literal_file_call.is_none() && recovery_call.is_none()
+                && round < max_tool_rounds && tools_executor_snapshot.is_some()
+                && turn_tool_names.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "read_file"))
+                && scheduled_review_reads.insert("src/App.tsx")).then_some("src/App.tsx");
+            let scheduled_read = recovery_call.or_else(|| review_read.or(entry_path).map(|path| {
                 ("read_file".to_string(), vec![path.to_string(), "--full".to_string()])
             })).or_else(|| {
                 if scope_unchanged && literal_file_call.is_none() && round < max_tool_rounds {
@@ -3207,7 +3272,7 @@ pub(crate) async fn run_message_via_llm(
                 } else { None }
             });
             let response = if let Some((name, args)) = &scheduled_read {
-                let event = if review_read.is_some() { "studio_review_read" } else if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
+                let event = if entry_path.is_some() { "studio_entry_read" } else if review_read.is_some() { "studio_review_read" } else if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
                 insert_task_tracking_event(&store_path, task_id, event,
                     serde_json::json!({"tool": name, "round": round}));
                 format!("TOOL_JSON: {}", serde_json::json!({"schema_version":1,"tool":name,"arguments":{"argv":args}}))
@@ -3645,6 +3710,9 @@ pub(crate) async fn run_message_via_llm(
                             || guarded_stage.is_some() && protocol_retry_count == 0) && retry_allowed {
                             if provider_parse_error && !code_studio_disk_task && !durable_tool_task {
                                 current_prompt.push_str("\nIn the next native tool call, use forward slashes in Windows filesystem arguments. Preserve the exact path and operation.\n");
+                            }
+                            if repair.is_some() {
+                                compact_transport_hint = Some(super::studio_repair::transport_hint(&error_text));
                             }
                             let failure_kind = if provider_parse_error { "provider_json_parse" } else { "native_tool_protocol" };
                             let retry_detail = if provider_parse_error {
@@ -4360,6 +4428,14 @@ pub(crate) async fn run_message_via_llm(
                                     "[{actual_tool}] Non exécuté. Cette étape accepte la lecture et l'écriture de ses seuls livrables : {}.",
                                     paths.join(", ")
                                 ));
+                                continue;
+                            }
+                        }
+                        if let Some(repair) = &repair {
+                            let path = typed_call.as_ref().and_then(|c| c.envelope.arguments["path"].as_str());
+                            if effective_role_tool != "write_code" || path != Some(repair.path.as_str()) {
+                                run_outcome.failed_tool_calls += 1;
+                                tool_results.push(format!("Reprise limitée au fichier vérifié {}.", repair.path));
                                 continue;
                             }
                         }
