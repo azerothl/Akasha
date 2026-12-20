@@ -252,7 +252,7 @@ async fn dispatch_idle_projects(
         }
         let selected_ticket = ready.first();
         let selected_ticket_json = selected_ticket.map(|ticket| {
-            serde_json::json!({
+            let mut payload = serde_json::json!({
                 "id": ticket.id,
                 "title": ticket.title,
                 "initial_backlog_root": ticket.initial_backlog_root,
@@ -267,7 +267,11 @@ async fn dispatch_idle_projects(
                 "review_outcome": ticket.review_outcome,
                 "review_notes": ticket.review_notes,
                 "corrective_steps": ticket.corrective_steps,
-            })
+            });
+            if ticket_agent_for_dispatch(ticket, &tickets) == "studio_reviewer" {
+                distinguish_previous_review(ticket, &mut payload);
+            }
+            payload
         });
         let selected_agent = selected_ticket
             .map(|ticket| ticket_agent_for_dispatch(ticket, &tickets));
@@ -390,6 +394,32 @@ async fn dispatch_idle_projects(
         }
     }
     dispatched
+}
+
+/// The previous diagnosis describes an earlier revision. Keep distinct
+/// objections once, as cases to re-evaluate, not as evidence of current output.
+/// The ticket and event log remain intact.
+fn distinguish_previous_review(ticket: &StudioTicket, payload: &mut serde_json::Value) {
+    if ticket.review_outcome.as_deref() != Some("changes_requested")
+        || ticket.creation_key.as_deref() != Some("bootstrap:local-frontend")
+    {
+        return;
+    }
+    let Some(fields) = payload.as_object_mut() else { return };
+    let mut cases = Vec::new();
+    for note in ticket.corrective_steps.iter().chain(ticket.review_notes.iter()) {
+        let text = note.trim();
+        if !text.is_empty() && !cases.contains(&text) {
+            cases.push(text);
+        }
+    }
+    fields.remove("review_notes");
+    fields.remove("review_outcome");
+    fields.remove("corrective_steps");
+    fields.insert("previous_revision_only".into(), serde_json::json!({
+        "historical_cases": cases,
+        "scope": "Ancienne version avant correction. Ces observations ne décrivent pas la version actuelle. Pour chaque cas, recalcule le résultat avec la nouvelle implémentation et vérifie le rendu de la valeur. Si le défaut a disparu, ne le redemande pas."
+    }));
 }
 
 /// Scheduled corrections bypass the interactive goal API. Restore the two
@@ -1084,6 +1114,28 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn review_history_is_distinct_from_current_evidence() {
+        let mut t = ticket("review", None);
+        t.review_outcome = Some("changes_requested".into());
+        t.review_notes = Some("wrong value".into());
+        t.corrective_steps = vec!["wrong value".into(), "missing field".into()];
+        let mut payload = serde_json::json!({
+            "review_outcome":t.review_outcome, "corrective_steps":t.corrective_steps,
+            "review_notes":t.review_notes, "description":t.description
+        });
+        let initial = payload.clone();
+        distinguish_previous_review(&t, &mut payload);
+        assert_eq!(initial, payload);
+        t.creation_key = Some("bootstrap:local-frontend".into());
+        distinguish_previous_review(&t, &mut payload);
+        assert_eq!(payload["description"], initial["description"]);
+        assert!(payload.get("review_notes").is_none());
+        assert_eq!(payload["previous_revision_only"]["historical_cases"],
+            serde_json::json!(["wrong value", "missing field"]));
+        assert_eq!(t.review_notes.as_deref(), Some("wrong value"));
     }
 
     #[test]
