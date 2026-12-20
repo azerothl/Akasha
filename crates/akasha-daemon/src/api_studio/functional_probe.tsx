@@ -166,6 +166,12 @@ function scenario() {
     add("Sigma",1,0);
     remount();
     const totals=summary("Sigma","Delta");
+    // The total number of units and the price are separate outputs. Look only
+    // at the requested line, never at the remaining capacity or grand total.
+    const lineRequest=request.match(/(?:liste|affiche) chaque [^.]*? avec ([^.]*?)(?:bouton|supprimer|\.)/)?.[1] || "";
+    if(/\beffectif\b|\bnombre (?:de |d['’])|\b(?:quantite totale|total des unites)\b/.test(lineRequest)) {
+      contains(text(line("Delta")),2+3,"Somme des deux quantités attendue par ligne (2 + 3)");
+    }
     if(tariffs.length===2) {
       const [x,y]=tariffs;
       contains(text(line("Delta")),2*x+3*y,"Montant de la ligne");
