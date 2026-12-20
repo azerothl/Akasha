@@ -46,6 +46,32 @@ async function checkLimit(rows){
  if(Number.isSafeInteger(sum)&&sum>options.limit)
   result.errors.push('Cumul '+counts.join(' + ')+' = '+sum+' '+options.unit+' affiché pour '+rows.map(r=>r.name).join(', ')+', capacité '+options.limit+'. Vérifier la somme des consommations individuelles avant insertion et dans le rendu.');
 }
+// Verify explicit sums of two per-unit rates. Only use quantities whose
+// units are unambiguous. Never infer a rate or a conversion from examples.
+function additivePrices(brief,rows,lines,amounts){
+ if(!brief||rows.length!==2||amounts.some(a=>a.length!==1))return;
+ const qty=brief.match(/\d+\s+(\p{L}+)\s+(?:entiers|entières)\s*\(qty\)/u);
+ const rates=[...brief.matchAll(/(?:^|[.!?]\s+)(?:facturer|tarif\s*:|prix\s*:)\s+(\d{1,5})\s*(?:euros?|€)\s+par\s+(\p{L}+)\s+(?:plus|\+)\s+(\d{1,5})\s*(?:euros?|€)\s+par\s+(\p{L}+)\s*(?=[.!?]|$)/gu)];
+ if(!qty||rates.length!==1||/remise|réduction|supplément|majoration|hors taxe|gratuit|rabais|minimum de facturation/.test(brief))return;
+ const singular=t=>t.replace(/s$/,'');
+ const [,a,u,b,v]=rates[0];
+ const terms=[[+a,singular(u)],[+b,singular(v)]];
+ const count=singular(qty[1]);
+ if(terms.filter(t=>t[1]===count).length!==1)return;
+ const other=terms.find(t=>t[1]!==count)[1];
+ if(other.length<3)return;
+ const tests=[];
+ for(const row of rows){
+   const i=lines.findIndex(t=>t.includes(row.name));
+   if(i<0||!Number.isSafeInteger(row.qty)||row.qty<0||row.qty>1000000)return;
+   const numbers=[...lines[i].toLowerCase().matchAll(new RegExp('(?:^|[^\\p{L}])'+other+'s?\\s*[:=]\\s*(\\d{1,6})(?![\\d.,])','gu'))];
+   if(numbers.length!==1)return;
+   const pieces=terms.map(([rate,unit])=>({rate,unit,n:unit===count?row.qty:Number(numbers[0][1])}));
+   const expected=pieces.reduce((sum,t)=>sum+t.rate*t.n,0);
+   tests.push({name:row.name,formula:pieces.map(t=>t.n+' '+t.unit+' × '+t.rate).join(' + '),expected,actual:amounts[i][0]/100});
+ }
+ return tests;
+}
 async function checkPrices(rows){
  if(!(options.rowPrices||options.lineAmount)||rows.length!==2)return;
  result.lineEvidence=false;
@@ -59,6 +85,13 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ const pricing=additivePrices(options.pricingBrief,rows,lines,amounts);
+ if(pricing){
+   result.priceEvidence=pricing;
+   const bad=pricing.filter(t=>t.actual!==t.expected);
+   if(!bad.length)result.checks.push('unitPrices');
+   for(const t of bad)result.errors.push(t.name+' : '+t.formula+' = '+t.expected+' €, affiché '+t.actual+' €. Chaque tarif multiplie uniquement la quantité de son unité. Additionner les montants individuels pour le total.');
+ }
  if(options.extra&&options.rowPrices&&amounts.every(v=>v.length===1)&&
     rows.every(r=>Number.isInteger(r.qty)&&lines.some(t=>{
       if(!t.includes(r.name)||t.toLowerCase().includes(options.extra.replace(/s$/,'')))return false;

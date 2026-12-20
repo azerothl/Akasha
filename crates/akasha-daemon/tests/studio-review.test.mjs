@@ -99,3 +99,19 @@ test("remaining capacity must be visible outside item rows", async () => {
   assert.deepEqual(ok.checks, ["remaining"]);
   assert.deepEqual(ok.errors, []);
 });
+
+test("two additive rates use their respective counts regardless of row order", () => {
+  const script=source("server_probe.cjs");
+  const check=new Function(script.slice(script.indexOf("function additivePrices("),
+    script.indexOf("async function checkPrices("))+";return additivePrices;")();
+  const brief="de 1 à 16 modules entiers (qty). facturer 7 euros par boîte plus 2 euros par module.";
+  const rows=[{name:"A",qty:6},{name:"B",qty:3}];
+  const lines=["B boîtes : 1","A boîtes : 2"];
+  const amounts=[[1300],[2600]];
+  const evidence=check(brief,rows,lines,amounts);
+  assert.deepEqual(evidence.map(x=>[x.expected,x.actual]),[[26,26],[13,13]]);
+  assert.equal(check(brief,rows,lines,[[1300],[3800]])[0].expected,26);
+  assert.equal(check(brief+" remise spéciale",rows,lines,amounts),undefined);
+  assert.equal(check(brief,rows,["B","A"],amounts),undefined);
+  assert.equal(check(brief.replace("par module","par pièce"),rows,lines,amounts),undefined);
+});

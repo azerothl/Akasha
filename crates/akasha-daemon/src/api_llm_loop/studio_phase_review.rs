@@ -270,7 +270,10 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         } else {
             "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. The boundary sequence starts from empty. Entries in passedChecks succeeded. Never treat them as failures. After deletion use only kept records, not the previous total. Check the NUMBER of records is not replaced by a SUM. Check availability not just usage. Recompute its results separately. No verdict. Use under 160 words.".to_string()
         };
-        let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{instruction}\n{}",self.feedback);
+        let pricing = if observed.get("priceEvidence").is_some() {
+            "The supplied priceEvidence independently multiplies each explicit rate by its own unit count. Verify counts separately. Do not multiply a per-item charge again by the number of groups. Reuse the same row amounts after deletion."
+        } else {""};
+        let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{pricing}\n{instruction}\n{}",self.feedback);
         self.requirement = description;
         (request.len() <= 20000).then_some(request)
     }

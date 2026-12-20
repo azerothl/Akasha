@@ -59,6 +59,7 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let options = json!({
         "strictRange":bounds.as_ref().is_some_and(|b|s[b.get(0).unwrap().end()..].split(['.', '\n']).next().is_some_and(|suffix|suffix.contains("(qty)"))),
         "extra":extra,
+        "pricingBrief":s,
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "explicitRemainingUnit": s.contains("dans son unité") || s.contains("avec son unité"),
         "unit":limit.as_ref().map(|v|v[2].to_owned()),
