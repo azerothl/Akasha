@@ -34,7 +34,30 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let capacity =
         regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]").unwrap();
     let limit = capacity.captures(&s);
+    let metric =
+        regex::Regex::new(r"afficher (?:aussi )?les ([\p{L}]{3,30}) par [\p{L}]+").unwrap();
+    // Only infer a missing derived measure when the original input has a
+    // different explicit unit, and the task also requires a price per row.
+    let input_unit = regex::Regex::new(r"\d+ ([\p{L}]+) (?:entiers|entières) \(qty\)").unwrap();
+    let extra = metric.captures(&s).and_then(|m| {
+        let unit = input_unit.captures(&s)?;
+        (m[1] != unit[1]
+            && ![
+                "prix",
+                "montants",
+                "coûts",
+                "tarifs",
+                "quantités",
+                "noms",
+                "données",
+                "résultats",
+                "commandes",
+            ]
+            .contains(&&m[1]))
+        .then(|| m[1].to_owned())
+    });
     let options = json!({
+        "extra":extra,
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "unit":limit.as_ref().map(|v|v[2].to_owned()),
         "min":bounds.as_ref().and_then(|v|v[1].parse::<u32>().ok()),

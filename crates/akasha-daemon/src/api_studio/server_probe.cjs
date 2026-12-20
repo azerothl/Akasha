@@ -55,6 +55,16 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ if(options.extra&&options.rowPrices&&amounts.every(v=>v.length===1)&&
+    rows.every(r=>Number.isInteger(r.qty)&&lines.some(t=>{
+      if(!t.includes(r.name)||t.toLowerCase().includes(options.extra.replace(/s$/,'')))return false;
+      const left=t.replace(r.name,'').replace(/€\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*(?:€|euros?\b)/i,'');
+      const numbers=left.match(/\d+(?:[.,]\d+)?/g)||[];
+      return numbers.length===1&&Number(numbers[0])===r.qty;
+    }))){
+   result.errors.push('Mesure par ligne absente : '+options.extra+'. Orion et Vega ne montrent chacun que la quantité saisie et le prix. Afficher aussi la valeur calculée demandée.');
+   return;
+ }
  // Bare amounts are meaningful only in an explicitly labelled table column.
  const tableAmounts=await page.locator('table:visible').evaluateAll((tables,names)=>{
   for(const table of tables){
@@ -145,7 +155,11 @@ function checkCapacitySnapshot(stage,before,after){
 async function exercise(){
  if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
  const initial=await api();
- await page.goto(base);
+ const initialPage=await page.goto(base);
+ if(initialPage?.headers()['content-type']?.startsWith('text/plain')&&/<(?:html|form)\b/i.test(await page.locator('body').innerText())){
+  result.errors.push('Page HTML servie en text/plain. Répondre avec Content-Type text/html; charset=utf-8 sur GET / afin que le navigateur affiche le formulaire.');
+  return;
+ }
  const fields=page.locator('input:visible');
  const count=await fields.count();
  const deleteId=count===3 && await fields.nth(2).evaluate(el=>

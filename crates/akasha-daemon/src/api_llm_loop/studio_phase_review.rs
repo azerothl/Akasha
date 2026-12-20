@@ -292,6 +292,8 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                         "Capacité négative ",
                         "Capacité restante incohérente ",
                         "Capacité restante demandée ",
+                        "Page HTML servie en text/plain",
+                        "Mesure par ligne absente ",
                         "Total monétaire absent ",
                         "POST /items ",
                         "Erreur navigateur : ",
