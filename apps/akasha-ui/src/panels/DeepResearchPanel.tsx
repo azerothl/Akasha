@@ -9,6 +9,7 @@ import {
   downloadResearchReportHtml,
   exportResearchReportPdf,
   openResearchReportWindow,
+  researchQualityNote,
   type ResearchReportDocument,
   type ResearchReportMeta,
 } from "../researchReportExport";
@@ -44,7 +45,9 @@ export type ResearchRun = {
   evolvingReport?: string;
   reportMarkdown?: string;
   reportMeta?: ReportMeta;
+  excerpts?: { url: string; text: string }[];
   searchDegraded?: boolean;
+  diagnostics?: Record<string, number>;
   error?: string;
   pendingPermission?: RemoteConsent & { scope: string };
 };
@@ -71,7 +74,9 @@ type ServerRun = {
   evolving_report: string;
   report_markdown?: string | null;
   report_meta?: ReportMeta | null;
+  findings?: { url: string; evidence?: string }[];
   search_degraded: boolean;
+  diagnostics?: Record<string, number>;
   error?: string | null;
   pending_permission?: (RemoteConsent & { scope: string }) | null;
   finished_at?: string | null;
@@ -150,21 +155,65 @@ function serverToRun(server: ServerRun, existing?: ResearchRun): ResearchRun {
     evolvingReport: server.evolving_report || undefined,
     reportMarkdown: server.report_markdown ?? undefined,
     reportMeta: server.report_meta ?? undefined,
+    // Keep a bounded preview of source text, never an unfinished model draft.
+    excerpts: status === "error" ? server.findings?.flatMap(({url, evidence}) => {
+      if (!evidence?.trim() || url.length > 2048) return [];
+      try {
+        const page = new URL(url);
+        if (!["http:", "https:"].includes(page.protocol) || page.username || page.password) return [];
+      } catch { return []; }
+      return [{url, text: evidence.length > 900 ? evidence.slice(0, 900) + "…" : evidence}];
+    }).slice(0, 8) : undefined,
     searchDegraded: server.search_degraded,
+    diagnostics: server.diagnostics,
     error: server.error ?? undefined,
     pendingPermission: server.pending_permission ?? undefined,
   };
 }
 
-function formatDaemonError(message: string, locale: "fr" | "en"): string {
+function formatDaemonError(message: string, locale: "fr" | "en", run?: ResearchRun): string {
   const en = locale === "en";
   const lower = message.toLowerCase();
-  if (lower.includes("research_report_generation_failed")) return en
-    ? "The final report could not be written from its sources. Retry with a shorter topic or check the model settings."
-    : "Le rapport final n’a pas pu être rédigé à partir des sources. Réessayez avec un sujet plus court ou vérifiez les paramètres du modèle.";
-  if (lower.includes("research_no_evidence")) return en
-    ? "No usable sources were found. Try a more specific topic, or check web access in Settings before retrying."
-    : "Aucune source exploitable n’a été trouvée. Précisez le sujet ou vérifiez l’accès au Web dans Paramètres, puis réessayez.";
+  const d = run?.diagnostics;
+  const retained = d?.retained ?? run?.reportMeta?.sources?.length ?? 0;
+  const empty = lower.includes("research_no_evidence");
+  if (lower.includes("research_timeout") && retained > 0) return en
+    ? `The research deadline expired before the report was ready. Sources retained: ${retained}.`
+    : `Le délai de recherche a expiré avant la fin du rapport. Sources retenues : ${retained}.`;
+  if (lower.includes("research_report_generation_failed") || (empty && retained > 0)) {
+    const count = retained ? (en ? ` Sources retained: ${retained}.` : ` Sources retenues : ${retained}.`) : "";
+    return (en ? "The final report could not be written from its sources."
+      : "Le rapport final n’a pas pu être rédigé à partir des sources.") + count
+      + (en ? " Retry with a narrower topic or check the model settings."
+        : " Ciblez une question plus précise ou vérifiez les paramètres du modèle.");
+  }
+  if (empty) {
+    const details = [en ? "No usable sources were found." : "Aucune source exploitable n’a été retenue."];
+    if (run?.searchDegraded) details.push(en ? "Web search was unavailable." : "La recherche Web était indisponible.");
+    if (d) {
+      details.push(en
+        ? `Queries: ${d.queries ?? 0}. Results: ${d.hits ?? 0}. Pages attempted: ${d.attempts ?? 0}.`
+        : `Requêtes : ${d.queries ?? 0}. Résultats : ${d.hits ?? 0}. Tentatives de lecture : ${d.attempts ?? 0}.`);
+      for (const [key, fr, english] of [
+        ["search_failed", "Requêtes en échec", "Failed queries"],
+        ["access_denied", "Accès refusés", "Access denied"],
+        ["fetch_failed", "Pages inaccessibles", "Unreachable pages"],
+        ["unreadable", "Pages illisibles ou trop courtes", "Unreadable or short pages"],
+        ["irrelevant", "Résumés insuffisants ou hors sujet", "Insufficient or unrelated summaries"],
+        ["extraction_failed", "Échecs d’analyse par le modèle", "Model extraction failures"],
+        ["unverified", "Pages sans extrait vérifiable", "Pages without verifiable excerpts"],
+      ]) {
+        if (d[key]) details.push(en ? `${english}: ${d[key]}.` : `${fr} : ${d[key]}.`);
+      }
+    }
+    if (d?.extraction_failed) details.push(en ? "Check the extraction model settings." : "Vérifiez la configuration du modèle d’analyse.");
+    else if (run?.searchDegraded || d?.search_failed || d?.access_denied)
+      details.push(en ? "Check web permissions in Settings." : "Vérifiez les autorisations Web dans Paramètres.");
+    else if (d?.attempts) details.push(en ? "Try a direct link to a public page containing the answer."
+      : "Ajoutez un lien direct vers une page publique qui traite de la question.");
+    else details.push(en ? "Try fewer keywords or add a direct link." : "Essayez moins de mots-clés ou ajoutez un lien direct.");
+    return details.join(" ");
+  }
   if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("time out")) {
     return en
       ? "Request timed out — use an external LLM in llm_router.yaml for faster research."
@@ -411,7 +460,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
 
     void watchResearchRun(running.serverRunId, running)
       .catch((e) => {
-        const message = formatDaemonError(e instanceof Error ? e.message : String(e), locale);
+        const message = formatDaemonError(e instanceof Error ? e.message : String(e), locale, e instanceof ResearchPollingError ? e.run : undefined);
         setErr(message);
         upsertRun({
           ...(e instanceof ResearchPollingError ? e.run : running),
@@ -485,7 +534,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
 
       await watchResearchRun(serverRunId, current);
     } catch (e) {
-      const message = formatDaemonError(e instanceof Error ? e.message : String(e), locale);
+      const message = formatDaemonError(e instanceof Error ? e.message : String(e), locale, e instanceof ResearchPollingError ? e.run : undefined);
       setErr(message);
       current = {
         ...(e instanceof ResearchPollingError ? e.run : current),
@@ -626,7 +675,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
                   {h.status === "error" ? (en ? " · error" : " · erreur") : null}
                   {h.status === "cancelled" ? (en ? " · cancelled" : " · annulée") : null}
                   {h.status === "complete" && researchQuality(h.reportMarkdown, h.reportMeta) !== "ready"
-                    ? (en ? " · insufficient evidence" : " · sources insuffisantes") : null}
+                    ? (en ? " · check coverage" : " · couverture à vérifier") : null}
                 </span>
               </button>
               <button
@@ -754,10 +803,24 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
               ) : null}
             </div>
           </header>
-          {reportError && <p role="alert" className="research-result-notice">{formatDaemonError(reportError, locale)}</p>}
+          {reportError && <p role="alert" className="research-result-notice">{formatDaemonError(reportError, locale, selected ?? undefined)}</p>}
+          {reportError && selected?.excerpts?.length ? <section className="research-report-preview">
+            <h3>{en ? "Original excerpts" : "Extraits originaux"}</h3>
+            <p>{en ? "Up to eight pages are shown. Check each excerpt in context."
+              : "Aperçu de huit pages au maximum. Vérifiez chaque extrait dans son contexte."}</p>
+            {selected.excerpts.map(({url, text}, index) => <details key={url} open={index === 0}>
+              <summary style={{overflowWrap: "anywhere"}}>{url}</summary>
+              <blockquote style={{whiteSpace: "pre-wrap", overflowWrap: "anywhere"}}>{text}</blockquote>
+              {/^https?:\/\//i.test(url) && <a href={url} target="_blank" rel="noopener noreferrer">{en ? "Open source" : "Consulter la source"}</a>}
+            </details>)}
+          </section> : null}
           {reportReady && quality === "limited" && <div role="status" className="research-result-notice">
-            <p>{en ? "The available sources are insufficient to support all conclusions. This report needs verification."
-              : "Les sources disponibles ne suffisent pas à étayer toutes les conclusions. Ce rapport doit être vérifié."}</p>
+            <p>{selected?.reportMeta?.excerpts_only
+              ? (en ? "The draft could not be verified. Only original excerpts and their links are shown."
+                : "La synthèse n’a pas pu être vérifiée. Seuls les extraits originaux et leurs liens sont affichés.")
+              : (en ? "Check the coverage of this report." : "Vérifiez la couverture du rapport.")}</p>
+            {!selected?.reportMeta?.excerpts_only && !!selected?.reportMeta?.quality_warnings?.length &&
+              <ul>{selected.reportMeta.quality_warnings.map((note, i) => <li key={i}>{researchQualityNote(note, en)}</li>)}</ul>}
             <p>{en ? "Sources retained" : "Sources retenues"} : {selected?.reportMeta?.sources?.length ?? 0}</p>
             {selected?.reportMeta?.search_degraded && <p>{selected.reportMeta.sources.length > 0
               ? (en ? "Search providers unavailable: report based on pages read directly." : "Moteurs indisponibles : rapport fondé sur les pages lues directement.")
@@ -798,6 +861,13 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
                 .catch(() => setErr(en ? "Permission could not be saved. Retry or cancel this research." : "L’autorisation n’a pas pu être enregistrée. Réessayez ou annulez cette recherche."))
                 .finally(() => setPermissionBusy(false));
             }}>{en ? "Allow this source for this research" : "Autoriser cette source pour cette recherche"}</button>
+            <button type="button" className="btn-secondary" disabled={permissionBusy} onClick={() => {
+              setPermissionBusy(true);
+              void fetchEndpoint(`/api/research/deep/runs/${activeRun.serverRunId}/authorized-only`, { method: "POST" })
+                .then(result => { if (!result.ok) throw new Error("permission failed"); })
+                .catch(() => setErr(en ? "Could not limit this research to authorized sites." : "Impossible de limiter cette recherche aux sites autorisés."))
+                .finally(() => setPermissionBusy(false));
+            }}>{en ? "Continue with authorized sites only" : "Continuer avec les sites déjà autorisés"}</button>
           </section> : null}
           <RemoteConsentPicker fetchEndpoint={fetchEndpoint} value={remoteConsents} onChange={setRemoteConsents} disabled={loading} locale={locale} />
           <div className="research-actions">

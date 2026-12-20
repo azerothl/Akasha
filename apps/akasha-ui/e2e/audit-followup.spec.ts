@@ -83,7 +83,7 @@ for(const touch of [false,true])for(const width of [400,800,1280]){
   });
 }
 
-for(const outcome of ['ready','direct','limited','empty','error','report-error','cancelled'] as const){
+for(const outcome of ['ready','direct','limited','empty','error','retained','report-error','cancelled'] as const){
   test(`research outcome: ${outcome}`,async({page})=>{
     await fixture(page);let polls=0;
     await page.route('**/__e2e_daemon/api/research/deep/start',async route=>{
@@ -91,8 +91,8 @@ for(const outcome of ['ready','direct','limited','empty','error','report-error',
     });
     await page.route('**/__e2e_daemon/api/research/deep/runs/dr_fixture',async route=>{
       polls++;
-      const phase=polls===1?'searching':(outcome==='error'||outcome==='report-error')?'error':outcome==='cancelled'?'cancelled':'done';
-      const sources=outcome==='empty'?[]:[{title:'Rust documentation',url:'https://doc.rust-lang.org/std/collections/'}];
+      const phase=polls===1?'searching':(outcome==='error'||outcome==='retained'||outcome==='report-error')?'error':outcome==='cancelled'?'cancelled':'done';
+      const sources=outcome==='empty'||outcome==='error'?[]:[{title:'Rust documentation',url:'https://doc.rust-lang.org/std/collections/'}];
       await route.fulfill({json:{id:'dr_fixture',topic:'Rust collections',phase,round:1,max_rounds:1,
         branches:[],evolving_report:'',search_degraded:outcome==='direct',error:phase==='error'?(outcome==='report-error'?'research_report_generation_failed':'research_no_evidence'):null,
         report_markdown:phase==='done'?(outcome==='empty'?'No information could be gathered for this question.':'# Collections\n\nVec est une séquence contiguë. [Documentation Rust](https://doc.rust-lang.org/std/collections/).'):null,
@@ -106,7 +106,8 @@ for(const outcome of ['ready','direct','limited','empty','error','report-error',
       await expect(page.getByRole('region',{name:'Rapport de recherche'})).toContainText('Vec est une séquence contiguë');
       if(outcome==='limited')await expect(page.getByText(/Rapport partiel/)).toBeVisible();
       if(outcome==='direct'){await expect(page.getByText(/Rapport partiel/)).toHaveCount(0);await expect(page.getByText(/connaissances du modèle uniquement/)).toHaveCount(0);}
-    }else if(outcome==='report-error'){
+    }else if(outcome==='report-error'||outcome==='retained'){
+      await expect(page.locator('.research-result-notice[role="alert"]')).toContainText('Sources retenues : 1');
       await expect(page.locator('.research-result-notice[role="alert"]')).toContainText('Le rapport final n’a pas pu être rédigé');
       await expect(page.getByRole('button',{name:'Rouvrir le rapport'})).toHaveCount(0);
     }else if(outcome==='empty'||outcome==='error'){
@@ -235,6 +236,7 @@ for (const resume of [false,true]) {
     await page.route('**/__e2e_daemon/api/research/deep/runs/dr_diagnostics',route=>route.fulfill({json:{
       id:'dr_diagnostics',topic:'Diagnostic test',phase:'error',round:1,max_rounds:1,
       branches:[{id:'round_1',label:'Failed round',status:'error',sub_agents:[{id:'analyst_1',role:'analyst',label:'Unavailable model',status:'error'}]}],
+      diagnostics:{queries:2,hits:5,attempts:3,fetch_failed:1,unverified:2},
       evolving_report:'Intermediate diagnostic notes',search_degraded:true,error:'research_no_evidence',report_markdown:null,
     }}));
     await page.goto('/#/research');
@@ -248,7 +250,7 @@ for (const resume of [false,true]) {
       return {status:row?.status,degraded:row?.searchDegraded,notes:row?.evolvingReport,branch:row?.branches?.[0]?.status,agent:row?.branches?.[0]?.subAgents?.[0]?.status};
     })).toEqual({status:'error',degraded:true,notes:'Intermediate diagnostic notes',branch:'error',agent:'error'});
     await page.reload();
-    await expect(page.locator('.research-result-notice[role="alert"]')).toContainText('Aucune source exploitable');
+    await expect(page.locator('.research-result-notice[role="alert"]')).toContainText('Pages sans extrait vérifiable : 2');
     expect(await page.evaluate(()=>JSON.parse(localStorage.getItem('akasha_deep_research_v2')??'[]')[0]?.branches?.[0]?.subAgents?.[0]?.status)).toBe('error');
   });
 }

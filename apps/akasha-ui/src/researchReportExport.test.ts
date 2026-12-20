@@ -4,7 +4,14 @@ vi.mock("./MarkdownContent", () => ({
   renderMarkdownStaticHtml: (md: string) => `<div class="mock-md">${md}</div>`,
 }));
 
-import { buildResearchReportHtml, type ResearchReportDocument } from "./researchReportExport";
+import { buildResearchReportHtml, researchQualityNote, type ResearchReportDocument } from "./researchReportExport";
+
+it("distinguishes pages included in the synthesis from collected sources in French", () => {
+  const note = "Only 2 pages were successfully read (below the target minimum); conclusions may be incomplete.";
+  expect(researchQualityNote(note, false)).toContain("extraits de 2 pages");
+  expect(researchQualityNote(note, true)).toBe(note);
+  expect(researchQualityNote("Diagnostic", false)).toBe("Diagnostic");
+});
 
 describe("buildResearchReportHtml", () => {
   it("includes cover stats and sources when reportMeta present", async () => {

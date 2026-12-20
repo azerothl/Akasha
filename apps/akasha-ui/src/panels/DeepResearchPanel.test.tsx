@@ -15,7 +15,30 @@ beforeEach(() => {
 });
 
 describe("DeepResearchPanel", () => {
-  it("authorizes a discovered source in the same research scope without restarting", async () => {
+  it("keeps original text and source links on timeout without showing unverified summaries", async () => {
+    const fetchEndpoint = vi.fn(async (path: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (path === "/api/privacy") return {ok:true,status:200,text:'{"services":[],"search_services":[],"grants":[]}'};
+      if (path.endsWith("/start")) return body.topic
+        ? {ok:true,status:200,text:'{"run_id":"slow"}'}
+        : {ok:false,status:400,text:'{"error":"missing_topic"}'};
+      return {ok:true,status:200,text:JSON.stringify({
+        id:"slow",topic:"Rust",phase:"error",round:1,max_rounds:1,branches:[],evolving_report:"",
+        error:"research_timeout",search_degraded:false,diagnostics:{retained:1},
+        findings:[
+          {url:"https://example.org/news",evidence:"Original release announcement",summary:"Unverified draft"},
+          {url:"javascript:alert(1)",evidence:"Unsafe source"},
+        ],
+      })};
+    });
+    render(<I18nProvider><NotificationProvider><DeepResearchPanel fetchEndpoint={fetchEndpoint} locale="fr"/></NotificationProvider></I18nProvider>);
+    fireEvent.change(screen.getByRole("textbox"), {target:{value:"Rust"}});
+    fireEvent.click(screen.getByRole("button",{name:"Lancer la recherche"}));
+    expect(await screen.findByText("Original release announcement")).toBeDefined();
+    expect(screen.getByRole("link",{name:"Consulter la source"}).getAttribute("href")).toBe("https://example.org/news");
+    expect(screen.queryByText(/Unsafe source|Unverified draft/)).toBeNull();
+  });
+  it.each([true, false])("handles a discovered source without restarting (grant=%s)", async (grant) => {
     const scope="task:00000000-0000-4000-8000-000000000001";
     const started: unknown[]=[];const permissions: unknown[]=[];
     const fetchEndpoint=vi.fn(async(path:string,init?:RequestInit)=>{
@@ -32,8 +55,14 @@ describe("DeepResearchPanel", () => {
     fireEvent.change(screen.getByRole("textbox"),{target:{value:"Sujet synthétique"}});
     const start=screen.getByRole("button",{name:"Lancer la recherche"});
     await waitFor(()=>expect((start as HTMLButtonElement).disabled).toBe(false));fireEvent.click(start);
-    fireEvent.click(await screen.findByRole("button",{name:"Autoriser cette source pour cette recherche"}));
-    await waitFor(()=>expect(permissions).toEqual([{confirmed:true,scope,consents:[{recipient:"web:https://source.example",data_classes:["web_url"]}]}]));
+    if (grant) {
+      fireEvent.click(await screen.findByRole("button",{name:"Autoriser cette source pour cette recherche"}));
+      await waitFor(()=>expect(permissions).toEqual([{confirmed:true,scope,consents:[{recipient:"web:https://source.example",data_classes:["web_url"]}]}]));
+    } else {
+      fireEvent.click(await screen.findByRole("button",{name:"Continuer avec les sites déjà autorisés"}));
+      await waitFor(()=>expect(fetchEndpoint).toHaveBeenCalledWith("/api/research/deep/runs/same-research/authorized-only",{method:"POST"}));
+      expect(permissions).toEqual([]);
+    }
     expect(started).toHaveLength(1);
     expect(screen.getByRole("button",{name:"Annuler"})).toBeDefined();
   });

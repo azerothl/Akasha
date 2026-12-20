@@ -43,6 +43,21 @@ fn complexity_claim(block: &str) -> bool {
         .iter().any(|term| lower.contains(term))
 }
 
+fn function_names_supported(block: &str, evidence: &[usize], passages: &[Passage]) -> bool {
+    static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let call = CALL.get_or_init(|| regex::Regex::new(r"\b[A-Za-z_]\w*\(\)").unwrap());
+    call.find_iter(block).all(|name| evidence.iter().any(|&id| {
+        passages.get(id).is_some_and(|p| p.text.contains(name.as_str()))
+    }))
+}
+
+#[test]
+fn translated_prose_must_preserve_function_names() {
+    let passages = [Passage { text: "The locals() function".into(), url: String::new() }];
+    assert!(function_names_supported("La fonction locals()", &[0], &passages));
+    assert!(!function_names_supported("La fonction locale()", &[0], &passages));
+}
+
 pub(super) fn parse_review(text: &str, expected: &[usize], passages: usize) -> Option<Review> {
     let text = text.trim().strip_prefix("```json").unwrap_or(text.trim());
     let text = text.strip_suffix("```").unwrap_or(text).trim();
@@ -56,7 +71,7 @@ pub(super) fn parse_review(text: &str, expected: &[usize], passages: usize) -> O
     Some(review)
 }
 
-fn quote(text: &str) -> String {
+pub(super) fn quote(text: &str) -> String {
     let mut out = Vec::new();
     let mut in_table = false;
     for line in text.lines() {
@@ -76,6 +91,36 @@ fn quote(text: &str) -> String {
         in_table = table;
     }
     out.join("\n")
+}
+
+/// The repair prompt returns independent sentences. Publish only sentences
+/// accepted by the same checks as a full draft. Missing verdicts never pass.
+pub(super) fn publish_verified_facts(
+    blocks: &[&str], review: Review, passages: &[Passage], max_words: Option<usize>,
+) -> Option<(String, usize, usize)> {
+    let mut verified = Vec::new();
+    let mut remaining = max_words.unwrap_or(usize::MAX);
+    for (id, block) in blocks.iter().enumerate() {
+        let Some(verdict) = review.blocks.iter().find(|v| v.id == id && v.supported) else { continue };
+        let single = Review { blocks: vec![BlockReview {
+            id: 0, supported: true, evidence: verdict.evidence.clone(),
+        }] };
+        if let Some((fact, 0, 0)) = publish(&[block], single, passages, Some(remaining)) {
+            remaining = remaining.saturating_sub(fact.split_whitespace().count());
+            verified.push(fact);
+        }
+    }
+    if verified.is_empty() { return None; }
+    Some((verified.join("\n\n"), 0, blocks.len() - verified.len()))
+}
+
+#[test]
+fn repaired_facts_require_an_individual_verdict_and_matching_identifiers() {
+    let passages = [Passage { text: "The locals() function".into(), url: "https://example.org/".into() }];
+    let review = Review { blocks: (0..2).map(|id| BlockReview { id, supported: true, evidence: vec![0] }).collect() };
+    let (report, _, omitted) = publish_verified_facts(&["La fonction locals()", "La fonction locale()", "Sans verdict"], review, &passages, None).unwrap();
+    assert_eq!(omitted, 2);
+    assert_eq!(report, "La fonction locals()\n\n[Source](<https://example.org/>)");
 }
 
 /// Reject a missing/malformed review. Numerical complexity prose is always
@@ -103,7 +148,8 @@ pub(super) fn publish(
         // Use original selected passages if the draft cites any unselected URL,
         // rather than trying to rewrite arbitrary Markdown/HTML link syntax.
         let citations_selected = super::parse::unconsulted_citation_urls(block, &selected_sources).is_empty();
-        if checked.supported && !complexity_claim(block) && citations_selected {
+        if checked.supported && !complexity_claim(block) && citations_selected
+            && function_names_supported(block, &checked.evidence, passages) {
             let mut text = block.to_string();
             for source in &checked.evidence {
                 let url = &passages.get(*source)?.url;

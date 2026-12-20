@@ -95,11 +95,8 @@ pub(crate) fn prompt(request: &CompletionRequest) -> String {
             out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
         }
     }
-    if request
-        .thinking_level
-        .as_deref()
-        .is_some_and(|level| level.eq_ignore_ascii_case("off"))
-    {
+    // Keep the raw ChatML prefix in sync with the Ollama request's think flag.
+    if crate::provider::ollama_think_enabled(request.thinking_level.as_deref()) == Some(false) {
         out + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     } else {
         out + "<|im_start|>assistant\n<think>\n"
@@ -175,10 +172,7 @@ pub(crate) fn reply(
     let mut rest = text;
     // Only reasoning before the first public tool call is metadata. Strings
     // inside parameters may themselves contain literal reasoning/tool tags.
-    if !request
-        .thinking_level
-        .as_deref()
-        .is_some_and(|level| level.eq_ignore_ascii_case("off"))
+    if crate::provider::ollama_think_enabled(request.thinking_level.as_deref()) != Some(false)
         && !rest.trim_start().starts_with("<tool_call>")
         && !rest.trim_start().starts_with("<think>")
     {
@@ -361,6 +355,11 @@ mod tests {
         let mut disabled = req.clone();
         disabled.thinking_level = Some("off".into());
         assert!(prompt(&disabled).ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+        for level in ["low", "none", "disabled"] {
+            disabled.thinking_level = Some(level.into());
+            assert!(prompt(&disabled).ends_with("<think>\n\n</think>\n\n"));
+            assert!(reply(&disabled, "partial", false).is_err());
+        }
         let hidden = format!("private analysis including {text}\n</think>\n{text}");
         let decoded = reply(&req, &hidden, true).unwrap();
         let value: Value =

@@ -799,7 +799,7 @@ mod studio_native_tests {
     }
 }
 
-fn ollama_think_enabled(level: Option<&str>) -> Option<bool> {
+pub(crate) fn ollama_think_enabled(level: Option<&str>) -> Option<bool> {
     // Ollama currently exposes a boolean `think` switch (not a graded budget).
     // We map levels conservatively to reduce runaway reasoning-only outputs:
     // - off/low -> false
