@@ -38,8 +38,8 @@
       "expect": [
         "Aurore[^\\n]*\\b13\\b",
         "Aurore[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*19\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*19\\s*(?:passagers?|pax)\\b",
         "Aurore[^\\n]*(?:\\b4\\s*navette|navettes?\\s*:?\\s*4\\b)"
       ]
     },
@@ -59,8 +59,8 @@
       "expect": [
         "Rive[^\\n]*\\b19\\b",
         "Rive[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*(?:passagers?|pax)\\b",
         "Rive[^\\n]*(?:\\b5\\s*navette|navettes?\\s*:?\\s*5\\b)"
       ]
     },
@@ -77,8 +77,8 @@
       "expect": [
         "Rive[^\\n]*\\b19\\b",
         "Rive[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*(?:passagers?|pax)\\b",
         "Rive[^\\n]*(?:\\b5\\s*navette|navettes?\\s*:?\\s*5\\b)"
       ]
     },
@@ -88,8 +88,8 @@
       "expect": [
         "Rive[^\\n]*\\b19\\b",
         "Rive[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*13\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*13\\s*(?:passagers?|pax)\\b",
         "Rive[^\\n]*(?:\\b5\\s*navette|navettes?\\s*:?\\s*5\\b)"
       ]
     },
@@ -99,8 +99,8 @@
       "expect": [
         "Rive[^\\n]*\\b19\\b",
         "Rive[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*13\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])64\\s*(?:€|euros?)|€\\s*[:=]?\\s*64(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*13\\s*(?:passagers?|pax)\\b",
         "Rive[^\\n]*(?:\\b5\\s*navette|navettes?\\s*:?\\s*5\\b)"
       ]
     },
@@ -113,8 +113,8 @@
       "expect": [
         "Retour[^\\n]*\\b13\\b",
         "Retour[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
-        "Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
-        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*passager",
+        "^\\s*Total[^\\n]*(?:(?<![\\d.,])113\\s*(?:€|euros?)|€\\s*[:=]?\\s*113(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*(?:passagers?|pax)\\b",
         "Retour[^\\n]*(?:\\b4\\s*navette|navettes?\\s*:?\\s*4\\b)"
       ]
     }
