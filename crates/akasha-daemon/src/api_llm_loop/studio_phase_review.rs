@@ -278,7 +278,7 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         self.checked(root)?;
         // Verified runtime violations can be routed even when the local model
         // returns prose or an invalid quotation. Never infer approval here.
-        if self.attempts >= 2 {
+        if self.attempts >= 1 {
             let findings = self.observation.as_ref()?["errors"]
                 .as_array()?
                 .iter()
@@ -291,6 +291,7 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                         "Cumul ",
                         "Capacité négative ",
                         "Capacité restante incohérente ",
+                        "Capacité restante demandée ",
                         "Total monétaire absent ",
                         "POST /items ",
                         "Erreur navigateur : ",

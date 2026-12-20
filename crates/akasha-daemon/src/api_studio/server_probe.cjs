@@ -55,6 +55,35 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ // Bare amounts are meaningful only in an explicitly labelled table column.
+ const tableAmounts=await page.locator('table:visible').evaluateAll((tables,names)=>{
+  for(const table of tables){
+   const header=[...table.rows].find(r=>r.querySelector('th'));
+   if(!header)continue;
+   const cols=[...header.cells].map(c=>c.innerText.trim());
+   const idx=cols.findIndex(t=>/^(?:prix|coût|tarif|montant)(?: final| net)?(?: en euros| \(€\))?$/i.test(t));
+   if(idx<0)continue;
+   const values=names.map(name=>{
+    const row=[...table.rows].find(r=>[...r.cells].some(c=>c.innerText.trim()===name));
+    return row?.cells[idx]?.innerText.trim()||'';
+   });
+   if(values.every(t=>/^\d+(?:[.,]\d{1,2})?$/.test(t)))return values.map(t=>Math.round(Number(t.replace(',','.'))*100));
+  }
+  return null;
+ },rows.map(r=>r.name));
+ if(tableAmounts&&options.rowPrices&&!options.rowDiscount){
+  const summary=body.split(/\n/).filter(t=>/total/i.test(t)&&!rows.some(r=>t.includes(r.name)));
+  const expected=tableAmounts.reduce((x,y)=>x+y,0);
+  if(summary.flatMap(cents).includes(expected)){
+   result.checks.push('currencyTotal');
+   result.lineEvidence=true;
+  }else if(!cents(body).length&&summary.length===1&&/^\s*total\s+\p{L}+\s*:\s*\d+\s*$/iu.test(summary[0])&&
+     !/(?:prix|montant|coût|tarif|somme|frais|euro)/i.test(summary[0])&&
+     !body.split(/\n/).some(t=>/^(?:prix|montant|coût|tarif|somme|frais)\s*:/i.test(t.trim()))){
+    result.errors.push('Total monétaire absent : colonne de montants '+tableAmounts.map(v=>v/100).join(' + ')+' €, seul récapitulatif « '+summary[0].trim().slice(0,90)+' ». Ajouter le total en euros.');
+  }
+  return;
+ }
  // For individually requested prices require separate evidence on both rows.
  // Ambiguous layouts block an approval without inventing a repair instruction.
  const evidence=rows.map(row=>{
@@ -176,7 +205,10 @@ async function exercise(){
  if(options.remaining){
   const shown=/(?:restant|restent|disponib|libre|solde|encore|reste|résiduel|inoccup|non utilisé|available|remaining|free)/i.test(full);
   if(shown)result.checks.push('remaining');
-  else result.verify='No explicit remaining/available label found. Show the exact text that gives the amount left, not the amount already used.';
+  else if(!/[0-9]\s*\/\s*[0-9]|(?:solde|reste|dispo|réserv|places?|marge|sur \d+)/i.test(full)&&!/(?:capacité|limite|quota)\s*[:=]/i.test(full)&&
+    (/(?:capacité utilisée|capacité consommée)/i.test(full)||(!/(?:capacité|limite|quota)/i.test(full)&&/total\s*[:=]?\s*€?\s*\d+\s*€?$/i.test(full)))){
+    result.errors.push('Capacité restante demandée mais absente du récapitulatif après deux ajouts. Afficher la quantité encore disponible avec son unité et la recalculer après suppression.');
+  }else result.verify='No explicit remaining/available label found. Show the exact text that gives the amount left, not the amount already used.';
  }
  const buttons=page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i});
  await stop();
