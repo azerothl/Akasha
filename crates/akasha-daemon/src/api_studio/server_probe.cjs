@@ -42,6 +42,24 @@ async function checkLimit(rows){
  if(Number.isSafeInteger(sum)&&sum>options.limit)
   result.errors.push('Cumul '+counts.join(' + ')+' = '+sum+' '+options.unit+' affiché pour '+rows.map(r=>r.name).join(', ')+', capacité '+options.limit+'. Vérifier la somme des consommations individuelles avant insertion et dans le rendu.');
 }
+async function checkPrices(rows){
+ if(!options.rowPrices||rows.length!==2)return;
+ const lines=await page.getByRole('button',{name:/\bsuppr(?:imer)?\b/i}).evaluateAll(bs=>bs.map(b=>
+  (b.closest('li,tr,article')||b.parentElement)?.innerText||''));
+ if(lines.length!==rows.length||!rows.every(r=>lines.filter(t=>t.includes(r.name)).length===1))return;
+ const cents=t=>[...t.matchAll(/(?:€\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
+ const body=await page.locator('body').innerText();
+ const amounts=lines.map(cents);
+ if(lines.every(t=>!/[€]|euros?/i.test(t)&&rows.some(r=>t.replace(r.name,'').replace(String(r.qty),'').match(/^\D*$/)))&&cents(body).length===1){
+  result.errors.push('Aucun montant par ligne pour Orion et Vega. Seul le montant global est affiché.');
+  return;
+ }
+ if(!amounts.every(v=>v.length===1)||cents(body).length!==3||/[−-](?:€|\d)|\d\s+\d{3}\b/.test(body))return;
+ const totals=body.split(/\n/).filter(t=>/\btotal\b/i.test(t)&&!rows.some(r=>t.includes(r.name))).flatMap(cents);
+ if(totals.length!==1)return;
+ const sum=amounts[0][0]+amounts[1][0];
+ if(sum!==totals[0])result.errors.push('Montants par ligne '+amounts.map(v=>v[0]/100).join(' + ')+' = '+sum/100+' €, total affiché '+totals[0]/100+' €. Vérifier les frais et les calculs pour chaque entrée.');
+}
 async function exercise(){
  if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
  const initial=await api();
@@ -95,6 +113,7 @@ async function exercise(){
  }
  const second=await add('Vega',b);
  const full=await view();
+ await checkPrices(second);
  check('second',second.some(x=>x.name==='Vega')&&full.includes('Vega'),'Second ajout Vega avec '+b+' non visible');
  // A count of numbers in a screenshot is not an acceptance criterion.
  // Keep the text for the reviewer, including units and the sign of deltas.

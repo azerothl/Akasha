@@ -276,6 +276,37 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
     }
     pub(crate) fn decide(&mut self, root: &std::path::Path, id: &str, raw: &str) -> Option<String> {
         self.checked(root)?;
+        // Verified runtime violations can be routed even when the local model
+        // returns prose or an invalid quotation. Never infer approval here.
+        if self.attempts >= 2 {
+            let findings = self.observation.as_ref()?["errors"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|e| {
+                    [
+                        "Montants par ligne ",
+                        "Aucun montant par ligne ",
+                        "Cumul ",
+                        "Capacité négative ",
+                        "POST /items ",
+                        "Erreur navigateur : ",
+                    ]
+                    .iter()
+                    .any(|prefix| e.starts_with(prefix))
+                })
+                .take(3)
+                .collect::<Vec<_>>();
+            if !findings.is_empty() {
+                let body = json!({"ticket_id":id,"outcome":"changes_requested",
+                    "review_notes":format!("Échec reproduit dans le navigateur — {}",findings.join(" / ")),
+                    "corrective_steps":findings});
+                return Some(format!(
+                    "TOOL_JSON: {}",
+                    json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
+                ));
+            }
+        }
         if self.audit.is_none() {
             if raw.trim().len() >= 32 {
                 self.audit = Some(raw.chars().take(1800).collect())
@@ -433,6 +464,12 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         json!({"views":["a","b","c"],"errors":[],"boundaryView":"Total 250","boundary":[{"stored":["LotA","LotB"]}]}),
     );
     assert!(audit.decide(dir.path(),"id",r#"{"decision":"FAIL","requirement":"prix total","stage":"boundaryView","observed":"Total 250","reason":"Après LotA le prix devrait être 175."}"#).is_none());
+    audit.attempts = 2;
+    audit.observation = Some(json!({"errors":["Erreur navigateur : X is not defined"]}));
+    assert!(audit
+        .decide(dir.path(), "id", "invalid")
+        .unwrap()
+        .contains("changes_requested"));
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());
 }

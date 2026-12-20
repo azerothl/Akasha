@@ -31,14 +31,15 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let range =
         regex::Regex::new(r"(?:de|entre)\s+([0-9]{1,6})\s+(?:à|et)\s+([0-9]{1,6})").unwrap();
     let bounds = range.captures(&s);
-    let capacity = regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]")
-        .unwrap();
+    let capacity =
+        regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]").unwrap();
     let limit = capacity.captures(&s);
     let options = json!({
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "unit":limit.as_ref().map(|v|v[2].to_owned()),
         "min":bounds.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "max":bounds.as_ref().and_then(|v|v[2].parse::<u32>().ok()),
+        "rowPrices":(["montant par ligne","montant de chaque ligne","prix par ligne","prix de chaque ligne"].iter().any(|term|s.contains(*term))) && s.contains("total en euros") && !["taxe","livraison","global","ttc","hors taxe","sur le total","sur l’ensemble","sur l'ensemble","total net","supplément collectif"].iter().any(|term|s.contains(*term)),
         "integer":s.contains("entier")||s.contains("entière")||s.contains("fraction")&& (s.contains("refus")||s.contains("rejet")),
         "blank":s.contains("noms vides")||s.contains("nom vide")||s.contains("nom non vide"),
         "unique":s.contains("noms uniques")||s.contains("nom unique")||s.contains("refuse les doublons"),
