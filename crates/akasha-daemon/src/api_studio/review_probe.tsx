@@ -23,6 +23,16 @@ function textOf(e:Element, skip:Element[]=[]):string {
       (e instanceof HTMLElement && (e.style.display==="none" || e.style.visibility==="hidden"))) return "";
   return Array.from(e.childNodes).map(n=>n instanceof Element?textOf(n,skip):n.textContent).join(" ").replace(/\s+/g," ").trim();
 }
+// Evaluate the visible UI, not source code, input values or hidden nodes.
+// Mathematical teaching tools may be explicitly asked to show their formulas.
+function checkLabels(container:Element) {
+  if (/(?:affich\w*|montr\w*|present\w*|visible|display|show)\b[^.]{0,55}\b(?:formules?|expressions? (?:mathematiques?|de calcul)|equations?|formulas?)\b/.test(briefText)) return;
+  const text = textOf(container);
+  const technical = text.match(/\b(?:(?:Math\.)?(?:floor|ceil|abs|round|max|min|sum|sqrt)\s*\(\s*(?:[a-fx]\b|Math\.|(?:floor|ceil|abs|round|max|min|sum|sqrt)\s*\()|Math\.\w+\s*\(|(?:[a-fx]\s*[*+/]\s*){2}[a-fx]\b|[a-fx]\s*[*+/]\s*[a-fx]\b(?=\s*[:=]))/);
+  if (technical && !spec.includes(technical[0])) {
+    throw Error("Libellé technique visible « "+technical[0]+"… ». Remplace la formule du libellé par le nom du résultat en langage courant selon la demande, dans les lignes et le bilan. Conserve les calculs, unités et valeurs.");
+  }
+}
 function compare(text:string, expected:number[], label:string, expr:string[]) {
   // A diagnostic formula copied into a label can contain the very number
   // we are looking for. Only count the displayed result, never its operands.
@@ -175,6 +185,7 @@ function exercise() {
     check(count()===rows.length,stage+" : nombre de lignes attendu "+rows.length);
     check(!/\b(NaN|Infinity|undefined)\b/.test(textOf(view.container)),stage+" : valeur invalide visible");
     const keys:number[]=[];
+    checkLabels(view.container);
     // On a disputed row failure, test another input first. Keep the actual
     // insertion order, sort keys, totals and every original assertion intact.
     const indices=records.map((_,i)=>i);

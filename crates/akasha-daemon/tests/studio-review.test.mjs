@@ -13,9 +13,9 @@ assert.ok(start > 0 && end > start, "Cannot locate the independent probe helpers
 const moduleSource = [
   source("review_math.ts"),
   "export { calculate };",
-  "export function scenario(spec: string) {",
+  "export function scenario(spec: string, Element = class {}, HTMLElement = class {}) {",
   probe.slice(start, end),
-  "return { compare, requirements }; }",
+  "return { compare, requirements, checkLabels }; }",
 ].join("\n");
 const { calculate, scenario } = await import(
   "data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(moduleSource)).toString("base64")
@@ -64,4 +64,15 @@ test("row expressions, independent aggregates and malformed calculations", () =>
   for (const s of ["sum(sum(a))", "0/0", "constructor()", "sum(f)", "a", "1 +", "max(1)"]) {
     assert.throws(() => calculate(s, rows), /Invalid formula/);
   }
+});
+
+test("diagnostic variables stay out of labels unless the formula itself is requested", () => {
+  const view = textContent => ({ matches: () => false, childNodes: [{ textContent }] });
+  const { checkLabels } = scenario("Calcule le poids et affiche le reste en kg");
+  for (const text of ["Reste a+b+c-6*floor(min(a/3,b/2,c/1)) : 14", "Total sum(a*b)", "Coût Math.ceil(x)"]) {
+    assert.throws(() => checkLabels(view(text)), /Libellé technique/);
+  }
+  checkLabels(view("Reste 14 kg. Vitesse 25 km/h. 3 × 5 cm. Module A+B"));
+  scenario("Affiche les formules de calcul").checkLabels(view("Résultat floor(a/b)"));
+  scenario("Libellé exact a+b+c").checkLabels(view("a+b+c : 14"));
 });

@@ -1978,6 +1978,15 @@ pub(crate) fn studio_seed_initial_backlog(
             vec!["integration".to_string()],
         ),
     ];
+    // Only the standard, freshly provisioned local UI opts into this plan.
+    // Preserve the full request, phase dependencies, budgets and reviewer.
+    let local_brief = load_studio_meta(project_root).and_then(|meta| meta.project_summary)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 4096
+            && root_ticket.description.contains(s.as_str())
+            && root_ticket.description.ends_with("[Studio local par étapes v1]")
+            && project_root.join("src/test/studio-startup.test.tsx").is_file()
+            && project_root.join("src/App.css").is_file()
+            && review_check::stock_scaffold(project_root));
     let mut phase_ids: HashMap<String, String> = HashMap::new();
     let mut created_ids = Vec::new();
     for (key, (title, assigned_agent, phase_description, dependency_keys)) in phases.iter().enumerate() {
@@ -2026,7 +2035,7 @@ pub(crate) fn studio_seed_initial_backlog(
             .iter()
             .filter_map(|key| phase_ids.get(key).cloned())
             .collect();
-        let ticket = StudioTicket {
+        let mut ticket = StudioTicket {
             initial_backlog_root: false,
             id: ticket_id.clone(),
             project_id: root_ticket.project_id.clone(),
@@ -2061,6 +2070,25 @@ pub(crate) fn studio_seed_initial_backlog(
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
+        if let Some(brief) = &local_brief {
+            let scope = match phase_key {
+                "foundation" => "Vérifier le point d’entrée React, le manifeste fourni et la compilation de production TypeScript et Vite à la racine.",
+                "features" => "Implémenter la demande dans l’interface et vérifier la compilation et les tests fournis.",
+                "integration" => "Tester le fonctionnement de l’interface intégrée et les changements d’état après interaction. Corriger les régressions.",
+                _ => "Recompiler la version finale et vérifier le parcours utilisateur selon la demande complète, y compris les refus et les résultats affichés.",
+            };
+            ticket.description = if key == 0 { scope.to_owned() } else { brief.clone() };
+            ticket.acceptance_criteria.truncate(1);
+            let criterion = &mut ticket.acceptance_criteria[0];
+            criterion.text = scope.to_owned();
+            criterion.id = Some(format!("local-scope-{phase_key}"));
+            if key > 0 {
+                let mut product = criterion.clone();
+                product.id = Some("local-product-brief".into());
+                product.text = brief.clone();
+                ticket.acceptance_criteria.insert(0, product);
+            }
+        }
         studio_upsert_ticket(project_root, ticket.clone())?;
         studio_append_ticket_event(
             project_root,

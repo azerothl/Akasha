@@ -17,14 +17,17 @@ const CHECK: &str = "studio_review_check";
 const ACTOR: &str = "studio_acceptance";
 const ATTEMPT: &str = "studio_review_attempt";
 const MAX_CALLS: usize = 4;
+pub(super) fn stock_scaffold(root: &Path) -> bool {
+    root.join("STUDIO_SCAFFOLD.md").is_file() && runner::stock_foundation(root)
+}
+
 fn stock_ticket(root: &Path, t: &StudioTicket) -> bool {
     t.assigned_agent == "studio_scaffold"
         && t.requested_by == "system_initial_backlog"
         && t.parent_ticket_id.as_ref().is_some_and(|parent| {
             t.creation_key.as_deref() == Some(format!("initial:{parent}:foundation").as_str())
         })
-        && root.join("STUDIO_SCAFFOLD.md").is_file()
-        && runner::stock_foundation(root)
+        && stock_scaffold(root)
 }
 
 // Only infer a manifest requirement from an explicit list of tools. For an

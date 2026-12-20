@@ -2407,7 +2407,7 @@ pub(crate) async fn run_message_via_llm(
         });
     let mut local_review = scheduled_review.as_ref()
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
-        .filter(|t| t.creation_key.as_deref() == Some("bootstrap:local-frontend"))
+        .filter(|t| crate::api_studio::functional::local_product(t))
         .map(|t| super::studio_turn::Review::for_ticket(&t.description));
     let phase_ticket = scheduled_review.as_deref()
         .filter(|_| local_review.is_none() && kanban_budget.is_some()
@@ -2425,12 +2425,19 @@ pub(crate) async fn run_message_via_llm(
         let intent = goal.goal.objective.to_lowercase();
         let implementation = clean_message.contains("Première opération write_code path=src/App.tsx expected_version=")
             || ["répare ", "corrige ", "repair ", "fix "].iter().any(|v| intent.trim_start().starts_with(v));
-        implementation && crate::api_studio::studio_list_tickets(&tool_disk_workspace_root)
-            .iter().any(|ticket| ticket.creation_key.as_deref() == Some("bootstrap:local-frontend")
+        crate::api_studio::studio_list_tickets(&tool_disk_workspace_root)
+            .iter().any(|ticket| (implementation || crate::api_studio::functional::local_phase(ticket).is_some())
+                && crate::api_studio::functional::local_product(ticket)
                 && ticket.related_task_id.as_deref() == Some(task_id.to_string().as_str())
                 && !ticket.description.trim().is_empty()
                 && goal.goal.objective.contains(ticket.description.trim()))
     });
+    let local_phase = if code_studio_disk_task && kanban_budget.is_some() && goal_tracker.is_some() {
+        crate::api_studio::studio_list_tickets(&tool_disk_workspace_root).into_iter()
+            .find(|t| t.related_task_id.as_deref() == Some(task_id.to_string().as_str())
+                && t.review_outcome.is_none())
+            .and_then(|t| crate::api_studio::functional::local_phase(&t).map(str::to_owned))
+    } else { None };
     let mut last_prompt_tokens = 0u64;
     let mut compact_transport_hint: Option<&'static str> = None;
     let mut scheduled_review_reads = std::collections::HashSet::new();
@@ -2794,6 +2801,17 @@ pub(crate) async fn run_message_via_llm(
             }
             if code_studio_disk_task {if let Some(exec)=tools_executor.as_ref(){let policy=crate::studio_policy::for_workspace(&exec.read().await.policy, &tool_disk_workspace_root);if let Err(error)=crate::studio_file_effects::refresh(&store_path,task_id,&tool_disk_workspace_root,super::studio_conversation::user_request(&task_scope),&assigned_agent,&policy,&mut run_outcome){run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds;}}}
 
+            if studio_initial_kanban_planning && scope_unchanged && round == 0
+                && active_repository_rules.is_empty() && recovery_checkpoint.is_none()
+                && crate::studio_planning::linked_root(&tool_disk_workspace_root,&task_id.to_string())
+                    .is_some_and(|t| t.description.ends_with("[Studio local par étapes v1]")) {
+                if let Ok(check) = crate::studio_planning::finish(&tool_disk_workspace_root,&task_id.to_string()) {
+                    run_outcome.checks.push(check);
+                    reply_text="Plan vérifié. Le socle, les fonctionnalités, leur intégration et la validation seront traités dans cet ordre.".into();
+                    break 'tool_rounds;
+                }
+            }
+
             if let Some(waiting) = resumed_limit_wait.take() {
                 max_tool_rounds = waiting["max_tool_rounds"].as_u64().map(|v|v as u32).unwrap_or(max_tool_rounds);
                 if code_studio_disk_task {
@@ -2982,7 +3000,7 @@ pub(crate) async fn run_message_via_llm(
                 && run_outcome.failed_tool_calls == 0 && !literal_only && compiler_repair.is_none()
                 && clean_message.contains("Première opération write_code path=src/App.tsx expected_version=")
                 && clean_message.contains("Application en préparation");
-            let entry_read = local_entry && execution_worker && scope_unchanged
+            let entry_read = (local_entry || local_phase.is_some()) && execution_worker && scope_unchanged
                 && active_repository_rules.is_empty() && !literal_only && guarded_stage.is_none()
                 && compiler_repair.is_none() && foundation_boundary.is_none()
                 && run_outcome.successful_tool_calls == 0 && run_outcome.failed_tool_calls == 0;
@@ -3201,7 +3219,7 @@ pub(crate) async fn run_message_via_llm(
                     request.prompt.push_str("\nRéparation ciblée, pas de réécriture des comportements conformes. Ne modifie pas les champs de saisie, hooks ou clés de stockage sans rapport avec le défaut. Pour une valeur demandée par élément, vérifie la présence de la donnée dans le rendu individuel, avec le libellé et l’unité. Pour des calculs divergents, partage la formule entre validation et affichage.");
                     if let Some(ticket) = crate::api_studio::studio_list_tickets(&tool_disk_workspace_root)
                         .into_iter().find(|t| t.related_task_id.as_deref() == Some(task_id.to_string().as_str())
-                            && t.creation_key.as_deref() == Some("bootstrap:local-frontend")
+                            && crate::api_studio::functional::local_product(t)
                             && t.review_outcome.as_deref() == Some("changes_requested")) {
                         if let Some(goal) = goal_tracker.as_ref() {
                             // Only re-emphasize the original diagnostic, never a later instruction.
@@ -3400,7 +3418,19 @@ pub(crate) async fn run_message_via_llm(
                     feed_step.take()
                 } else { None }
             });
-            let response = if let Some(body) = scheduled_verdict {
+            let infrastructure_call = foundation_boundary.filter(|_| scope_unchanged
+                && active_repository_rules.is_empty() && round < max_tool_rounds
+                && (foundation_ready || (run_outcome.successful_tool_calls==0 && run_outcome.failed_tool_calls==0)))
+                .and_then(|(ticket,command)| {
+                    let (name,args) = if foundation_ready {
+                        ("studio_update_ticket",serde_json::json!({"ticket_id":ticket,"status":"review","evidence":{"summary":"La compilation de production du socle a réussi. Le parcours utilisateur reste à vérifier."}}))
+                    } else if command.iter().map(String::as_str).eq(["--cwd","workspace:/","npm","run","build"]) {
+                        ("run_command",serde_json::json!({"program":"npm","cwd":"workspace:/","args":["run","build"]}))
+                    } else { return None };
+                    turn_tool_names.as_ref()?.iter().any(|n|n==name).then(||
+                        format!("TOOL_JSON: {}",serde_json::json!({"schema_version":1,"tool":name,"arguments":args})))
+                });
+            let response = if let Some(body) = scheduled_verdict.or(infrastructure_call) {
                 body
             } else if let Some((name, args)) = &scheduled_read {
                 let event = if entry_path.is_some() { "studio_entry_read" } else if review_read.is_some() { "studio_review_read" } else if automatic_read { "alternative_source_step" } else { "dynamic_page_step" };
@@ -6122,7 +6152,11 @@ pub(crate) async fn run_message_via_llm(
                             }
                             log_tool_journal_if_write(&actual_tool, tool_args, &res).await;
                         }
-                        goal_boundary_attempt |= crate::studio_execution::goal_verification_after_tool(&actual_tool, success);
+                        // Integration and release validation operate on the previous
+                        // phase's work. Run fresh acceptance before requesting any edit.
+                        goal_boundary_attempt |= crate::studio_execution::goal_verification_after_tool(&actual_tool, success)
+                            || (entry_path.is_some() && actual_tool == "read_file" && success
+                                && matches!(local_phase.as_deref(), Some("integration" | "validation")));
                         round_non_survey_progress |= success && !crate::api_studio::studio_survey_tool(&actual_tool);
                         if actual_tool=="run_command" && !success {studio_goal_failure_seen=true;}
                         if !success && (res.contains("stale_file_version") || res.contains("edit_no_change")) {

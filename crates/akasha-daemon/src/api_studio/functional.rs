@@ -12,15 +12,41 @@ use std::{
 const SUITE: &str = include_str!("functional_probe.tsx");
 const EVENT: &str = "studio_functional_check";
 
+/// Restrict automatic local goals to the canonical phase of a seeded board.
+/// Never infer the phase from free text or from a copied acceptance criterion.
+pub(crate) fn local_phase(t: &StudioTicket) -> Option<&str> {
+    let parent = t.parent_ticket_id.as_deref()?;
+    let phase = t
+        .creation_key
+        .as_deref()?
+        .strip_prefix(&format!("initial:{parent}:"))?;
+    if t.requested_by != "system_initial_backlog"
+        || t.review_agent != "studio_reviewer"
+        || !matches!(phase, "features" | "integration" | "validation")
+        || t.assigned_agent != "studio_fullstack"
+        || t.description.trim().is_empty()
+        || !t.acceptance_criteria.first().is_some_and(|c| {
+            c.id.as_deref() == Some("local-product-brief") && c.text == t.description
+        })
+    {
+        return None;
+    }
+    Some(phase)
+}
+
+pub(crate) fn local_product(t: &StudioTicket) -> bool {
+    t.creation_key.as_deref() == Some("bootstrap:local-frontend") || local_phase(t).is_some()
+}
+
 pub(super) fn needs_review_check(t: &StudioTicket) -> bool {
-    t.creation_key.as_deref() == Some("bootstrap:local-frontend")
+    local_product(t)
         && t.review_agent
             .trim()
             .eq_ignore_ascii_case("studio_reviewer")
 }
 
 fn contract(t: &StudioTicket) -> Option<&str> {
-    if t.creation_key.as_deref() != Some("bootstrap:local-frontend") {
+    if !local_product(t) {
         return None;
     }
     let brief = t
@@ -360,6 +386,30 @@ mod tests {
         }
         fs::write(path, "export default 2").unwrap();
         assert_ne!(original, fingerprint(root, "first").unwrap());
+    }
+
+    #[test]
+    fn only_a_bound_local_product_phase_uses_the_compact_reviewer() {
+        let mut ticket: StudioTicket = serde_json::from_value(json!({
+            "id": "test", "project_id": "p", "title": "test", "description": "Complete brief",
+            "parent_ticket_id":"parent", "acceptance_criteria": [{"id":"local-product-brief","text":"Complete brief"}],
+            "status": "review", "requested_by": "system_initial_backlog", "assigned_agent": "studio_fullstack",
+            "review_agent": "studio_reviewer", "created_at": "", "updated_at": ""
+        })).unwrap();
+        for phase in ["features", "integration", "validation"] {
+            ticket.creation_key = Some(format!("initial:parent:{phase}"));
+            assert!(needs_review_check(&ticket));
+        }
+        ticket.creation_key = Some("initial:parent:foundation".into());
+        assert!(!needs_review_check(&ticket));
+        ticket.creation_key = Some("initial:other:features".into());
+        assert!(!needs_review_check(&ticket));
+        ticket.creation_key = Some("initial:parent:features".into());
+        ticket.description.push('!');
+        assert!(!needs_review_check(&ticket));
+        ticket.description.pop();
+        ticket.requested_by = "user".into();
+        assert!(!needs_review_check(&ticket));
     }
 
     #[test]
