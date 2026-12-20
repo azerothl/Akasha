@@ -49,6 +49,7 @@ impl RunOutcome {
                 // A protocol retry is diagnostic, not a failed acceptance check.
                 // Keep its trace, and require a successful tool run.
                 && self.checks.iter().all(|c| c["status"] == "passed"
+                    || (c["kind"] == "kanban_usage" && c["status"] == "recorded")
                     || (c["kind"] == "tool_protocol_retry" && c["status"] == "retried"
                         && self.successful_tool_calls > 0 && self.failed_tool_calls == 0))
                 && self.checks.iter().any(|c| c["kind"] == "acceptance"),
@@ -61,6 +62,20 @@ impl RunOutcome {
 mod acceptance_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn token_accounting_is_neither_acceptance_nor_a_failed_check() {
+        let mut outcome = RunOutcome::default();
+        outcome.checks.push(json!({"kind":"kanban_usage","status":"recorded","total":7535}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+        outcome.checks.push(json!({"kind":"acceptance","status":"passed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], true);
+        outcome.checks.push(json!({"kind":"project_build","status":"failed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+        outcome.checks.pop();
+        outcome.termination = TerminationReason::BudgetExhausted;
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+    }
+
 
     #[test]
     fn recovered_protocol_retry_requires_real_acceptance_and_no_failed_check() {

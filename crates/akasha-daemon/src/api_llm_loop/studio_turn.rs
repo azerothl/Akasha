@@ -157,6 +157,8 @@ impl Coverage {
 
 #[derive(Default)]
 pub(super) struct Review {
+    app_read: Option<String>,
+    tests_read: Option<String>,
     app: bool,
     tests: bool,
     interactive: bool,
@@ -226,10 +228,12 @@ impl Review {
             .trim_start_matches("./")
         {
             "src/App.tsx" => {
+                self.app_read = (!content.is_empty() && content.len() <= 24000).then(|| content.to_owned());
                 self.app = true;
                 self.interactive = content.contains("onSubmit=") || content.contains("onClick=");
             }
             "src/test/studio-startup.test.tsx" => {
+                self.tests_read = (!content.is_empty() && content.len() <= 24000).then(|| content.to_owned());
                 self.tests = true;
                 self.coverage = Coverage::inspect(content);
                 // Recognize the original single smoke test, not arbitrary test suites.
@@ -252,6 +256,12 @@ impl Review {
         } else {
             None
         }
+    }
+
+    // Retain full, successful reads from this task only. Repeat neither the
+    // original user message after each tool nor past rejected model arguments.
+    pub(super) fn evidence(&self) -> Option<(&str, &str)> {
+        self.app_read.as_deref().zip(self.tests_read.as_deref())
     }
 
     pub(super) fn guidance(&self) -> String {
@@ -294,6 +304,19 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verdict_context_requires_both_observed_sources() {
+        let mut review = Review::default();
+        review.record("src/App.tsx", "first");
+        assert!(review.evidence().is_none());
+        review.record("other.ts", "unrelated");
+        assert!(review.evidence().is_none());
+        review.record("src/test/studio-startup.test.tsx", "assertions");
+        assert_eq!(review.evidence(), Some(("first", "assertions")));
+        review.record("src/App.tsx", "updated");
+        assert_eq!(review.evidence(), Some(("updated", "assertions")));
+    }
+
     #[test]
     fn coverage_requires_assertions_and_preserves_distinct_gaps() {
         let mut r = Review::default();
