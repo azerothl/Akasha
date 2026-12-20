@@ -54,3 +54,14 @@ node scripts/audit-studio-delivery.mjs "C:\chemin\projet" scripts/acceptance/fou
 ```
 
 Le troisième argument active l’export en ligne de commande. Le dossier contient les sources contrôlées, le test, le plan, le rapport et un lanceur Windows. Aucune base du projet n’est copiée. Vérifier le contenu du plan avant partage. Avec Node.js 22.13 ou supérieur, lancer Lancer.cmd, ouvrir le lien indiqué puis arrêter avec Ctrl+C. Pour la recette, travailler sur une copie et vérifier la persistance après redémarrage. Ces contrôles ne couvrent que les règles exprimées par les scénarios.
+
+## Reprise après interruption du daemon
+
+Tester dans un répertoire de données isolé avec le Kanban activé. Conserver les identifiants de tâche et de ticket, le nombre de tâches, les opérations et la consommation du budget avant chaque interruption.
+
+- Interrompre le daemon pendant un appel au modèle. Au retour, vérifier la succession des événements studio_restart_interrupted et studio_restart_resumed sur le même identifiant et la conservation de la demande d’origine. Pour une réparation planifiée, contrôler aussi le maintien de la clé de budget par projet, ticket et rôle.
+- Pour une tâche en attente sans point de reprise ni effet, vérifier la création d’une seule tâche de remplacement liée au ticket. Elle doit suivre les contrôles ordinaires du Kanban.
+- Dans une copie de test, simuler une opération commencée sans résultat enregistré. Le projet reste suspendu pour vérification manuelle. Aucune nouvelle écriture ni nouvelle tâche ne doit apparaître.
+- Vérifier le résultat final sur une copie de chaque serveur avec les plans indépendants dans scripts/acceptance. Les plans tirages, navettes et reliure couvrent respectivement les paliers, les arrondis par ligne et les lots complets. Ils ne sont jamais fournis au modèle.
+
+Une reprise automatique du même point interrompu est tentée au plus une fois par tâche et par démarrage. Les conditions de version des fichiers, de périmètre et de budget restent applicables.

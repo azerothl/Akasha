@@ -87,11 +87,14 @@ test("remaining capacity must be visible outside item rows", async () => {
   async function run(tail) {
     const body = "Orion 2 unités restantes\nVega 1 unité restante\nTotal 45 €\n" + tail;
     return check({locator:()=>({innerText:async()=>body})},
-      [{name:"Orion"},{name:"Vega"}],body,{remaining:true},{checks:[],errors:[]});
+      [{name:"Orion"},{name:"Vega"}],body,{remaining:true,explicitRemainingUnit:true},{checks:[],errors:[]});
   }
   const missing = await run("");
   assert.deepEqual(missing.checks, []);
   assert.match(missing.errors[0], /absente du récapitulatif/);
+  const ratio = await run("Total consommé : 17 / 30");
+  assert.match(ratio.errors[0], /rapport utilisé/);
+  assert.match((await run("Capacité restante : 13")).errors[0], /sans unité/);
   const ok = await run("Capacité restante : 0 unités");
   assert.deepEqual(ok.checks, ["remaining"]);
   assert.deepEqual(ok.errors, []);

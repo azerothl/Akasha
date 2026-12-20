@@ -239,7 +239,14 @@ async function exercise(){
     .join(' ').trim();
   const label=/(?:restant|restent|disponib|libre|solde|encore|reste|résiduel|inoccup|non utilisé|available|remaining|free)/i;
   const shown=label.test(summary)&&/\d/.test(summary);
-  if(shown)result.checks.push('remaining');
+  // Only flag a clearly bare value, not alternative spellings or abbreviations.
+  const bare=/(?:capacité\s+restante|reste|disponible)\s*[:=]\s*\d+(?:[.,]\d+)?\s*(?:$|[|;])/i.test(summary);
+  if(shown && options.explicitRemainingUnit && bare)
+    result.errors.push('La capacité restante est un nombre sans unité. Ajouter le libellé de son unité à côté du solde après chaque recalcul.');
+  else if(shown)result.checks.push('remaining');
+  else if(/\b(?:total|utilis[ée]s?|occup[ée]s?|consomm[ée]s?)\b[^\d\n]{0,40}\d+\s*(?:\/|sur)\s*\d+/i.test(summary)){
+    result.errors.push('Le rapport utilisé / maximum ne donne pas la capacité restante demandée. Afficher aussi la différence en unités réelles dans le récapitulatif après chaque mutation.');
+  }
   else if(!/[0-9]\s*\/\s*[0-9]|(?:solde|reste|dispo|réserv|places?|marge|sur \d+)/i.test(summary)&&!/(?:capacité|limite|quota)\s*[:=]/i.test(summary)&&
     ((label.test(full)&&!label.test(summary)&&/\btotal\b/i.test(summary))||/(?:capacité utilisée|capacité consommée)/i.test(summary)||(!/(?:capacité|limite|quota)/i.test(summary)&&/total\s*[:=]?\s*€?\s*\d+\s*€?$/i.test(summary)))){
     result.errors.push('Capacité restante demandée mais absente du récapitulatif après deux ajouts. Afficher la quantité encore disponible avec son unité et la recalculer après suppression.');

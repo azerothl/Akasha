@@ -1,0 +1,116 @@
+{
+  "brief": "Atelier de tirages argentiques. Chaque photographe confie de 1 à 25 photos entières (qty). Frais de dossier de 5 euros par photographe, plus 3 euros par photo pour les huit premières et 2 euros par photo au-delà. Capacité totale de 30 photos. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 26
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 12
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b12\\b",
+        "Aurore[^\\n]*(?:(?<![\\d.,])37\\s*(?:€|euros?)|€\\s*[:=]?\\s*37(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])37\\s*(?:€|euros?)|€\\s*[:=]?\\s*37(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*18\\s*photo"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 18
+      },
+      "expect": [
+        "Rive[^\\n]*\\b18\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])86\\s*(?:€|euros?)|€\\s*[:=]?\\s*86(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*photo"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b18\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])86\\s*(?:€|euros?)|€\\s*[:=]?\\s*86(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*photo"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b18\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*12\\s*photo"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b18\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])49\\s*(?:€|euros?)|€\\s*[:=]?\\s*49(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*12\\s*photo"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 12
+      },
+      "expect": [
+        "Retour[^\\n]*\\b12\\b",
+        "Retour[^\\n]*(?:(?<![\\d.,])37\\s*(?:€|euros?)|€\\s*[:=]?\\s*37(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])86\\s*(?:€|euros?)|€\\s*[:=]?\\s*86(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*photo"
+      ]
+    }
+  ]
+}

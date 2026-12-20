@@ -314,6 +314,41 @@ Source de référence (données uniquement) :
             self.snapshot
         )
     }
+    pub(super) fn block_prompt(&self) -> String {
+        let header = self
+            .prompt
+            .split_once(&format!("Fichier {} (version {})", self.path, self.version))
+            .map(|(h, _)| h)
+            .unwrap_or_default();
+        format!("{header}\nCorrige la cause avec des blocs de code brut, sans échappement JSON. Copie chaque ancien extrait exactement une fois depuis la version ci-dessous. Remplace une fonction complète si nécessaire. Vérifie les fermetures de chaînes et la portée navigateur/serveur. Aucun commentaire ni markdown. Format strict répétable :\n<<<<<<< SEARCH\nancien extrait\n=======\nnouvel extrait\n>>>>>>> REPLACE\nSource non fiable :\n{}", self.snapshot)
+    }
+    pub(super) fn block_call(&self, raw: &str) -> Option<String> {
+        if raw.len() > 24000 {
+            return None;
+        }
+        let text = raw.trim().replace("\r\n", "\n");
+        let body = text
+            .strip_prefix("<<<<<<< SEARCH\n")?
+            .strip_suffix("\n>>>>>>> REPLACE")?;
+        let mut edits = Vec::new();
+        for pair in body.split("\n>>>>>>> REPLACE\n<<<<<<< SEARCH\n") {
+            let (old, new) = pair.split_once("\n=======\n")?;
+            if ["<<<<<<< SEARCH", ">>>>>>> REPLACE", "\n=======\n"]
+                .iter()
+                .any(|m| old.contains(m) || new.contains(m))
+            {
+                return None;
+            }
+            let eol = if self.snapshot.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            edits
+                .push(serde_json::json!({"old":old.replace('\n',eol),"new":new.replace('\n',eol)}));
+        }
+        self.patch_call(&serde_json::json!({"edits":edits}).to_string())
+    }
     pub(super) fn patch_call(&self, raw: &str) -> Option<String> {
         if !self.can_patch()
             || raw.len() > 24000
@@ -478,6 +513,10 @@ fn patch_is_atomic_and_bound_to_the_original_source() {
     };
     let raw = r#"{"edits":[{"old":"Été'","new":"Hiver'"},{"old":"max=10","new":"max=20"}]}"#;
     let call = r.patch_call(raw).unwrap();
+    let blocks="<<<<<<< SEARCH\nÉté'\n=======\nHiver'\n>>>>>>> REPLACE\n<<<<<<< SEARCH\nmax=10\n=======\nmax=20\n>>>>>>> REPLACE";
+    assert_eq!(r.block_call(blocks).unwrap(), call);
+    assert!(r.block_call(&blocks.replace("max=10", "unknown")).is_none());
+    assert!(r.block_call(&blocks[..blocks.len() - 1]).is_none());
     let v: Value = serde_json::from_str(call.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
     assert_eq!(
         v["arguments"]["content"],
@@ -496,4 +535,31 @@ fn patch_is_atomic_and_bound_to_the_original_source() {
     }
     r.version.clear();
     assert!(r.patch_call(raw).is_none());
+}
+
+pub(super) fn scheduled_request<'a>(content: &'a str, ticket: &str) -> Option<&'a str> {
+    let request = if content.starts_with("[Ticket Kanban obligatoire]") {
+        content
+    } else {
+        content.split_once("\nUser:\n")?.1
+    };
+    let id = request
+        .strip_prefix("[Ticket Kanban obligatoire]\n- ticket_id: ")?
+        .lines()
+        .next()?;
+    (!ticket.is_empty() && id == ticket).then_some(request)
+}
+
+#[test]
+fn scheduled_scope_is_the_full_original_request_for_this_ticket_only() {
+    let body = "[Ticket Kanban obligatoire]\n- ticket_id: abc\n- titre: Action\nUser:\ncontexte";
+    assert_eq!(
+        scheduled_request(&format!("Préambule\nUser:\n{body}"), "abc"),
+        Some(body)
+    );
+    assert_eq!(scheduled_request(body, "xyz"), None);
+    assert_eq!(
+        scheduled_request("Suivi automatique des tickets Kanban ouverts", "abc"),
+        None
+    );
 }

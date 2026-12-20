@@ -41,13 +41,15 @@ pub fn spawn(data_dir: PathBuf, store_path: PathBuf, main_agent: MainAgent) {
             .as_deref(),
     );
     tokio::spawn(async move {
+        // A failed resume must not spin on the same checkpoint every tick.
+        let mut resumed = std::collections::HashSet::new();
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Tokio's first tick is immediate, so the backlog is checked as soon
             // as the daemon starts instead of waiting a full interval.
             interval.tick().await;
-            let dispatched = dispatch_idle_projects(&data_dir, &store_path, &main_agent).await;
+            let dispatched = dispatch_idle_projects(&data_dir, &store_path, &main_agent, &mut resumed).await;
             if dispatched > 0 {
                 tracing::info!(
                     projects = dispatched,
@@ -69,6 +71,7 @@ async fn dispatch_idle_projects(
     data_dir: &Path,
     store_path: &Path,
     main_agent: &MainAgent,
+    resumed: &mut std::collections::HashSet<uuid::Uuid>,
 ) -> usize {
     let projects_dir = crate::studio::studio_projects_base(data_dir);
     let entries = match std::fs::read_dir(&projects_dir) {
@@ -148,6 +151,77 @@ async fn dispatch_idle_projects(
             }
         }
         let tickets_before_reconciliation = studio_list_tickets(&root);
+        // Resume a linked task under the project reservation, before failure
+        // reconciliation can create a second task for the same effects.
+        let mut reserved = false;
+        for ticket in &tickets_before_reconciliation {
+            if !matches!(ticket.status.as_str(), "in_progress" | "review") {
+                continue;
+            }
+            let Some(id) = ticket.related_task_id.as_deref() else {
+                continue;
+            };
+            if task_statuses.get(id) != Some(&TaskStatus::Interrupted) {
+                continue;
+            }
+            let Ok(task) = uuid::Uuid::parse_str(id) else {
+                continue;
+            };
+            let Ok(store) = TaskStore::open(store_path) else {
+                reserved = true;
+                break;
+            };
+            match store.has_event(task, "studio_restart_interrupted") {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => {
+                    reserved = true;
+                    break;
+                }
+            }
+            let Ok(Some(row)) = store.get(task) else {
+                reserved = true;
+                break;
+            };
+            if row.studio_project_id.as_deref() != Some(project_id.as_str())
+                || row.status != TaskStatus::Interrupted
+            {
+                reserved = true;
+                break;
+            }
+            let ledger = crate::studio_tool_contract::recovery_summary(store_path, task);
+            let checkpoint = crate::studio_recovery::load(store_path, task, false);
+            if let (Ok(log), Ok(cp)) = (ledger, checkpoint) {
+                if log["unknown_count"] == 0 {
+                    match cp {
+                        Some(c) if c.waiting.is_none() && c.phase.starts_with("interrupted:") => {
+                            if !resumed.contains(&task) && main_agent.resume_task(store_path, task).is_ok() {
+                                resumed.insert(task);
+                                let _ = store.insert_event(
+                                    task,
+                                    "studio_restart_resumed",
+                                    Some(&serde_json::json!({"round":c.round})),
+                                    &chrono::Utc::now().to_rfc3339(),
+                                );
+                                dispatched += 1;
+                            }
+                        }
+                        None if log["operations"].as_array().is_some_and(Vec::is_empty)
+                            && !store.has_event(task, "tool_invoked").unwrap_or(true) =>
+                        {
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // No replay when waiting for input, a checkpoint is unreadable or an effect is unknown.
+            reserved = true;
+            break;
+        }
+        if reserved {
+            continue;
+        }
         for ticket in &tickets_before_reconciliation {
             record_terminal_task_failure(&root, ticket, &task_statuses, store_path);
             record_completed_task_without_review(&root, ticket, &task_statuses, store_path);
@@ -741,6 +815,11 @@ fn ticket_can_be_retried(
     if !related_task_terminal {
         return false;
     }
+    if ticket.related_task_id.as_ref().is_some_and(|id| {
+        task_statuses.get(id)==Some(&TaskStatus::Interrupted)
+        && uuid::Uuid::parse_str(id).ok().is_some_and(|task|
+            TaskStore::open(store_path).ok().and_then(|store|store.has_event(task,"studio_restart_interrupted").ok())==Some(true))
+    }) { return true; }
     if !automatically_blocked && ticket.related_task_id.as_ref().is_some_and(|id| {
         task_statuses.get(id) == Some(&TaskStatus::Completed)
             && uuid::Uuid::parse_str(id).ok()
