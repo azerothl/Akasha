@@ -41,14 +41,31 @@ impl Review {
         } else {
             "If a requirement is already demonstrably missing, submit changes_requested now. Otherwise inspect only the remaining evidence or decide."
         };
-        let prompt = format!(
-            "Ticket: {ticket}\nReviewer observations: {}\n{}\n{next}",
-            Value::Array(self.seen.clone()),
-            self.feedback
-        );
-        if prompt.len() > 20000 {
-            return None;
-        }
+        let mut observations = self.seen.clone();
+        let prompt = loop {
+            let candidate = format!(
+                "Ticket: {ticket}\nReviewer observations: {}\n{}\n{next}",
+                Value::Array(observations.clone()),
+                self.feedback
+            );
+            if candidate.len() <= 20000 {
+                break candidate;
+            }
+            // Keep each observation visible, marking any shortened source.
+            let entry = observations
+                .iter_mut()
+                .max_by_key(|e| e["excerpt"].as_str().map_or(0, str::len))?;
+            let text = entry["excerpt"].as_str()?;
+            if text.len() <= 256 {
+                return None;
+            }
+            let mut end = text.len() / 2;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            entry["excerpt"] = json!(&text[..end]);
+            entry["truncated"] = json!(true);
+        };
         self.turns += 1;
         Some(prompt)
     }
@@ -57,9 +74,15 @@ impl Review {
         if !matches!(tool, "read_file" | "search_files" | "grep_content") {
             return;
         }
-        let key = json!([tool, args]);
+        let mut normalized = args.to_vec();
+        if tool == "read_file" {
+            if let Some(path) = normalized.first_mut() {
+                *path = path.trim_start_matches("workspace:/").to_owned();
+            }
+        }
+        let key = json!([tool, normalized]);
         if self.seen.iter().any(|e| e["operation"] == key) {
-            self.feedback = "Duplicate request. Use the existing observations.".into();
+            self.feedback = "Same file already inspected. Use its excerpt above. Cite the file and decide against the ticket.".into();
             return;
         }
         let receipt = serde_json::from_str::<Value>(result).ok();
@@ -67,7 +90,20 @@ impl Review {
             .as_ref()
             .and_then(|v| v["output"].as_str())
             .unwrap_or(result);
-        let limit = if ok && tool == "read_file" { 3300 } else { 720 };
+        // Include a complete first source when it fits. Bound serialized size
+        // too, since escaped JSON can be much larger than the source.
+        let limit = if ok && tool == "read_file" {
+            if self.reads.is_empty()
+                && result.len() <= 8000
+                && json!(result).to_string().len() <= 9000
+            {
+                8000
+            } else {
+                3300
+            }
+        } else {
+            720
+        };
         let mut end = result.len().min(limit);
         while !result.is_char_boundary(end) {
             end -= 1;
@@ -112,6 +148,27 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reads_complete_medium_source_once_across_path_aliases() {
+        let mut review = Review::default();
+        let source = format!("{}END_MARKER", "é".repeat(3000));
+        for file in ["main.js", "workspace:/main.js"] {
+            review.record("read_file", &[file.into(), "--full".into()], true, &source);
+        }
+        assert_eq!(
+            review
+                .prompt("ticket")
+                .unwrap()
+                .matches("END_MARKER")
+                .count(),
+            1
+        );
+        for file in ["a", "b", "c"] {
+            review.record("read_file", &[file.into()], true, &source);
+        }
+        assert!(review.prompt(&"x".repeat(9000)).unwrap().len() <= 20000);
+    }
+
     #[test]
     fn foundation_needs_a_real_manifest_and_limits_verdict_attempts() {
         let mut review = Review::default();
