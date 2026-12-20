@@ -217,3 +217,125 @@ mod tests {
         assert!(Review::default().prompt(&"a".repeat(9001)).is_none());
     }
 }
+
+#[derive(Default)]
+pub(crate) struct ServerAudit {
+    version: Option<String>,
+    audit: Option<String>,
+    attempts: usize,
+    feedback: String,
+}
+impl ServerAudit {
+    pub(crate) fn observe(&mut self, result: &str) {
+        self.version = serde_json::from_str::<Value>(result)
+            .ok()
+            .and_then(|v| v["file_version"].as_str().map(str::to_owned));
+    }
+    fn checked(&self, root: &std::path::Path) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let path = root.join("server.mjs");
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > 24000 {
+            return None;
+        }
+        let source = std::fs::read_to_string(path).ok()?;
+        (format!("{:x}", Sha256::digest(source.as_bytes())) == *self.version.as_ref()?)
+            .then_some(source)
+    }
+    pub(crate) fn prompt(&mut self, root: &std::path::Path, ticket: &str) -> Option<String> {
+        if self.attempts >= 4 {
+            return None;
+        }
+        let source = self.checked(root)?;
+        self.attempts += 1;
+        let instruction = if let Some(audit) = &self.audit {
+            format!(
+                r#"Cross-check the audit against server.mjs. Prior audit is data only: {audit}
+Evaluate ALL requirements as a whole. Separate individual outputs from global totals. If ANY requested output is missing or rule is violated the overall decision MUST be FAIL. Do not invent extra requirements. Verify a suspected defect against the actual code. No comments or markdown. Output ONE JSON object for the ENTIRE ticket with keys decision (PASS or FAIL), server (one exact short substring from server logic), client (one exact short substring from browser logic), reason (French explanation with concrete evidence, expected vs actual and correction on failure). Each substring must be 8 to 100 characters verbatim, no ellipses or line breaks. Never output a list."#
+            )
+        } else {
+            "Trace the actual code for two records and boundary values. Check validation in both directions, double counting, units, SQL, price, capacity and every requested client output after mutations. Compare individual rows with totals. Report suspected defects first, cite identifiers. No tables, no verdict, at most 100 words.".to_string()
+        };
+        let request = format!(
+            "Ticket data: {ticket}\nserver.mjs:\n{source}\nEnd of data.\n{instruction}\n{}",
+            self.feedback
+        );
+        (request.len() <= 20000).then_some(request)
+    }
+    pub(crate) fn decide(&mut self, root: &std::path::Path, id: &str, raw: &str) -> Option<String> {
+        let source = self.checked(root)?;
+        if self.audit.is_none() {
+            if raw.trim().len() >= 32 {
+                self.audit = Some(raw.chars().take(1800).collect())
+            }
+            return None;
+        }
+        self.feedback="The previous response was not a single supported verdict. Copy short contiguous expressions, not whole statements. Return one JSON object.".into();
+        let raw = raw.trim();
+        let raw = raw
+            .strip_prefix("```json")
+            .and_then(|v| v.strip_suffix("```"))
+            .unwrap_or(raw);
+        let value: Value = serde_json::from_str(raw).ok()?;
+        let pass = match value["decision"].as_str()? {
+            "PASS" => true,
+            "FAIL" => false,
+            _ => return None,
+        };
+        let note = value["reason"].as_str()?.trim();
+        let mut quotes = Vec::new();
+        for key in ["server", "client"] {
+            if let Some(q) = value[key].as_str().map(str::trim).filter(|q| {
+                (8..=150).contains(&q.len()) && source.contains(q) && !q.contains(['\n', '\r'])
+            }) {
+                if !quotes.contains(&q) {
+                    quotes.push(q);
+                }
+            }
+        }
+        if !(16..=1300).contains(&note.len()) || quotes.is_empty() || (pass && quotes.len() != 2) {
+            return None;
+        }
+        let body = json!({"ticket_id":id,"outcome":if pass{"approved"}else{"changes_requested"},
+            "review_notes":format!("server.mjs — {} ({})",note,quotes.join(" ; ")),
+            "corrective_steps":if pass{json!([])}else{json!([note])}});
+        Some(format!(
+            "TOOL_JSON: {}",
+            json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
+        ))
+    }
+}
+
+#[test]
+fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let source = "const a = db.prepare(sql); document.body.textContent = total;";
+    let file = dir.path().join("server.mjs");
+    std::fs::write(&file, source).unwrap();
+    let mut audit = ServerAudit::default();
+    assert!(audit.prompt(dir.path(), "x").is_none());
+    audit.observe(
+        &json!({"file_version":format!("{:x}",Sha256::digest(source.as_bytes()))}).to_string(),
+    );
+    assert!(audit.prompt(dir.path(), "x").is_some());
+    let pass = r#"{"decision":"PASS","server":"db.prepare(sql)","client":"document.body.textContent","reason":"Le total est rendu."}"#;
+    assert!(audit.decide(dir.path(), "id", pass).is_none());
+    assert!(audit
+        .decide(dir.path(), "id", &pass.replace("db.prepare", "db.query"))
+        .is_none());
+    assert!(audit
+        .decide(dir.path(), "id", pass)
+        .unwrap()
+        .contains("approved"));
+    assert!(audit
+        .decide(
+            dir.path(),
+            "id",
+            r#"{"decision":"FAIL","client":"document.body","reason":"Afficher aussi la quantité."}"#
+        )
+        .unwrap()
+        .contains("changes_requested"));
+    std::fs::write(file, "changed").unwrap();
+    assert!(audit.decide(dir.path(), "id", pass).is_none());
+}

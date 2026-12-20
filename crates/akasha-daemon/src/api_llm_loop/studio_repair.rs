@@ -359,3 +359,29 @@ fn bounded_repair_has_no_tool_or_path_choice() {
     r.path = "src/test/App.tsx".into();
     assert!(r.source_call(text).is_none());
 }
+
+// Detect sustained periodic output, not ordinary repeated lines of code.
+pub(crate) fn looping(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    if bytes.len() < 384 {
+        return false;
+    }
+    let tail = &bytes[bytes.len() - 384..];
+    (2..=64).any(|period| {
+        tail[period..] == tail[..384 - period]
+            && tail[..period].iter().any(u8::is_ascii_alphabetic)
+            && tail[..period]
+                .iter()
+                .any(|c| matches!(c, b',' | b';' | b' ' | b'\n' | b'.' | b'('))
+    })
+}
+#[test]
+fn repeated_generation_is_distinct_from_repeated_layout() {
+    assert!(looping(&"a,b,c,".repeat(100)));
+    assert!(looping(&"prix,total,".repeat(50)));
+    assert!(!looping(&"    ".repeat(200)));
+    assert!(!looping(&"prix,total,".repeat(4)));
+    assert!(!looping(
+        &(0..500).map(|i| format!("v{i},")).collect::<String>()
+    ));
+}
