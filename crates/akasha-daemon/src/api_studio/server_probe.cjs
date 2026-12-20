@@ -26,7 +26,11 @@ async function exercise(){
  const initial=await api();
  await page.goto(base);
  const fields=page.locator('input:visible');
- if(await fields.count()!==2){result.unsupported='Formulaire différent du contrat à deux champs';return}
+ const count=await fields.count();
+ const deleteId=count===3 && await fields.nth(2).evaluate(el=>
+  ['number','text'].includes(el.type) && (el.name==='id'||/^(delete|remove)[-_]?id$/i.test(el.id)) &&
+  el.form && !!el.form.querySelector('button') && /supprimer/i.test(el.form.innerText));
+ if(count!==2&&!deleteId){result.unsupported='Formulaire non reconnu';return}
  const name=fields.nth(0),num=fields.nth(1);
  if(await num.getAttribute('type')!=='number'){result.unsupported='Champ numérique non identifié';return}
  const min=Number(await num.getAttribute('min')||options.min||1),max=Number(await num.getAttribute('max')||options.max||100);
@@ -79,7 +83,11 @@ async function exercise(){
  const restored=(await page.locator('body').innerText());
  if(!check('persistence',fs.existsSync(db)&&fs.readFileSync(db).subarray(0,15).toString()==='SQLite format 3'&&rows.length===second.length&&second.every(x=>rows.some(y=>y.name===x.name&&y.id===x.id))&&restored.includes('Orion'),'Données perdues après redémarrage SQLite'))return;
  if(!check('controls',await buttons.count()>0,'Commande Supprimer introuvable'))return;
- await buttons.first().click();await wait(300);
+ const remove=async row=>{
+  if(deleteId)await fields.nth(2).fill(String(row.id));
+  await buttons.first().click();await wait(300);
+ };
+ await remove(rows[0]);
  const after=await api();const last=await view();
  result.deleted=rows.filter(x=>!after.some(y=>y.id===x.id)).map(x=>x.name).slice(0,3);
  result.kept=after.map(x=>x.name).slice(0,3);
@@ -87,7 +95,7 @@ async function exercise(){
  // A second independent sequence covers large values and non-linear ceilings.
  // Report observed outcomes; the numeric range alone never implies a global limit.
  if(options.max && !initial.length && after.length===1 && await buttons.count()===1){
-  await buttons.first().click();await wait(300);
+  await remove(after[0]);
   if((await api()).length)return;
   const high=Number(options.max),low=Number(options.min);
   const series=[high,Math.max(low,Math.floor(high/2)),low,low,low];
