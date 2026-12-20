@@ -313,7 +313,7 @@ async fn dispatch_idle_projects(
             format!(
                 "{current_ticket_marker}[Revue finale du ticket parent Kanban]\nProjet: {project_id}\nTicket global: {selected_ticket_json}\nTous les tickets enfants liés sont terminés. Tu es le reviewer assigné : vérifie chaque critère du ticket parent à partir des preuves et du dépôt. N'effectue pas une nouvelle implémentation générale. Si les critères sont satisfaits, passe le ticket parent en done avec les preuves observées. Sinon, repasse-le en in_progress et crée ou réactive les tickets de correction manquants sous ce parent; seuls les vrais prérequis de correction vont dans depends_on_ticket_ids. Passage planifié, pas une nouvelle demande utilisateur."
             )
-        } else if selected_agent == Some("studio_reviewer") && selected_ticket.is_some_and(|t| t.status == "review") {
+        } else if selected_agent == Some("studio_reviewer") && selected_ticket.is_some_and(is_review_dispatch) {
             format!(
                 "{current_ticket_marker}[Revue automatique Code Studio]\nProjet: {project_id}\nTicket: {selected_ticket_json}\nInspecte les fichiers avec read_file et compare les critères aux preuves fournies. Tu ne peux ni modifier les fichiers ni exécuter run_command. Termine par un appel natif studio_review_ticket pour ce ticket avec review_notes décrivant les preuves observées et outcome approved si tout est vérifié, sinon changes_requested avec corrective_steps non vide. Un message texte ne valide rien. Passage planifié, pas une nouvelle demande utilisateur."
             )
@@ -489,6 +489,13 @@ fn should_dispatch_pass(ready_ticket_count: usize) -> bool {
     ready_ticket_count > 0
 }
 
+// The message is composed before attach_task restores the persisted phase.
+// Retrying a failed review must use the same compact review path as its first pass.
+fn is_review_dispatch(ticket: &StudioTicket) -> bool {
+    ticket.status == "review"
+        || (ticket.status == "blocked" && ticket.evidence.resume_status.as_deref() == Some("review"))
+}
+
 fn ticket_agent_for_dispatch<'a>(
     ticket: &'a StudioTicket,
     tickets: &[StudioTicket],
@@ -506,7 +513,7 @@ fn ticket_agent_for_dispatch<'a>(
             ticket.review_agent.as_str()
         };
     }
-    if ticket.status == "review" || ticket.evidence.resume_status.as_deref()==Some("review") {
+    if is_review_dispatch(ticket) {
         ticket.review_agent.as_str()
     } else {
         ticket.assigned_agent.as_str()
@@ -1610,6 +1617,11 @@ mod tests {
         assert_eq!(saved.status, "blocked");
         assert_eq!(saved.evidence.resume_status.as_deref(),Some("review"));
         assert_eq!(ticket_agent_for_dispatch(&saved, &[]), "studio_reviewer");
+        assert!(is_review_dispatch(&saved));
+        assert!(is_review_dispatch(&review));
+        let mut correction = saved.clone();
+        correction.evidence.resume_status = Some("in_progress".to_owned());
+        assert!(!is_review_dispatch(&correction));
         assert!(ticket_can_be_retried(
             &saved,
             &root,
