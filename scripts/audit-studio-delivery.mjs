@@ -1,5 +1,5 @@
 // Independent acceptance runner. Plan files live outside the generated project.
-import { readFileSync, mkdtempSync, writeFileSync, rmSync, lstatSync } from 'node:fs';
+import { mkdirSync, readFileSync, mkdtempSync, writeFileSync, rmSync, lstatSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -11,8 +11,8 @@ import { createRequire } from 'node:module';
 import { strict as assert } from 'node:assert';
 import { DatabaseSync } from 'node:sqlite';
 
-const [project, planPath] = process.argv.slice(2);
-assert(project && planPath, 'Usage: node scripts/audit-studio-delivery.mjs PROJECT PLAN.json');
+const [project, planPath, exportPath] = process.argv.slice(2);
+assert(project && planPath, 'Usage: node scripts/audit-studio-delivery.mjs PROJECT PLAN.json [NEW_DIRECTORY]');
 const root = resolve(project);
 const read = name => readFileSync(join(root, name));
 const json = name => JSON.parse(read(name).toString().replace(/^\uFEFF/, ''));
@@ -39,7 +39,7 @@ function inspect() {
   const proof = events.findLast(e => e.ticket_id === t.id && e.event_type === 'studio_release_check' && e.actor === 'daemon')?.payload;
   const approved = t.status === 'done' && t.review_outcome === 'approved' && proof?.passed === true &&
     proof.decision === 'approved' && proof.task === t.related_task_id && proof.revision === digest;
-  return {digest, approved, source:files[0], ticket:t.id, brief:t.description};
+  return {digest, approved, source:files[0], files, ticket:t.id, brief:t.description};
 }
 const dir = mkdtempSync(join(tmpdir(),'studio-acceptance-'));
 let child, browser, page, url;
@@ -143,6 +143,35 @@ try {
   const final=inspect();
   assert.equal(final.digest,initial.digest,'Version modifiée pendant la recette');
   assert(final.approved && initial.approved,'Preuve Kanban absente ou périmée');
+  if(exportPath && !report.errors.length) {
+    // Use the immutable buffers from the start of this run. Never copy a
+    // working database, other project files, or a later edit from disk.
+    const dest=resolve(exportPath);
+    const manifest=JSON.parse(initial.files[2].toString());
+    assert.deepEqual(manifest.scripts,{build:'node --check server.mjs',start:'node server.mjs',test:'node --check server.mjs && node smoke.test.mjs'});
+    assert(!Object.keys(manifest).some(key=>!['private','type','scripts','name','version'].includes(key)),'Manifeste hors contrat');
+    mkdirSync(dest);
+    try {
+      const put=(name,data)=>writeFileSync(join(dest,name),data,{flag:'wx'});
+      ['server.mjs','smoke.test.mjs','package.json'].forEach((name,i)=>put(name,initial.files[i]));
+      put('acceptance.json',bytes);
+      put('start.mjs',readFileSync(new URL('./studio-local-start.mjs',import.meta.url)));
+      put('Lancer.cmd','@echo off\r\ncd /d "%~dp0"\r\nnode start.mjs\r\nif errorlevel 1 pause\r\n');
+      put('README.md',[
+        '# Application locale', '',
+        'Prérequis Windows avec Node.js 22.13 ou supérieur et node:sqlite. Aucune installation npm nécessaire.',
+        'Double-cliquer sur Lancer.cmd ou exécuter `node start.mjs`, puis ouvrir le lien local affiché. Arrêter avec Ctrl+C.',
+        'Le port est choisi automatiquement. Pour le fixer sous PowerShell, utiliser `$env:PORT=3100` avant le démarrage.',
+        'Les données sont créées dans data/application.sqlite. Arrêter le serveur avant de sauvegarder le dossier data.',
+        'Les fichiers acceptance.json et verification.json décrivent la demande et les contrôles réalisés. Relire le cahier des charges avant de partager ce dossier.',
+        'Version vérifiée '+initial.digest
+      ].join('\n'));
+      report.delivery=dest;
+      put('verification.json',JSON.stringify({...report,delivery:undefined,passed:true},null,2));
+    } catch (e) {
+      throw Error('Export incomplet, ne pas utiliser ce dossier : '+e.message);
+    }
+  }
   report.passed=report.errors.length===0;
 } catch(e) { report.errors.push(e.message); }
 finally {

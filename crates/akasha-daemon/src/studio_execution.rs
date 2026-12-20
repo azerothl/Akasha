@@ -466,7 +466,56 @@ impl GoalTracker {
             )?;
             return Ok(GoalBoundary::Budget);
         }
-        let errors = self.verify(root).await;
+        let mut errors = self.verify(root).await;
+        // Never declare a generated server ready on syntax and smoke tests alone.
+        if errors.is_empty()
+            && self
+                .goal
+                .criteria
+                .criteria
+                .iter()
+                .any(|c| c.path.as_deref() == Some("server.mjs"))
+            && self
+                .goal
+                .criteria
+                .criteria
+                .iter()
+                .any(|c| c.argv.as_deref().is_some_and(|a| a == ["npm", "test"]))
+        {
+            if let Some(ticket) = crate::api_studio::studio_list_tickets(root)
+                .into_iter()
+                .find(|t| {
+                    t.creation_key.as_deref() == Some("bootstrap:node-sqlite")
+                        && t.related_task_id.as_deref() == Some(task.to_string().as_str())
+                        && t.status == "in_progress"
+                })
+            {
+                let path = root.join("server.mjs");
+                if !path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 24000)
+                {
+                    return Err("Source serveur non vérifiable".into());
+                }
+                let source = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let probe =
+                    crate::api_studio::server_probe::run(root, &source, &ticket.description)
+                        .await?;
+                outcome.checks.push(json!({"kind":"studio_browser_preflight","cycle":self.state.cycles,"checks":probe["checks"],"errors":probe["errors"]}));
+                for message in probe["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .take(3)
+                {
+                    errors.push(format!("[server.mjs] Navigateur : {message}"));
+                }
+                if std::fs::read_to_string(path).ok().as_deref() != Some(&source) {
+                    return Err("Source modifiée pendant la vérification".into());
+                }
+            }
+        }
         let passed = errors.is_empty();
         outcome
             .checks

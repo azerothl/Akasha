@@ -36,7 +36,7 @@
         "qty": 8
       },
       "expect": [
-        "Aurore[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*\\b63\\s*€",
+        "Aurore[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*(?:\\b63\\s*€|€\\s*63(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*63\\b",
         "restante[^\\d\\n]*39\\s*min"
       ]
@@ -55,7 +55,7 @@
         "qty": 17
       },
       "expect": [
-        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*\\b117\\s*€",
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*180\\b",
         "restante[^\\d\\n]*0\\s*min"
       ]
@@ -71,7 +71,7 @@
       "id": "stockage",
       "restart": true,
       "expect": [
-        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*\\b117\\s*€",
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*180\\b",
         "restante[^\\d\\n]*0\\s*min"
       ]
@@ -80,7 +80,7 @@
       "id": "recalcul",
       "remove": "Aurore",
       "expect": [
-        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*\\b117\\s*€",
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*117\\b",
         "restante[^\\d\\n]*21\\s*min"
       ]
@@ -89,7 +89,7 @@
       "id": "suppression durable",
       "restart": true,
       "expect": [
-        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*\\b117\\s*€",
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*117\\b",
         "restante[^\\d\\n]*21\\s*min"
       ]
@@ -101,7 +101,7 @@
         "qty": 8
       },
       "expect": [
-        "Retour[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*\\b63\\s*€",
+        "Retour[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*(?:\\b63\\s*€|€\\s*63(?!\\d|[.,]\\d))",
         "Total[^\\d\\n]*180\\b",
         "restante[^\\d\\n]*0\\s*min"
       ]

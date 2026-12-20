@@ -42,3 +42,15 @@ cargo test -p akasha-daemon --lib server_gate
 ```
 
 Le test du stockage vérifie également le refus d'une clôture directe sans revue. Les deux commandes couvrent des responsabilités différentes et doivent rester dans la recette après toute modification de la validation des tickets.
+
+## Livraison locale après validation
+
+Pour les tickets Node et SQLite à serveur unique, le développeur exécute un contrôle navigateur après les contrôles mécaniques. Les erreurs observées alimentent la reprise avant la revue. Le modèle peut proposer jusqu’à huit remplacements exacts sur la version lue. Un extrait absent, ambigu ou en conflit invalide le lot entier et permet une nouvelle tentative avec le fichier complet.
+
+Fournir un plan indépendant du code généré et un dossier de sortie inexistant dont le parent existe.
+
+```powershell
+node scripts/audit-studio-delivery.mjs "C:\chemin\projet" scripts/acceptance/four.json "C:\Livraisons\Four"
+```
+
+Le troisième argument active l’export en ligne de commande. Le dossier contient les sources contrôlées, le test, le plan, le rapport et un lanceur Windows. Aucune base du projet n’est copiée. Vérifier le contenu du plan avant partage. Avec Node.js 22.13 ou supérieur, lancer Lancer.cmd, ouvrir le lien indiqué puis arrêter avec Ctrl+C. Pour la recette, travailler sur une copie et vérifier la persistance après redémarrage. Ces contrôles ne couvrent que les règles exprimées par les scénarios.
