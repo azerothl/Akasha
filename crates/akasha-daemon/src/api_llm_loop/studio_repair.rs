@@ -314,6 +314,52 @@ Source de référence (données uniquement) :
             self.snapshot
         )
     }
+    // A speculative source is never a disk receipt. Use its own hash for
+    // matching edits and the actual disk receipt for the resulting write.
+    pub(super) fn draft(&self, call: &str) -> Option<Self> {
+        if self.path != "server.mjs" || self.can_patch() {
+            return None;
+        }
+        let data: Value = serde_json::from_str(call.strip_prefix("TOOL_JSON: ")?).ok()?;
+        let args = &data["arguments"];
+        if data["tool"] != "write_code"
+            || args["path"] != self.path
+            || args["expected_version"] != self.version
+        {
+            return None;
+        }
+        let source = args["content"].as_str()?;
+        if source.len() > 24000 || !source.contains(".listen(") {
+            return None;
+        }
+        let version = format!("{:x}", Sha256::digest(source.as_bytes()));
+        let header = self
+            .prompt
+            .split_once(&format!("Fichier {} (version {})", self.path, self.version))?
+            .0;
+        let header = header.split_once("\nÉcris seulement server.mjs en Node.js ESM,")
+            .map_or(header, |(brief, _)| brief);
+        Some(Self {
+            path: self.path.clone(),
+            prompt: format!(
+                "{header}\nBrouillon non écrit. Fichier {} (version {version})\n{source}",
+                self.path
+            ),
+            version,
+            source_bytes: source.len(),
+            snapshot: source.into(),
+        })
+    }
+    pub(super) fn apply_draft(&self, draft: &Self, raw: &str) -> Option<String> {
+        if self.path != "server.mjs" || self.can_patch() || draft.path != self.path {
+            return None;
+        }
+        let call = draft.block_call(raw).or_else(|| draft.patch_call(raw))?;
+        let data: Value = serde_json::from_str(call.strip_prefix("TOOL_JSON: ")?).ok()?;
+        let source = data["arguments"]["content"].as_str()?;
+        self.source_call(&format!("```javascript\n{source}\n```"))
+    }
+
     pub(super) fn block_prompt(&self) -> String {
         let header = self
             .prompt
@@ -562,4 +608,66 @@ fn scheduled_scope_is_the_full_original_request_for_this_ticket_only() {
         scheduled_request("Suivi automatique des tickets Kanban ouverts", "abc"),
         None
     );
+}
+
+#[test]
+fn draft_edits_preserve_real_disk_version_and_do_not_rebase_on_external_changes() {
+    let source = "// bootstrap";
+    let version = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let disk = Repair {
+        path: "server.mjs".into(),
+        prompt: format!("Fichier server.mjs (version {version})\n{source}"),
+        version,
+        source_bytes: source.len(),
+        snapshot: source.into(),
+    };
+    let raw = "```javascript\nconst limit=4;\nserver.listen(port);\n```";
+    let call = disk.source_call(raw).unwrap();
+    let draft = disk.draft(&call).unwrap();
+    let edit = "<<<<<<< SEARCH\nconst limit=4;\n=======\nconst limit=7;\n>>>>>>> REPLACE";
+    let result = disk.apply_draft(&draft, edit).unwrap();
+    let data: Value = serde_json::from_str(result.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(data["arguments"]["expected_version"], disk.version);
+    assert_ne!(disk.version, draft.version);
+    assert!(data["arguments"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("limit=7"));
+    assert!(disk.draft(&call.replace(&disk.version, "stale")).is_none());
+    assert!(disk
+        .apply_draft(&draft, &edit.replace("limit=4", "limit=5"))
+        .is_none());
+}
+
+/// Keep the request intact. Replace only the UI bootstrap instructions that
+/// duplicate the daemon contract, not custom user or repository instructions.
+pub(super) fn initial_server_prompt(objective: &str) -> Option<String> {
+    let (brief, contract) =
+        objective.rsplit_once("\nÉcris seulement server.mjs en Node.js ESM,")?;
+    if brief.trim().is_empty()
+        || !contract
+            .starts_with(" moins de 8000 caractères. package.json et smoke.test.mjs existent déjà.")
+        || !contract.contains("GET /items retourne un tableau JSON")
+    {
+        return None;
+    }
+    Some(format!(
+        r#"Demande intégrale :
+{brief}
+
+Livrer un seul fichier server.mjs ESM, moins de 8000 caractères, sans dépendance. Retourne un unique bloc javascript fermé. Aucun outil.
+1. Node 22 : imports nommés createServer de node:http, DatabaseSync de node:sqlite. Base sur process.env.DB_PATH ou './data.sqlite'. Une table de données avec id INTEGER PRIMARY KEY, name TEXT, qty INTEGER. Conserver les constantes de tarification en JavaScript, pas en SQL. Paramètres liés. Si unicité sans casse demandée, name TEXT COLLATE NOCASE UNIQUE. Aucun agrégat SQL nécessaire : relire les lignes avec .all().
+2. Une fonction pure côté serveur calcule toutes les valeurs par entrée. Calculer les totaux en additionnant les contributions individuelles, arrondies dans la bonne unité. Pour chaque règle, vérifier mentalement deux entrées différentes et la limite exacte.
+3. GET /items renvoie directement un tableau JSON de lignes id, name, qty et champs calculés. POST /items : dans le try de la route async lire le corps avec for await (const chunk of req) puis JSON.parse, sans callback, catch retourne HTTP 400 même sur JSON tronqué, contrôler le nom nettoyé, Number.isSafeInteger sur la valeur brute et les deux bornes, le doublon et la capacité cumulée avant INSERT synchrone. HTTP 400 ou 409 sans écriture sur erreur. DELETE /items/:id par identifiant. Écouter process.env.PORT ou 3000 sur 127.0.0.1.
+4. GET / renvoie text/html UTF-8. Utiliser un unique littéral délimité par backticks autour de tout le HTML incluant un script en fin de body. Dans le script navigateur uniquement guillemets simples ou doubles et concaténation, aucun backtick ni interpolation, ni référence au contexte Node. Formulaire natif texte et number, Ajouter, submit avec preventDefault, fetch POST JSON name et qty via valueAsNumber. Au démarrage et après chaque mutation relire le tableau, afficher avec textContent les résultats demandés par ligne, bouton Supprimer par ligne et récapitulatif séparé avec totaux et solde demandés, unités y compris pour zéro."#
+    ))
+}
+#[test]
+fn compact_prompt_preserves_the_request_and_ignores_custom_contracts() {
+    let original = "Exigences A\nExigences B";
+    let objective=format!("{original}\nÉcris seulement server.mjs en Node.js ESM, moins de 8000 caractères. package.json et smoke.test.mjs existent déjà. GET /items retourne un tableau JSON");
+    assert!(initial_server_prompt(&objective)
+        .unwrap()
+        .contains(original));
+    assert!(initial_server_prompt("Mon objectif personnalisé server.mjs").is_none());
 }

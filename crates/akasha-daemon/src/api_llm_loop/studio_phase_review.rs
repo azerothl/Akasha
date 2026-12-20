@@ -262,17 +262,37 @@ impl ServerAudit {
         let description = serde_json::from_str::<Value>(ticket).ok()?["description"]
             .as_str()?
             .to_owned();
+        // A blind calculation must precede seeing the implementation's prices.
+        if self.audit.is_none()
+            && observed["rowSamples"].is_array()
+            && observed["errors"] == json!([])
+        {
+            let inputs = observed["rowSamples"]
+                .as_array()?
+                .iter()
+                .map(|r| json!({"name":r["name"],"qty":r["qty"]}))
+                .collect::<Vec<_>>();
+            let inputs = Value::Array(inputs);
+            self.requirement = description.clone();
+            return Some(format!(
+                r#"Original request: {description}
+Inputs: {inputs}
+End of data. Compute each row independently from the original units. Apply rounding separately per row. Return only JSON with a short formula and expected integer cents by name, e.g. {{"formula":"...","expectedCents":{{"Orion":123,"Vega":456}}}}. Never infer from source or previous results. If ambiguous use null."#
+            ));
+        }
         let instruction = if let Some(audit) = &self.audit {
             format!(
                 r#"First check (fallible data): {audit}
-The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Each summary is the end of the page AFTER that attempt. stored is the actual set then. boundaryView is ONLY the final state after ALL attempts, including the last accepted record. Never compare a partial sum to this final view. Separate arithmetic on stored records from invalid admission of a record. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
+Recompute all prices from the requirement independently. A claim of wrong row prices requires expectedCents keyed by name in your JSON, using integer cents. Never repeat an earlier calculation without checking units. The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Each summary is the end of the page AFTER that attempt. stored is the actual set then. boundaryView is ONLY the final state after ALL attempts, including the last accepted record. Never compare a partial sum to this final view. Separate arithmetic on stored records from invalid admission of a record. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
             )
         } else {
             "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. The boundary sequence starts from empty. Entries in passedChecks succeeded. Never treat them as failures. After deletion use only kept records, not the previous total. Check the NUMBER of records is not replaced by a SUM. Check availability not just usage. Recompute its results separately. No verdict. Use under 160 words.".to_string()
         };
         let pricing = if observed.get("priceEvidence").is_some() {
             "The supplied priceEvidence independently multiplies each explicit rate by its own unit count. Verify counts separately. Do not multiply a per-item charge again by the number of groups. Reuse the same row amounts after deletion."
-        } else {""};
+        } else {
+            ""
+        };
         let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{pricing}\n{instruction}\n{}",self.feedback);
         self.requirement = description;
         (request.len() <= 20000).then_some(request)
@@ -419,9 +439,48 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         } else {
             (quote, note)
         };
+        let mut steps = Vec::new();
+        if !pass {
+            if errors.is_empty() {
+                if let Some(samples) = evidence["rowSamples"].as_array() {
+                    let blind: Value = serde_json::from_str(
+                        self.audit
+                            .as_deref()?
+                            .trim()
+                            .trim_start_matches("```json")
+                            .trim_end_matches("```"),
+                    )
+                    .unwrap_or(Value::Null);
+                    for row in samples {
+                        let name = row["name"].as_str()?;
+                        let measured = row["cents"].as_i64()?;
+                        if let Some(predicted) = blind["expectedCents"][name].as_i64() {
+                            if predicted != measured
+                                && predicted >= 0
+                                && value["expectedCents"][name].as_i64() == Some(predicted)
+                            {
+                                steps.push(format!(
+                                    "[price-check {} {} {} {}]",
+                                    name, row["qty"], measured, predicted
+                                ));
+                            }
+                        }
+                    }
+                    if steps.is_empty()
+                        && (note.contains('€') || note.to_lowercase().contains("euro"))
+                        && note.contains(|c: char| c.is_ascii_digit())
+                        && self.attempts < 4
+                    {
+                        self.feedback="No confirmed discrepancy in row prices. Recheck quantities and units. Include expectedCents for a wrong row price. Distinguish other defects from prices.".into();
+                        return None;
+                    }
+                }
+            }
+            steps.push(format!("{} : {}", quote, note));
+        }
         let body = json!({"ticket_id":id,"outcome":if pass{"approved"}else{"changes_requested"},
             "review_notes":format!("server.mjs vérifié dans le navigateur — {} — {}",quote,note),
-            "corrective_steps":if pass{json!([])}else{json!([format!("{} : {}",quote,note)])}});
+            "corrective_steps":steps});
         Some(format!(
             "TOOL_JSON: {}",
             json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
@@ -496,4 +555,40 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         .contains("changes_requested"));
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());
+}
+
+#[test]
+fn blind_row_check_hides_rendered_prices_and_binds_the_confirmed_delta() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let source = "server.listen(port);";
+    std::fs::write(dir.path().join("server.mjs"), source).unwrap();
+    let mut audit = ServerAudit::default();
+    audit.observe(
+        &json!({"file_version":format!("{:x}",Sha256::digest(source.as_bytes()))}).to_string(),
+    );
+    let request = r#"{"description":"Afficher le prix total"}"#;
+    audit.observation = Some(json!({"views":["Orion","Orion 971 €","Vega"],"errors":[],
+        "rowSamples":[{"name":"Orion","qty":2,"cents":97100},{"name":"Vega","qty":4,"cents":800}]}));
+    let blind = audit.prompt(dir.path(), request).unwrap();
+    assert!(!blind.contains("971"));
+    assert!(audit
+        .decide(
+            dir.path(),
+            "id",
+            r#"{"expectedCents":{"Orion":400,"Vega":800}}"#
+        )
+        .is_none());
+    audit.prompt(dir.path(), request).unwrap();
+    let mut verdict = json!({"decision":"FAIL","requirement":"prix total","stage":"both","observed":"Orion 971 €",
+        "reason":"Orion devrait coûter 4 € et non 971 €","expectedCents":{"Orion":401}});
+    assert!(audit
+        .decide(dir.path(), "id", &verdict.to_string())
+        .is_none());
+    verdict["expectedCents"]["Orion"] = json!(400);
+    let call = audit
+        .decide(dir.path(), "id", &verdict.to_string())
+        .unwrap();
+    assert!(call.contains("[price-check Orion 2 97100 400]"));
+    assert!(!call.contains("[price-check Vega"));
 }

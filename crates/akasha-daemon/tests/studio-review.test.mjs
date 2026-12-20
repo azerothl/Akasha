@@ -115,3 +115,32 @@ test("two additive rates use their respective counts regardless of row order", (
   assert.equal(check(brief,rows,["B","A"],amounts),undefined);
   assert.equal(check(brief.replace("par module","par pièce"),rows,lines,amounts),undefined);
 });
+
+test("capacity is filled exactly only when input and capacity share a unit", () => {
+  const script=source("server_probe.cjs");
+  const plan=new Function(script.slice(script.indexOf("function exactFill("),
+    script.indexOf("async function capacityChallenge("))+";return exactFill;")();
+  const options={strictRange:true,min:1,max:24,capacity:true,limit:31,unit:"visiteurs",pricingBrief:"de 1 à 24 visiteurs entiers (qty)"};
+  assert.deepEqual(plan(options),[16,15]);
+  assert.equal(plan({...options,unit:"minutes"}),undefined);
+  assert.equal(plan({...options,capacity:false}),undefined);
+  assert.equal(plan({...options,min:18}),undefined);
+  assert.equal(plan({...options,limit:240}),undefined);
+});
+
+test("labelled currency columns bind prices by name without confusing totals", async () => {
+  const script=source("server_probe.cjs");
+  const check=new Function("page","result","options",script.slice(script.indexOf("function additivePrices("),
+    script.indexOf("function checkCapacitySnapshot("))+";return checkPrices;") ;
+  const rows=[{name:"A",qty:1},{name:"B",qty:3}];
+  for(const [label,total,ok] of [["Euros","18.00",true],["Minutes","18.00",false],["Euros","19.00",false]]){
+    const row=(values,header=false)=>({cells:values.map(innerText=>({innerText})),querySelector:()=>header});
+    const tables=[{rows:[row(["Nom",label],true),row(["B","12,00"]),row(["A","6.00"])]}];
+    const page={getByRole:()=>({evaluateAll:async()=>["B 12,00","A 6.00"]}),
+      locator:()=>({innerText:async()=>"Total minutes: 18 | Total euros: "+total,evaluateAll:(fn,names)=>fn(tables,names)})};
+    const result={checks:[],errors:[]};
+    await check(page,result,{rowPrices:true,pricingBrief:""})(rows);
+    assert.equal(result.lineEvidence,ok);
+    if(ok)assert.deepEqual(result.rowSamples.map(x=>x.cents),[600,1200]);
+  }
+});

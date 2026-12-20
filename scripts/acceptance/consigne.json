@@ -1,0 +1,116 @@
+{
+  "brief": "Consigne ferroviaire. Chaque voyageur dépose de 1 à 22 valises entières (qty). Le tarif est de 4 euros par valise. Au-delà de 10 valises pour un même voyageur, ajouter une seule fois 7 euros de frais de manutention à sa facture. Capacité totale de 28 valises. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 23
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 11
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b11\\b",
+        "Aurore[^\\n]*(?:(?<![\\d.,])51\\s*(?:€|euros?)|€\\s*[:=]?\\s*51(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])51\\s*(?:€|euros?)|€\\s*[:=]?\\s*51(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*17\\s*valise"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 17
+      },
+      "expect": [
+        "Rive[^\\n]*\\b17\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])126\\s*(?:€|euros?)|€\\s*[:=]?\\s*126(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*valise"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b17\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])126\\s*(?:€|euros?)|€\\s*[:=]?\\s*126(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*valise"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b17\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*11\\s*valise"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b17\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])75\\s*(?:€|euros?)|€\\s*[:=]?\\s*75(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*11\\s*valise"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 11
+      },
+      "expect": [
+        "Retour[^\\n]*\\b11\\b",
+        "Retour[^\\n]*(?:(?<![\\d.,])51\\s*(?:€|euros?)|€\\s*[:=]?\\s*51(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])126\\s*(?:€|euros?)|€\\s*[:=]?\\s*126(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*valise"
+      ]
+    }
+  ]
+}

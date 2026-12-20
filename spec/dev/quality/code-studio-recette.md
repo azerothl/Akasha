@@ -65,3 +65,15 @@ Tester dans un répertoire de données isolé avec le Kanban activé. Conserver 
 - Vérifier le résultat final sur une copie de chaque serveur avec les plans indépendants dans scripts/acceptance. Les plans tirages, navettes et reliure couvrent respectivement les paliers, les arrondis par ligne et les lots complets. Ils ne sont jamais fournis au modèle.
 
 Une reprise automatique du même point interrompu est tentée au plus une fois par tâche et par démarrage. Les conditions de version des fichiers, de périmètre et de budget restent applicables.
+
+## Mesurer le premier essai et les corrections du reviewer
+
+Utiliser des projets vides et conserver le même modèle. Ne fournir au générateur que le texte de la demande. Pour chaque projet, compter séparément les propositions avant écriture, les fichiers réellement écrits et les demandes de correction après revue.
+
+- Le premier événement studio_candidate_started marque la première proposition exécutable. Une réponse du modèle mal formée peut précéder cet événement. Compter aussi les appels au modèle.
+- Un événement studio_candidate_rejected signale un échec en environnement temporaire. Aucun succès au premier jet ne doit être compté si une proposition a été rejetée. Le meilleur brouillon local est conservé en mémoire pendant la tâche. Les corrections restent soumises à la version du fichier réel.
+- Après studio_candidate_checked, vérifier la première écriture effective et la comparer au fichier final. Une écriture reste soumise aux permissions et au contrôle de version. Rejouer les tests métier indépendants sur les deux si elles diffèrent.
+- Pour des montants par ligne identifiables, la première estimation de la revue reçoit seulement la demande et les entrées. Le verdict suivant reçoit les observations. Si les contrôles exécutables étaient tous au vert, les deux estimations doivent concorder pour autoriser le changement d’un montant observé. L’autorisation ne vaut que pour la ligne, la quantité et les deux montants concernés. Un accord entre deux appels au même modèle reste faillible.
+- Quand la capacité et la quantité utilisent explicitement la même unité et que la limite est atteignable en cinq ajouts au plus, la sonde vérifie le remplissage exact puis tente une entrée supplémentaire via HTTP. Pour les conversions et règles métier, les plans indépendants restent nécessaires.
+
+Une validation complète exige une revue liée à la révision actuelle et une recette indépendante. Conserver les échecs de campagne même si une génération ultérieure passe.

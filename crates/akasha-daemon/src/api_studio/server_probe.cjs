@@ -8,16 +8,25 @@ for(const key of ['blank','unique','integer'])if(options[key])result.required.pu
 if(options.integer)result.required.push('apiInteger');
 if(options.strictRange)result.required.push('lowerBound','upperBound');
 const sameRows=(a,b)=>a.length===b.length&&a.every(x=>b.some(y=>x.id===y.id&&x.name===y.name&&x.qty===y.qty));
-let child,browser,page,base;
+let child,browser,page,base,startError='';
 const check=(id,ok,why)=>{if(ok)result.checks.push(id);else result.errors.push(why);return ok};
-const api=async()=>{const r=await fetch(base+'/items',{signal:AbortSignal.timeout(2000)});if(!r.ok)throw Error('GET /items '+r.status);const rows=await r.json();if(!Array.isArray(rows))throw Error('GET /items doit répondre par un tableau');return rows};
+async function request(url, options) {
+ try { return await fetch(url,options) }
+ catch (err) {
+  const hint=options?.body==='{'?' JSON mal formé, intercepter JSON.parse dans le traitement du corps et répondre 400 sans arrêt.':'';
+  throw Error((options?.method||'GET')+' '+new URL(url).pathname+hint+' '+err.message);
+ }
+}
+const api=async()=>{const r=await request(base+'/items',{signal:AbortSignal.timeout(2000)});if(!r.ok)throw Error('GET /items '+r.status);const rows=await r.json();if(!Array.isArray(rows))throw Error('GET /items doit répondre par un tableau');return rows};
 async function stop(){
  if(child && child.exitCode===null && !child.signalCode){const end=once(child,'exit');child.kill();await end}
 }
 async function start(){
  const socket=require('node:net').createServer().listen(0,'127.0.0.1');await once(socket,'listening');
  const port=socket.address().port;await new Promise(r=>socket.close(r));base='http://127.0.0.1:'+port;
- child=spawn(process.execPath,['--permission','--allow-fs-read='+dir,'--allow-fs-write='+dir,'server.mjs'],{windowsHide:true,cwd:dir,env:{SystemRoot:process.env.SystemRoot,DB_PATH:db,PORT:String(port)},stdio:'ignore'});
+ child=spawn(process.execPath,['--permission','--allow-fs-read='+dir,'--allow-fs-write='+dir,'server.mjs'],{windowsHide:true,cwd:dir,env:{SystemRoot:process.env.SystemRoot,DB_PATH:db,PORT:String(port)},stdio:['ignore','ignore','pipe']});
+ startError='';
+ child.stderr.on('data',chunk=>{startError=(startError+chunk.toString()).slice(-1600)});
  for(let i=0;i<45;i++){await wait(80);if(child.exitCode!==null)break;try{if((await fetch(base,{signal:AbortSignal.timeout(800)})).ok)return true}catch{}}
  return false;
 }
@@ -26,6 +35,36 @@ async function view(){
  result.views.push(text);return text;
 }
 // Only use unambiguous per-record counts in the explicit capacity unit.
+// An API can bypass browser-only limits. Fill exactly to capacity and
+// challenge one additional valid row only if both units are identical.
+function exactFill(o){
+ if(!o.capacity||!o.strictRange||!o.unit||!o.limit||!o.pricingBrief)return;
+ const qty=o.pricingBrief.match(/\d+\s+(\p{L}+)\s+(?:entiers|entières)\s*\(qty\)/u);
+ if(!qty || qty[1].replace(/s$/,'')!==o.unit.replace(/s$/,''))return;
+ const n=Math.ceil(o.limit/o.max);
+ if(!Number.isSafeInteger(n)||n<1||n>5||o.min<1||n*o.min>o.limit)return;
+ return Array.from({length:n},(_,i)=>Math.floor(o.limit/n)+(i<o.limit%n?1:0));
+}
+async function capacityChallenge(payload){
+ const sizes=exactFill(options);
+ if(!sizes||!payload||!Number.isSafeInteger(payload.qty))return;
+ const send=(name,qty)=>request(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name,qty}),signal:AbortSignal.timeout(2000)});
+ let rows=await api();
+ if(rows.length)return;
+ for(const [i,x] of sizes.entries()){
+   const name='Cap'+String.fromCharCode(65+i);
+   const response=await send(name,x);
+   const next=await api();
+   if(!response.ok||next.length!==rows.length+1||!next.some(row=>row.name===name&&row.qty===x)){
+     result.errors.push('La somme exacte '+sizes.join(' + ')+' = '+options.limit+' '+options.unit+' doit être autorisée. Échec sur '+name+' : HTTP '+response.status+'. Vérifier la borne inclusive et le cumul réel.');return;
+   }
+   rows=next;
+ }
+ const response=await send('CapPlus',options.min);
+ const next=await api();
+ check('capacityApi',response.status>=400&&response.status<500&&sameRows(rows,next),
+  'Dépassement côté serveur : '+sizes.join(' + ')+' + '+options.min+' > '+options.limit+' '+options.unit+'. HTTP '+response.status+'. Rejeter en 4xx sans écriture. Vérifier la somme SQLite avec un alias explicite, puis comparer avant insertion.');
+}
 async function checkLimit(rows){
  if(!options.capacity||!options.limit||!options.unit||!rows.length||result.errors.some(e=>e.startsWith('Cumul ')))return;
  const unit=options.unit.replace(/s$/,'');
@@ -64,7 +103,7 @@ function additivePrices(brief,rows,lines,amounts){
  for(const row of rows){
    const i=lines.findIndex(t=>t.includes(row.name));
    if(i<0||!Number.isSafeInteger(row.qty)||row.qty<0||row.qty>1000000)return;
-   const numbers=[...lines[i].toLowerCase().matchAll(new RegExp('(?:^|[^\\p{L}])'+other+'s?\\s*[:=]\\s*(\\d{1,6})(?![\\d.,])','gu'))];
+   const numbers=[...lines[i].toLowerCase().matchAll(new RegExp('(?:^|[^\\p{L}])'+other+'s?(?:\\s*[:=]\\s*|\\s+)(\\d{1,6})(?![\\d.,])','gu'))];
    if(numbers.length!==1)return;
    const pieces=terms.map(([rate,unit])=>({rate,unit,n:unit===count?row.qty:Number(numbers[0][1])}));
    const expected=pieces.reduce((sum,t)=>sum+t.rate*t.n,0);
@@ -85,6 +124,11 @@ async function checkPrices(rows){
  const cents=t=>[...t.matchAll(/(?:€\s*[:=]?\s*(\d+(?:[.,]\d{1,2})?)|(\d+(?:[.,]\d{1,2})?)\s*(?:€|euros?\b))/gi)].map(m=>Math.round(Number((m[1]||m[2]).replace(',','.'))*100));
  const body=await page.locator('body').innerText();
  const amounts=lines.map(cents);
+ if(options.rowPrices && amounts.every(v=>v.length===1)){
+   const samples=rows.map(({name,qty})=>({name,qty,cents:amounts[lines.findIndex(t=>t.includes(name))][0]}));
+   if(samples.every(x=>Number.isSafeInteger(x.qty)&&Number.isSafeInteger(x.cents)))
+     result.rowSamples=samples.sort((a,b)=>a.name.localeCompare(b.name));
+ }
  const pricing=additivePrices(options.pricingBrief,rows,lines,amounts);
  if(pricing){
    result.priceEvidence=pricing;
@@ -108,7 +152,9 @@ async function checkPrices(rows){
    const header=[...table.rows].find(r=>r.querySelector('th'));
    if(!header)continue;
    const cols=[...header.cells].map(c=>c.innerText.trim());
-   const idx=cols.findIndex(t=>/^(?:prix|coût|tarif|montant)(?: final| net)?(?: en euros| \(€\))?$/i.test(t));
+   const monetary=cols.map((t,i)=>/^(?:€|euros?|eur|(?:prix|coût|tarif|montant)(?: final| net)?(?: en euros| \(€\))?)$/i.test(t)?i:-1).filter(i=>i>=0);
+   if(monetary.length!==1)continue;
+   const idx=monetary[0];
    if(idx<0)continue;
    const values=names.map(name=>{
     const row=[...table.rows].find(r=>[...r.cells].some(c=>c.innerText.trim()===name));
@@ -121,7 +167,11 @@ async function checkPrices(rows){
  if(tableAmounts&&options.rowPrices&&!options.rowDiscount){
   const summary=body.split(/\n/).filter(t=>/total/i.test(t)&&!rows.some(r=>t.includes(r.name)));
   const expected=tableAmounts.reduce((x,y)=>x+y,0);
-  if(summary.flatMap(cents).includes(expected)){
+  const samples=rows.map(({name,qty},i)=>({name,qty,cents:tableAmounts[i]}));
+  if(samples.every(x=>Number.isSafeInteger(x.qty)&&Number.isSafeInteger(x.cents)))
+   result.rowSamples=samples.sort((a,b)=>a.name.localeCompare(b.name));
+  const totals=summary.flatMap(t=>cents(t.replace(/\btotal\s+(?:en\s+)?(?:euros?|eur)\s*[:=]\s*/gi,'Total €: ')));
+  if(totals.includes(expected)){
    result.checks.push('currencyTotal');
    result.lineEvidence=true;
   }else if(!cents(body).length&&summary.length===1&&/^\s*total\s+\p{L}+\s*:\s*\d+\s*$/iu.test(summary[0])&&
@@ -190,9 +240,12 @@ function checkCapacitySnapshot(stage,before,after){
  }
 }
 async function exercise(){
- if(!check('start',await start(),'Serveur inaccessible sur PORT'))return;
+ if(!check('start',await start(),'Serveur inaccessible sur PORT. '+startError.split('\n').filter(t=>/Error|server\.mjs/.test(t)).join(' ').slice(0,420)))return;
  const initial=await api();
  if(initial.length!==0){result.errors.push('La base de contrôle neuve contient déjà des lignes. Vérifier DB_PATH et GET /items.');return}
+ const malformed=await request(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:'{',signal:AbortSignal.timeout(2000)});
+ if(!check('malformedJson',malformed.status>=400&&malformed.status<500&&sameRows(initial,await api()),
+    'JSON mal formé : HTTP '+malformed.status+'. Intercepter JSON.parse et répondre 400 sans écriture.'))return;
  const initialPage=await page.goto(base);
  if(initialPage?.headers()['content-type']?.startsWith('text/plain')&&/<(?:html|form)\b/i.test(await page.locator('body').innerText())){
   result.errors.push('Page HTML servie en text/plain. Répondre avec Content-Type text/html; charset=utf-8 sur GET / afin que le navigateur affiche le formulaire.');
@@ -219,7 +272,7 @@ async function exercise(){
  if(options.integer){
   const bad=await add('Fraction',a+0.5);
   check('integer',bad.length===initial.length,'Le formulaire a enregistré une fraction ou sa valeur tronquée');
-  if(bad.length!==initial.length){for(const x of bad)if(x.name==='Fraction')await fetch(base+'/items/'+encodeURIComponent(x.id),{method:'DELETE'});await page.reload()}
+  if(bad.length!==initial.length){for(const x of bad)if(x.name==='Fraction')await request(base+'/items/'+encodeURIComponent(x.id),{method:'DELETE'});await page.reload()}
  }
  let payload;
  page.on('request',req=>{
@@ -232,20 +285,23 @@ async function exercise(){
  if(first.some(row=>row.id==null)&&first.some(row=>row.name==='Orion'&&row.id!=null)){
   result.errors.push('GET /items contient des lignes sans identifiant en plus du premier ajout. Séparer les agrégats des enregistrements manipulables.');return;
  }
- if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),'Ajout de Orion avec '+a+' absent de la page ou de GET /items'))return;
+ if(!check('add',first.some(x=>x.name==='Orion')&&text.includes('Orion'),
+   !payload?'Aucun POST JSON observé. Relier submit à preventDefault et fetch, lire la valeur numérique avec Number(input.value).':
+   !first.some(x=>x.name==='Orion')?'POST envoyé mais ajout absent de GET /items. Vérifier name et qty, la validation et la transaction avant de répondre.':
+   'Ajout enregistré mais invisible. Après await fetch, relire le tableau GET /items et rendre chaque ligne.'))return;
  if((options.blank||options.unique||options.integer)&&(!payload||payload.name!=='Orion'||(options.integer&&Number(payload.qty)!==a)))result.unverifiedInput=true;
  if(payload && payload.name==='Orion'){
   const cases=[];
   if(options.strictRange&&Number(payload.qty)===a){
    for(const [id,value] of [['lowerBound',options.min-1],['upperBound',options.max+1]]){
-    const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:id,qty:value}),signal:AbortSignal.timeout(2000)});
+    const r=await request(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:id,qty:value}),signal:AbortSignal.timeout(2000)});
     const now=await api();
     check(id,r.status>=400&&r.status<500&&sameRows(first,now),'POST /items doit refuser qty='+value+' hors limites sans modifier les données. HTTP '+r.status);
     if(!sameRows(first,now))return;
    }
   }
   if(options.integer && Number(payload.qty)===a){
-   const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:'Decimal',qty:a+0.5}),signal:AbortSignal.timeout(2000)});
+   const r=await request(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:'Decimal',qty:a+0.5}),signal:AbortSignal.timeout(2000)});
    const now=await api();
    check('apiInteger',r.status>=400&&r.status<500&&sameRows(first,now),'POST /items doit refuser qty='+ (a+0.5)+' avant toute conversion ou écriture, HTTP reçu '+r.status);
    if(!sameRows(first,now))return;
@@ -253,7 +309,7 @@ async function exercise(){
   if(options.blank)cases.push(['blank','   ','Nom vide accepté']);
   if(options.unique)cases.push(['unique',options.fold?'orion':'Orion',options.fold?'POST /items a accepté orion après Orion. Comparer les noms sans distinction de casse avant insertion.':'Doublon Orion accepté']);
   for(const [id,value,reason] of cases){
-   const r=await fetch(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:value}),signal:AbortSignal.timeout(2000)});
+   const r=await request(base+'/items',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...payload,name:value}),signal:AbortSignal.timeout(2000)});
    const now=await api();
    check(id,r.status>=400&&r.status<500&&sameRows(first,now),reason);
    if(!sameRows(first,now))return;
@@ -333,6 +389,14 @@ async function exercise(){
  if(options.max && !initial.length && after.length===1 && await buttons.count()===1){
   await remove(after[0]);
   if((await api()).length)return;
+  if(exactFill(options)){
+    await capacityChallenge(payload);
+    if(result.errors.length)return;
+    const fixtures=await api();
+    for(const row of fixtures)await request(base+'/items/'+encodeURIComponent(row.id),{method:'DELETE',signal:AbortSignal.timeout(2000)});
+    if((await api()).length){result.errors.push('Suppression par identifiant impossible après la limite exacte.');return;}
+    await page.reload();
+  }
   const high=Number(options.max),low=Number(options.min);
   const series=[high,Math.max(low,Math.floor(high/2)),low,low,low];
   result.boundary=[];
@@ -357,7 +421,8 @@ async function exercise(){
   await page.route('**/*',r=>new URL(r.request().url()).origin===base?r.continue():r.abort());
   page.on('dialog',d=>d.accept().catch(()=>{}));
   page.on('pageerror',err=>{const message='Erreur navigateur : '+err.message.slice(0,140);if(!result.errors.includes(message)&&result.errors.length<6)result.errors.push(message)});
-  try{await exercise()}catch(e){result.errors.push(String(e.message).slice(0,150))}
+  try{await exercise()}catch(e){const trace=startError.split('\n').filter(t=>/Error:|at .*server\.mjs/.test(t)).join(' ').slice(0,320);
+   result.errors.push((String(e.message).slice(0,180)+' '+trace).trim())}
  }finally{await stop();await browser.close()}
  console.log('STUDIO_RESULT '+JSON.stringify(result))
 })().catch(e=>{console.error(String(e.message).slice(0,300));process.exitCode=2});
