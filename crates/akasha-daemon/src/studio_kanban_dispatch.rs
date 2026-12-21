@@ -155,7 +155,10 @@ async fn dispatch_idle_projects(
         // reconciliation can create a second task for the same effects.
         let mut reserved = false;
         for ticket in &tickets_before_reconciliation {
-            if !matches!(ticket.status.as_str(), "in_progress" | "review") {
+            let blocked = ticket.status == "blocked"
+                && matches!(ticket.evidence.resume_status.as_deref(), Some("review" | "in_progress"))
+                && has_automatic_failure_for_current_task(ticket, &root);
+            if !blocked && !matches!(ticket.status.as_str(), "in_progress" | "review") {
                 continue;
             }
             let Some(id) = ticket.related_task_id.as_deref() else {
@@ -171,13 +174,12 @@ async fn dispatch_idle_projects(
                 reserved = true;
                 break;
             };
-            match store.has_event(task, "studio_restart_interrupted") {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => {
-                    reserved = true;
-                    break;
-                }
+            let legacy = !store.has_event(task, "studio_restart_interrupted").unwrap_or(false);
+            if legacy && !studio_list_ticket_events(&root, &ticket.id).iter().any(|e| {
+                e.event_type == "ticket_dispatch_scheduled"
+                    && e.payload.as_ref().and_then(|v| v["task_id"].as_str()) == Some(id)
+            }) {
+                continue;
             }
             let Ok(Some(row)) = store.get(task) else {
                 reserved = true;
@@ -195,6 +197,32 @@ async fn dispatch_idle_projects(
                 if log["unknown_count"] == 0 {
                     match cp {
                         Some(c) if c.waiting.is_none() && c.phase.starts_with("interrupted:") => {
+                            if c.project_id != project_id || c.agent != row.assigned_agent
+                                || c.agent != ticket_agent_for_dispatch(ticket, &tickets_before_reconciliation)
+                            {
+                                continue;
+                            }
+                            if legacy {
+                                if !c.session_id.starts_with(&format!("studio-kanban-{project_id}-"))
+                                    || store.has_event(task, "studio_ticket_link").unwrap_or(true)
+                                {
+                                    continue;
+                                }
+                                let now = chrono::Utc::now().to_rfc3339();
+                                if store.insert_event(task, "studio_ticket_link",
+                                    Some(&serde_json::json!({"ticket_id": ticket.id})), &now).is_err()
+                                    || store.insert_event(task, "studio_restart_interrupted", None, &now).is_err()
+                                {
+                                    reserved = true;
+                                    break;
+                                }
+                            }
+                            if blocked && api_studio::studio_attach_task_to_ticket(
+                                &root, &ticket.id, id, "kanban_scheduler",
+                            ).is_err() {
+                                reserved = true;
+                                break;
+                            }
                             if !resumed.contains(&task) && main_agent.resume_task(store_path, task).is_ok() {
                                 resumed.insert(task);
                                 let _ = store.insert_event(
@@ -423,7 +451,7 @@ async fn dispatch_idle_projects(
             });
         let correction = selected_ticket.zip(selected_agent)
             .and_then(|(ticket, agent)| local_correction_goal(&root, ticket, agent));
-        let tracked_correction = correction.is_some();
+
         if let Some(mut goal) = correction {
             // The compact worker receives the goal, not the scheduler's
             // message. Retain the last failed assertion across task boundaries.
@@ -455,7 +483,7 @@ async fn dispatch_idle_projects(
             Ok(task_id) => {
                 if let Some(ticket) = selected_ticket {
                     let _ = api_studio_event(&root, ticket, task_id, project_id.as_str());
-                    if tracked_correction {
+                    {
                         if let Err(error) = TaskStore::open(store_path).and_then(|store| {
                             store.insert_event(
                                 task_id,
@@ -464,7 +492,7 @@ async fn dispatch_idle_projects(
                                 &chrono::Utc::now().to_rfc3339(),
                             )
                         }) {
-                            tracing::warn!(%task_id, %error, "Could not link scheduled correction");
+                            tracing::warn!(%task_id, %error, "Could not link scheduled task");
                         }
                     }
                     let _ = api_studio::studio_attach_task_to_ticket(

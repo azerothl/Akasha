@@ -2494,7 +2494,9 @@ pub(crate) async fn run_message_via_llm(
         .map(|t| super::studio_turn::Review::for_ticket(&t.description));
     let phase_ticket = scheduled_review.as_deref()
         .filter(|_| local_review.is_none() && kanban_budget.is_some()
-            && clean_message.contains("[Revue automatique Code Studio]"))
+            // A restored scheduler review may only have a display label. Its
+            // persisted ticket, project, assignment and phase were checked above.
+            && (restored_ticket.is_some() || clean_message.contains("[Revue automatique Code Studio]")))
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
         .map(|t| serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
             "criteria":t.acceptance_criteria,"author_report":t.evidence.summary}).to_string());
@@ -2565,6 +2567,12 @@ pub(crate) async fn run_message_via_llm(
     let mut explicit_file_goals=if code_studio_disk_task && !restricted_studio_role && !message.contains("[Délégation obligatoire (Code Studio") && !guidance_changed && !human_history {
         super::studio_completion::file_goals(&task_scope)
     } else {vec![]};
+    let web_delivery = code_studio_disk_task && !local_entry
+        && matches!(assigned_agent.as_str(), "studio_fullstack" | "studio_backend")
+        && {
+            let brief = super::studio_conversation::user_request(&task_scope).to_lowercase();
+            ["serveur", "server", "application web", "web app"].iter().any(|word| brief.contains(word))
+        };
     let explicit_file_literals=if !explicit_file_goals.is_empty() {super::studio_completion::exact_file_literals(&task_scope)}else{vec![]};
 
     let mut reply_text = String::new();
@@ -3283,6 +3291,11 @@ pub(crate) async fn run_message_via_llm(
             let mut workflow_mode=false;
             let mut foundation_verdict = None;
             let server_review = server_ticket && phase_context.is_some() && phase_foundation.is_none();
+            if web_delivery && !focused_file_task {
+                request.system_prompt.get_or_insert_with(String::new).push_str(
+                    "\nFor the requested web work respect the existing stack and user constraints. For a new unconstrained project prefer a small complete implementation using runtime built-ins to minimize installation and tool rounds. Deliver working routes, storage initialization and reachable UI together. Check imports against manifest, form actions against handlers, and all referenced files. For protected changes enforce session, ownership/role and state atomically on the server. Never hardcode session secrets. Before claiming success run a startup and HTTP smoke test on temporary data, including denial cases for a second account and forbidden transitions when relevant. Report unverified behavior explicitly."
+                );
+            }
             let server_read = server_review && !scheduled_review_reads.contains("server.mjs")
                 && turn_tool_names.as_ref().is_some_and(|tools|tools.iter().any(|t|t=="read_file"))
                 && round < max_tool_rounds;
@@ -5848,7 +5861,9 @@ pub(crate) async fn run_message_via_llm(
                                                 .is_ok()
                                             {
                                                 match tokio::time::timeout(
-                                                    std::time::Duration::from_secs(310),
+                                                    crate::studio_execution::delegation_wait(
+                                                        code_studio_disk_task.then_some(&studio_execution),
+                                                    ).saturating_add(std::time::Duration::from_secs(10)),
                                                     reply_rx,
                                                 )
                                                 .await
@@ -6224,6 +6239,20 @@ pub(crate) async fn run_message_via_llm(
                         if success && actual_tool == "list_tools" && !tool_args.is_empty() {
                             run_outcome.checks.retain(|check|check["kind"]!="native_catalogue_discovery");
                             run_outcome.checks.push(serde_json::json!({"kind":"native_catalogue_discovery","status":"passed","tool":tool_args[0]}));
+                        }
+                        if web_delivery && success && matches!(effective_role_tool, "write_code" | "write_file") {
+                            // Inspect only the just-submitted content. Never read arbitrary paths
+                            // from a generated import or template reference.
+                            let source = tool_args.iter().skip(1).map(String::as_str).collect::<Vec<_>>().join(" ");
+                            if source.contains(":memory:") {
+                                tool_results.push("Storage check: :memory: loses data on restart. If persistence is required, use durable storage and idempotent migrations. Test a restart.".into());
+                            }
+                            if source.contains(".render(") {
+                                tool_results.push("Template check: ensure every rendered view exists at the configured path. Exercise each page over HTTP, verify forms and check conditional controls with two accounts.".into());
+                            }
+                            if source.contains("secret:") || source.contains("SECRET_KEY") {
+                                tool_results.push("Session check: replace literal keys with runtime secrets, never commit credentials.".into());
+                            }
                         }
                         previous_batch_call_succeeded = success;
                         if phase_context.is_some() {

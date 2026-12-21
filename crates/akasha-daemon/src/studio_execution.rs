@@ -251,6 +251,14 @@ pub(crate) fn delegated_contract(db: &Path, root_task: Uuid) -> Result<Option<Ex
 /// off by the generic five-minute sub-agent timeout. The small grace period
 /// lets the worker return its final status; the root goal still enforces its
 /// original hard deadline.
+pub(crate) fn delegation_wait(execution: Option<&Execution>) -> std::time::Duration {
+    let fallback = if execution.is_some() { 900_000 } else { 300_000 };
+    let configured = crate::latency::env_duration_ms("AKASHA_DELEGATION_COMPLETION_TIMEOUT_MS", fallback);
+    std::time::Duration::from_millis(delegated_completion_timeout_ms(
+        execution, configured.as_millis() as u64,
+    ))
+}
+
 pub(crate) fn delegated_completion_timeout_ms(
     execution: Option<&Execution>,
     default_ms: u64,
