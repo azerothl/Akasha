@@ -33,16 +33,17 @@ function usePrivacy(fetchEndpoint: PrivacyFetch, refresh = 0) {
   return { state, error };
 }
 
-/** Never persisted: each outgoing task starts with unchecked remote permissions. */
-export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, locale, hasVoice }: {
+export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, locale, hasVoice, sessionModels }: {
   fetchEndpoint: PrivacyFetch; value: RemoteConsent[]; onChange: (value: RemoteConsent[]) => void;
-  disabled: boolean; locale: "fr" | "en"; hasVoice?: boolean;
+  disabled: boolean; locale: "fr" | "en"; hasVoice?: boolean; sessionModels?: boolean;
 }) {
   const { state, error } = usePrivacy(fetchEndpoint);
   const en = locale === "en";
   const services = state ? [...state.services, ...(state.search_services ?? [])].filter((service) => !service.local) : [];
   return <details className="remote-privacy">
-    <summary>{value.length ? (en ? "Remote services allowed for this request" : "Services distants autorisés pour cette demande")
+    <summary>{sessionModels && value.some(item => item.recipient.startsWith("model:"))
+      ? (en ? "Remote models allowed for this chat" : "Modèles distants autorisés pour cette discussion")
+      : value.length ? (en ? "Remote services allowed for this request" : "Services distants autorisés pour cette demande")
       : hasVoice ? (en ? "Models and search · remote access blocked" : "Modèles et recherche · accès distant bloqué")
       : (en ? "Local models · remote services blocked" : "Modèles locaux · services distants bloqués")}</summary>
     {hasVoice && <p>{en
@@ -50,7 +51,10 @@ export function RemoteConsentPicker({ fetchEndpoint, value, onChange, disabled, 
       : "Ces réglages ne couvrent pas les services vocaux. Même installé localement, Edge TTS transmet le texte de la réponse à Microsoft."}</p>}
     {error ? <p role="alert">{en ? "Privacy status unavailable. Remote access stays blocked." : "État de confidentialité indisponible. Les envois distants restent bloqués."}</p> : null}
     {!state && !error ? <p role="status">{en ? "Checking permissions…" : "Vérification des autorisations…"}</p> : null}
-    <p>{en ? "An API key is not permission. Choose each recipient for this task and its retries; this choice resets after sending." : "Une clé API ne vaut pas autorisation. Choisissez les destinataires pour cette tâche et ses tentatives. Ce choix est effacé après l’envoi."}</p>
+    <p>{sessionModels
+      ? (en ? "Checked models stay allowed in this chat until you uncheck them or close the app. Web search applies only to the next message."
+        : "Les modèles cochés restent autorisés dans cette discussion jusqu’à ce que vous les décochiez ou fermiez l’application. La recherche Web vaut uniquement pour le prochain message.")
+      : (en ? "An API key is not permission. Choose each recipient for this task and its retries; this choice resets after sending." : "Une clé API ne vaut pas autorisation. Choisissez les destinataires pour cette tâche et ses tentatives. Ce choix est effacé après l’envoi.")}</p>
     {services.map((service) => <label className="remote-privacy-choice" key={service.recipient}>
       <input type="checkbox" disabled={disabled} checked={value.some((item) => item.recipient === service.recipient)} onChange={(event) => {
         onChange(event.target.checked ? [...value, { recipient: service.recipient, data_classes: service.data_classes }] : value.filter((item) => item.recipient !== service.recipient));

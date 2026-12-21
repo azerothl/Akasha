@@ -1496,7 +1496,6 @@ function App() {
     return "comfortable";
   });
   const [chatAgentMode, setChatAgentMode] = useState(() => localStorage.getItem(CHAT_AGENT_MODE_KEY) !== "0");
-  const [remoteConsents, setRemoteConsents] = useState<RemoteConsent[]>([]);
   const [composerMode, setComposerMode] = useState<ComposerMode>(loadComposerModeInitial);
   const [chatWebSearch, setChatWebSearch] = useState(() => localStorage.getItem(CHAT_WEB_SEARCH_KEY) === "1");
   const [chatIncognito, setChatIncognito] = useState(() => localStorage.getItem(CHAT_INCOGNITO_KEY) === "1");
@@ -1783,6 +1782,28 @@ function App() {
     }
   });
   const studio = useFusionStudio(sessionId);
+  // Keep model choices in memory per thread. The daemon still gets a grant per task.
+  const [modelsByThread, setModelsByThread] = useState(() => new Map<string | null, RemoteConsent[]>());
+  const [oneShotConsents, setOneShotConsents] = useState<RemoteConsent[]>([]);
+  const selectedModels = modelsByThread.get(sessionId) ?? [];
+  const remoteConsents = [...selectedModels, ...oneShotConsents];
+  const consentEditedDuringStartup = useRef(false);
+  function setRemoteConsents(choices: RemoteConsent[]) {
+    consentEditedDuringStartup.current = true;
+    const models = choices.filter(item => item.recipient.startsWith("model:"));
+    setModelsByThread(prev => new Map(prev).set(sessionId, models));
+    setOneShotConsents(choices.filter(item => !item.recipient.startsWith("model:")));
+  }
+  const movePendingModels = useCallback((id: string | null) => {
+    setModelsByThread(prev => {
+      const pending = prev.get(null);
+      if (!pending) return prev;
+      const next = new Map(prev);
+      next.delete(null);
+      if (id) next.set(id, pending);
+      return next;
+    });
+  }, []);
   const { show: showDocument, resetView, remove: removeDocument, adopt: adoptDocument } = studio;
   const [savingDraft, setSavingDraft] = useState<FusionDraft | null>(null);
   const [savedNote, setSavedNote] = useState<NoteMeta | null>(null);
@@ -2964,6 +2985,7 @@ function App() {
         setHistoryLoading(false);
         if (data?.session_id) {
           if (!initialSessionId.current) adoptDocument(data.session_id);
+          if (!initialSessionId.current) movePendingModels(data.session_id);
           setSessionId(data.session_id);
           try {
             localStorage.setItem(AKASHA_SESSION_ID_KEY, data.session_id);
@@ -2982,7 +3004,8 @@ function App() {
                 const first = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "onboarding", port: DAEMON_PORT });
                 if (stale()) return;
                 const msg = first?.message?.trim();
-                if (msg && first?.session_id) {
+                // A late greeting must not switch the thread after a privacy choice.
+                if (msg && first?.session_id && (!consentEditedDuringStartup.current || first.session_id === data.session_id)) {
                   setMessages([{ role: "assistant", text: msg }]);
                   setSessionId(first.session_id);
                   try {
@@ -3002,7 +3025,7 @@ function App() {
                   msg = firstToday?.message?.trim();
                   sid = firstToday?.session_id;
                 }
-                if (msg && sid) {
+                if (msg && sid && (!consentEditedDuringStartup.current || sid === data.session_id)) {
                   setMessages([{ role: "assistant", text: msg }]);
                   setSessionId(sid);
                   try {
@@ -3024,7 +3047,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [adoptDocument]);
+  }, [adoptDocument, movePendingModels]);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
@@ -3131,9 +3154,10 @@ function App() {
     resetView();
     setChatResearchContext(null);
     setChatNoteContext(null);
-    setRemoteConsents([]);
+    setOneShotConsents([]);
+    movePendingModels(null);
     setNotePickerOpen(false);
-  }, [resetView]);
+  }, [resetView, movePendingModels]);
 
   const forkChatThread = useCallback(
     async (sourceId: string) => {
@@ -3256,6 +3280,11 @@ function App() {
         console.error(e);
       }
       removeDocument(id);
+      setModelsByThread(prev => {
+        const next = new Map(prev);
+        next.delete(id);
+        return next;
+      });
       let nextList: ChatThreadEntry[] = [];
       setChatThreads((prev) => {
         nextList = prev.filter((x) => x.id !== id);
@@ -5438,6 +5467,7 @@ function App() {
           const ack = await invoke<{ message?: string; task_id?: string }>("send_message_ack", {
             message: msg,
             sessionId: sessionId,
+            remoteConsents: selectedModels,
             port: DAEMON_PORT,
           });
           return (ack?.message ?? "Tâche créée.") + (ack?.task_id ? ` Task #${ack.task_id.slice(-8)}` : "");
@@ -5946,7 +5976,7 @@ function App() {
       ? attachments.map((a) => ({ type: a.typ, name: a.name, content_base64: a.content_base64, mime_type: a.mime_type }))
       : undefined;
     const taskConsents = remoteConsents;
-    setRemoteConsents([]);
+    setOneShotConsents([]);
     setAttachments([]);
     setLoading(true);
     try {
@@ -5991,8 +6021,15 @@ function App() {
         ]);
       }
       setLoading(false);
+      // Navigation clears the pending slot. Restore only the models captured at
+      // send time to the newly created thread, never to the active conversation.
+      if (!current && useNewSession && ack?.session_id && selectedModels.length) {
+        const createdId = ack.session_id;
+        setModelsByThread(prev => prev.has(createdId) ? prev : new Map(prev).set(createdId, selectedModels));
+      }
       if (current && ack?.session_id) {
         if (!sessionId) adoptDocument(ack.session_id);
+        if (!sessionId) movePendingModels(ack.session_id);
         setSessionId(ack.session_id);
         sessionIdRef.current = ack.session_id;
         try {
@@ -7641,7 +7678,7 @@ function App() {
                 )}
               </div>
             )}
-            <RemoteConsentPicker fetchEndpoint={fetchSystemEndpoint} value={remoteConsents} onChange={setRemoteConsents}
+            <RemoteConsentPicker sessionModels fetchEndpoint={fetchSystemEndpoint} value={remoteConsents} onChange={setRemoteConsents}
               disabled={loading} locale={locale} hasVoice={voiceStatus?.stt_configured} />
             <p id="send-hint" className="hint chat-send-hint">
               {locale === "en"
