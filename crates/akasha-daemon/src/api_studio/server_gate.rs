@@ -10,18 +10,18 @@ pub(super) fn applies(t: &StudioTicket) -> bool {
 }
 fn revision(root: &Path, t: &StudioTicket) -> Result<String, String> {
     let mut hash = Sha256::new();
-    hash.update(
-        json!([
-            t.project_id,
-            t.id,
-            t.title,
-            t.description,
-            t.creation_key,
-            t.review_agent,
-            t.acceptance_criteria
-        ])
-        .to_string(),
-    );
+    let mut fields = json!([
+        t.project_id,
+        t.id,
+        t.title,
+        t.description,
+        t.creation_key,
+        t.review_agent,
+        t.acceptance_criteria
+    ]);
+    // Keep the audit script and daemon aligned even with serde_json/preserve_order.
+    fields.sort_all_objects();
+    hash.update(fields.to_string());
     for name in ["server.mjs", "smoke.test.mjs", "package.json"] {
         let path = root.join(name);
         if !path

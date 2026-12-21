@@ -50,6 +50,7 @@ impl RunOutcome {
                 // Keep its trace, and require a successful tool run.
                 && self.checks.iter().all(|c| c["status"] == "passed"
                     || (c["kind"] == "kanban_usage" && c["status"] == "recorded")
+                    || (c["kind"] == "studio_source_retry" && c["status"] == "retried")
                     || (c["kind"] == "tool_protocol_retry" && c["status"] == "retried"
                         && self.successful_tool_calls > 0 && self.failed_tool_calls == 0))
                 && self.checks.iter().any(|c| c["kind"] == "acceptance"),
@@ -62,6 +63,16 @@ impl RunOutcome {
 mod acceptance_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn source_retry_needs_separate_successful_acceptance() {
+        let mut outcome = RunOutcome::default();
+        outcome.checks.push(json!({"kind":"studio_source_retry","status":"retried"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+        outcome.checks.push(json!({"kind":"acceptance","status":"passed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], true);
+        outcome.checks.push(json!({"kind":"studio_browser_preflight","status":"failed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+    }
     #[test]
     fn token_accounting_is_neither_acceptance_nor_a_failed_check() {
         let mut outcome = RunOutcome::default();
