@@ -1,0 +1,116 @@
+{
+  "brief": "Festival de marionnettes. Chaque groupe réserve de 1 à 16 places entières (qty). Les 6 premières places de chaque groupe coûtent 9 euros chacune et chaque place supplémentaire coûte 5 euros. Ajouter 3 euros de dossier par groupe. Capacité totale de 23 places. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 17
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 9
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b9\\b",
+        "Aurore[^\\n]*\\b72\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b72\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*14\\s*place"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 14
+      },
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b97\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b169\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*place"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b97\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b169\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*place"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b97\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b97\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*9\\s*place"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b14\\b",
+        "Rive[^\\n]*\\b97\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b97\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*9\\s*place"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 9
+      },
+      "expect": [
+        "Retour[^\\n]*\\b9\\b",
+        "Retour[^\\n]*\\b72\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b169\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*place"
+      ]
+    }
+  ]
+}

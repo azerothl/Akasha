@@ -884,6 +884,17 @@ pub fn new_task_completion_registry() -> TaskCompletionRegistry {
     Arc::new(RwLock::new(std::collections::HashMap::new()))
 }
 
+fn studio_delegation_scope<'a>(preview: &str, message: &'a str) -> Option<&'a str> {
+    let prefix = preview.strip_suffix('…')?;
+    if prefix.chars().count() != 500 {
+        return None;
+    }
+    let (_, body) = message.split_once("[Current user request — task scope]\n")?;
+    let (request, _) = body.rsplit_once("[End current user request]")?;
+    let request = request.trim_end();
+    request.starts_with(prefix).then_some(request)
+}
+
 fn delegated_message_for_child(root_user_request: &str, child_request: &str) -> String {
     let root = root_user_request.trim();
     let child = child_request.trim();
@@ -893,13 +904,7 @@ fn delegated_message_for_child(root_user_request: &str, child_request: &str) -> 
     // Kanban tickets for initial project creation include the original request
     // in their description. Avoid sending the same long request twice to each
     // worker; keep the ticket scope and criteria as the canonical child task.
-    let root_prefix: String = root.chars().take(256).collect();
-    let parent_is_already_embedded = if root_prefix.chars().count() >= 128 {
-        child.contains(&root_prefix)
-    } else {
-        child.contains(root)
-    };
-    if parent_is_already_embedded {
+    if child.contains(root) {
         child_request.to_string()
     } else {
         format!("[Parent user request]\n{}\n\n[Delegated subtask]\n{}", root, child)
@@ -987,6 +992,19 @@ pub async fn run_delegation_handler(
                         depth += 1;
                     }
                     _ => break,
+                }
+            }
+            // The task list stores only a 500-character display preview.
+            // Recover only the matching root request, never child output or tool text.
+            if current.studio_project_id.is_some() && root.ends_with('…') {
+                if let Ok(events) = store.get_events(current.id) {
+                    if let Some(full) = events.iter()
+                        .filter(|event| event.event_type == "user_request_received")
+                        .filter_map(|event| event.payload.as_ref()?.get("message")?.as_str())
+                        .find_map(|message| studio_delegation_scope(&root, message))
+                    {
+                        root = full.to_owned();
+                    }
                 }
             }
             root
@@ -1172,15 +1190,8 @@ pub async fn run_delegation_handler(
         let agent_type_span = agent_type.clone();
         let bus_for_waiter = bus.clone();
         let studio_worktree_registry = studio_worktree_registry.clone();
-        let delegated_goal_timeout_ms = inherited_studio_execution
-            .as_ref()
-            .filter(|execution| execution.goal.is_some())
-            .map(|execution| {
-                crate::studio_execution::delegated_completion_timeout_ms(
-                    Some(execution),
-                    300_000,
-                )
-            });
+        let completion_timeout =
+            crate::studio_execution::delegation_wait(inherited_studio_execution.as_ref());
         tokio::spawn(async move {
             let _permit = permit;
             let span = tracing::info_span!(
@@ -1190,11 +1201,6 @@ pub async fn run_delegation_handler(
             );
             let first_activity_timeout =
                 env_duration_ms("AKASHA_DELEGATION_FIRST_ACTIVITY_TIMEOUT_MS", 15_000);
-            let completion_timeout = delegated_goal_timeout_ms
-                .map(std::time::Duration::from_millis)
-                .unwrap_or_else(|| {
-                    env_duration_ms("AKASHA_DELEGATION_COMPLETION_TIMEOUT_MS", 300_000)
-                });
             let completion_started = tokio::time::Instant::now();
             let had_first_activity =
                 wait_for_task_activity(&progress, child_id_span, first_activity_timeout).await;
@@ -6352,6 +6358,17 @@ line two new"#;
         assert!(implementer.contains("Move it to `review` only after its criteria pass"));
         assert!(implementer.contains("If a write reports `stale_file_version`"));
         assert!(implementer.contains("genuinely different targeted edit"));
+    }
+
+    #[test]
+    fn studio_delegation_keeps_requirements_after_the_preview() {
+        let prefix = "é".repeat(500);
+        let full = format!("{prefix} final transition");
+        let preview = format!("{prefix}…");
+        let event = format!("wrapper\n[Current user request — task scope]\n{full}\n[End current user request]\nwrapper");
+        assert_eq!(super::studio_delegation_scope(&preview, &event), Some(full.as_str()));
+        assert!(super::studio_delegation_scope(&preview, "unrelated").is_none());
+        assert!(delegated_message_for_child(&full, &prefix).contains("final transition"));
     }
 
     #[test]

@@ -362,8 +362,11 @@ impl TaskStore {
             |row| row.get(0),
         )?;
         if count > max_events {
+            // Completion uses studio_ticket_link to hand verified work to
+            // the reviewer. A long repair may emit more than a full window
+            // of tool receipts as well as ordinary progress updates.
             self.conn.execute(
-                "DELETE FROM task_events WHERE task_id = ?1 AND seq IN (SELECT seq FROM task_events WHERE task_id = ?1 ORDER BY CASE WHEN event_type IN ('tool_invoked','tool_call_started','tool_call_finished','chat_literal_rejected','task_completed','task_failed','task_cancelled','short_answer_route') THEN 1 ELSE 0 END, seq ASC LIMIT ?2)",
+                "DELETE FROM task_events WHERE task_id = ?1 AND seq IN (SELECT seq FROM task_events WHERE task_id = ?1 ORDER BY CASE WHEN event_type = 'studio_ticket_link' THEN 2 WHEN event_type IN ('tool_invoked','tool_call_started','tool_call_finished','chat_literal_rejected','task_completed','task_failed','task_cancelled','short_answer_route') THEN 1 ELSE 0 END, seq ASC LIMIT ?2)",
                 rusqlite::params![task_id.to_string(), count - max_events],
             )?;
         }
@@ -640,6 +643,25 @@ mod tests {
         store.clear_lease(id).unwrap();
         store.extend_lease_until(id, deadline).unwrap();
         assert!(!store.expired_leases(deadline, 10).unwrap().contains(&id));
+    }
+
+    #[test]
+    fn repair_keeps_the_ticket_link_until_review() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = TaskStore::open(tmp.path()).unwrap();
+        let id = Uuid::new_v4();
+        let now = Utc::now().to_rfc3339();
+        let link = serde_json::json!({"ticket_id":"original"});
+        store.insert_event(id, "studio_ticket_link", Some(&link), &now).unwrap();
+        for _ in 0..MAX_TASK_EVENTS_PER_TASK * 2 {
+            store.insert_event(id, "tool_call_finished", None, &now).unwrap();
+            store.insert_event(id, "progress_update", None, &now).unwrap();
+        }
+        let events = store.get_events(id).unwrap();
+        assert_eq!(events.len(), MAX_TASK_EVENTS_PER_TASK);
+        assert_eq!(events[0].event_type, "studio_ticket_link");
+        assert_eq!(events[0].payload.as_ref(), Some(&link));
+        assert_eq!(events.last().unwrap().event_type, "tool_call_finished");
     }
 
     #[test]

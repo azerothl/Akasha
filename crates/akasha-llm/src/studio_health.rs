@@ -100,7 +100,10 @@ impl StudioHealth {
                 return Err(q.detail);
             }
         }
-        let deadline = tokio::time::Instant::now() + budget.min(Duration::from_secs(20));
+        // A cold or queued local runner may still be loading after 20s.
+        let cap = if route.provider.eq_ignore_ascii_case("ollama") { 60 } else { 20 };
+        let probe_budget = budget.min(Duration::from_secs(cap));
+        let deadline = tokio::time::Instant::now() + probe_budget;
         let _guard=tokio::time::timeout_at(deadline,self.gate.lock()).await.map_err(|_|"studio_qualification_timeout: autre qualification en cours ; réessayez après sa fin".to_string())?;
         if let Some(q) = self.snapshot(route, options) {
             if q.status == "qualified" {
@@ -141,7 +144,11 @@ impl StudioHealth {
             validate_probe(&text)
         };
         let result=tokio::time::timeout_at(deadline,result).await
-            .unwrap_or_else(|_|Err("studio_qualification_timeout: aucun appel d'outil complet reçu en 20 s maximum ; vérifiez le service ou choisissez une autre route".into()));
+            .map_err(|_| format!(
+                "studio_qualification_timeout: aucun appel complet en {} ms",
+                probe_budget.as_millis()
+            ))?;
+        // A queue timeout is transient and does not prove a lack of tool support.
         if let Err(message)=&result {
             if message.contains("remote_consent_"){return Err(message.clone());}
         }

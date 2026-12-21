@@ -1,0 +1,128 @@
+{
+  "brief": "Atelier de reliure. Chaque éditeur apporte de 1 à 30 livres entiers (qty). Chaque lot complet de cinq livres du même éditeur coûte 14 euros et chaque livre isolé 4 euros. Afficher le nombre de lots et de livres isolés par éditeur. Capacité totale de 36 livres. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 31
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 15
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b15\\b",
+        "Aurore[^\\n]*(?:(?<![\\d.,])42\\s*(?:€|euros?)|€\\s*[:=]?\\s*42(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])42\\s*(?:€|euros?)|€\\s*[:=]?\\s*42(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*21\\s*livre",
+        "Aurore[^\\n]*(?:\\b3\\s*lot|lots?\\s*:?\\s*3\\b)",
+        "Aurore[^\\n]*\\b0\\b"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 21
+      },
+      "expect": [
+        "Rive[^\\n]*\\b21\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])102\\s*(?:€|euros?)|€\\s*[:=]?\\s*102(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*livre",
+        "Rive[^\\n]*(?:\\b4\\s*lot|lots?\\s*:?\\s*4\\b)",
+        "Rive[^\\n]*\\b1\\b"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b21\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])102\\s*(?:€|euros?)|€\\s*[:=]?\\s*102(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*livre",
+        "Rive[^\\n]*(?:\\b4\\s*lot|lots?\\s*:?\\s*4\\b)",
+        "Rive[^\\n]*\\b1\\b"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b21\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*15\\s*livre",
+        "Rive[^\\n]*(?:\\b4\\s*lot|lots?\\s*:?\\s*4\\b)",
+        "Rive[^\\n]*\\b1\\b"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b21\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*15\\s*livre",
+        "Rive[^\\n]*(?:\\b4\\s*lot|lots?\\s*:?\\s*4\\b)",
+        "Rive[^\\n]*\\b1\\b"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 15
+      },
+      "expect": [
+        "Retour[^\\n]*\\b15\\b",
+        "Retour[^\\n]*(?:(?<![\\d.,])42\\s*(?:€|euros?)|€\\s*[:=]?\\s*42(?!\\d|[.,]\\d))",
+        "Total[^\\n]*(?:(?<![\\d.,])102\\s*(?:€|euros?)|€\\s*[:=]?\\s*102(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre)[^\\d\\n]*0\\s*livre",
+        "Retour[^\\n]*(?:\\b3\\s*lot|lots?\\s*:?\\s*3\\b)",
+        "Retour[^\\n]*\\b0\\b"
+      ]
+    }
+  ]
+}

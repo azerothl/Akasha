@@ -127,6 +127,15 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
                 return None;
             }
             let mut raw = cap.name("source")?.as_str();
+            // A REST route in an API contract is not a request to delete
+            // a file. Keep explicit filesystem instructions and path checks.
+            if verb.as_str() == "DELETE" && raw.starts_with('/') && !raw.starts_with("//")
+                && cap.name("det").is_none_or(|d| d.as_str().trim().is_empty())
+                && (raw.contains("/:") || raw.contains("/{")
+                    || regex::Regex::new(r"\b(?:GET|POST|PUT|PATCH)\s+/").unwrap().is_match(request))
+            {
+                return None;
+            }
             let verb_end = verb.end();
             let mut list_end = cap.get(0)?.end();
             let clean = |s: &str| {
@@ -213,6 +222,17 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
                 );
                 list_end = verb_end + object.get(0)?.end();
                 raw = object.name("path")?.as_str();
+                // In a nominal phrase such as "frais de dossier par groupe",
+                // a bare preposition after the noun is not a path. Explicit
+                // names, quoted paths and genuine destinations remain binding.
+                if kind.is_some()
+                    && matches!(object.name("prep")?.as_str().to_lowercase().as_str(), "de" | "du")
+                    && matches!(raw.to_lowercase().as_str(), "par" | "pour" | "de" | "du" | "sur")
+                    && object.name("det")?.as_str().split_whitespace().count() == 1
+                    && request[list_end..].split_whitespace().next().is_some()
+                {
+                    return None;
+                }
                 source = clean(raw);
                 if !raw.starts_with(['`', '"', '\''])
                     && !source.contains(['.', '/', '\\'])
@@ -870,6 +890,15 @@ pub(crate) fn after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_methods_do_not_request_file_deletion() {
+        assert!(parsed("API GET /records, POST /records, DELETE /records/:id.").is_empty());
+        assert!(parsed("DELETE /records/{id}").is_empty());
+        assert!(!parsed("DELETE old.txt").is_empty());
+        assert!(!parsed("Create server.mjs, DELETE /items/:id").is_empty());
+    }
+
     fn policy(root: &Path) -> akasha_tools::ToolsPolicy {
         akasha_tools::ToolsPolicy {
             allowed_read_paths: vec![root.display().to_string()],
@@ -1696,5 +1725,16 @@ mod tests {
         )
         .unwrap();
         assert!(outcome.confirmed_file_mutation());
+    }
+}
+
+
+#[test]
+fn nominal_phrases_do_not_create_spurious_file_goals() {
+    let goals = parsed("Ajouter 3 euros de dossier par groupe. Écris seulement server.mjs");
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0].1, "server.mjs");
+    for request in ["Crée le dossier par", "Ajouter un fichier dans le dossier par", "Crée un dossier nommé par"] {
+        assert!(parsed(request).iter().any(|g|g.1 == "par" && g.3 == Some(true)));
     }
 }

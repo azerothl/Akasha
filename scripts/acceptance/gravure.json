@@ -1,0 +1,122 @@
+{
+  "brief": "Gravure laser. Chaque commande porte sur de 1 à 20 plaques entières (qty). Chaque commande occupe la machine pendant 4 minutes de préparation puis 3 minutes par plaque. Le tarif par commande est de 6 euros fixes plus 2 euros par minute occupée, préparation incluse. Afficher les minutes par commande. Capacité totale de 80 minutes. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 21
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 9
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b9\\b",
+        "(?:Aurore[^\\n]*(?:(?<![\\d.,])68\\s*(?:€|euros?)|€\\s*[:=]?\\s*68(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Aurore\\t9\\t31\\t68(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])68\\s*(?:€|euros?)|€\\s*[:=]?\\s*68(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*68(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*49\\s*min",
+        "(?:Aurore[^\\n]*(?:\\b31\\s*min|min(?:ute)?s?\\s*:?\\s*31\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Aurore\\t9\\t31\\t68(?:[.,]00)?\\t)"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 15
+      },
+      "expect": [
+        "Rive[^\\n]*\\b15\\b",
+        "(?:Rive[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])172\\s*(?:€|euros?)|€\\s*[:=]?\\s*172(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*172(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*min",
+        "(?:Rive[^\\n]*(?:\\b49\\s*min|min(?:ute)?s?\\s*:?\\s*49\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b15\\b",
+        "(?:Rive[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])172\\s*(?:€|euros?)|€\\s*[:=]?\\s*172(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*172(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*min",
+        "(?:Rive[^\\n]*(?:\\b49\\s*min|min(?:ute)?s?\\s*:?\\s*49\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b15\\b",
+        "(?:Rive[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*104(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*31\\s*min",
+        "(?:Rive[^\\n]*(?:\\b49\\s*min|min(?:ute)?s?\\s*:?\\s*49\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b15\\b",
+        "(?:Rive[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])104\\s*(?:€|euros?)|€\\s*[:=]?\\s*104(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*104(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*31\\s*min",
+        "(?:Rive[^\\n]*(?:\\b49\\s*min|min(?:ute)?s?\\s*:?\\s*49\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Rive\\t15\\t49\\t104(?:[.,]00)?\\t)"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 9
+      },
+      "expect": [
+        "Retour[^\\n]*\\b9\\b",
+        "(?:Retour[^\\n]*(?:(?<![\\d.,])68\\s*(?:€|euros?)|€\\s*[:=]?\\s*68(?!\\d|[.,]\\d))|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Retour\\t9\\t31\\t68(?:[.,]00)?\\t)",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])172\\s*(?:€|euros?)|€\\s*[:=]?\\s*172(?!\\d|[.,]\\d))|^Total minutes:\\s*\\d+ \\| Total euros:\\s*172(?:[.,]00)?(?![\\d.,])",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*min",
+        "(?:Retour[^\\n]*(?:\\b31\\s*min|min(?:ute)?s?\\s*:?\\s*31\\b)|Nom\\tQuantité\\tMinutes\\tEuros\\tAction\\n(?:[^\\n]+\\n)*Retour\\t9\\t31\\t68(?:[.,]00)?\\t)"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "brief": "Expédition de lithographies. Chaque galerie commande de 1 à 25 affiches entières (qty). Une caisse contient au plus 4 affiches. Arrondir le nombre de caisses au supérieur par commande. Facturer 7 euros par caisse plus 2 euros par affiche et 1 euro fixe par commande. Afficher le nombre de caisses par ligne. Capacité totale de 30 affiches. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 26
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 11
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b11\\b",
+        "Aurore[^\\n]*\\b44\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b44\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*19\\s*affiche",
+        "Aurore[^\\n]*\\b3\\s*caisse"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 19
+      },
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*\\b74\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b118\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*affiche",
+        "Rive[^\\n]*\\b5\\s*caisse"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*\\b74\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b118\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*affiche",
+        "Rive[^\\n]*\\b5\\s*caisse"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*\\b74\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b74\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*11\\s*affiche",
+        "Rive[^\\n]*\\b5\\s*caisse"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*\\b74\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b74\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*11\\s*affiche",
+        "Rive[^\\n]*\\b5\\s*caisse"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 11
+      },
+      "expect": [
+        "Retour[^\\n]*\\b11\\b",
+        "Retour[^\\n]*\\b44\\s*(?:€|euros?)",
+        "Total[^\\n]*\\b118\\s*(?:€|euros?)",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*affiche",
+        "Retour[^\\n]*\\b3\\s*caisse"
+      ]
+    }
+  ]
+}

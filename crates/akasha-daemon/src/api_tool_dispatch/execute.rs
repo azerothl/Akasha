@@ -741,7 +741,7 @@ pub(crate) async fn execute_tool_call_impl(
                 );
             };
             let payload = args.join(" ");
-            let v: serde_json::Value = match serde_json::from_str(payload.trim()) {
+            let mut v: serde_json::Value = match serde_json::from_str(payload.trim()) {
                 Ok(value) => value,
                 Err(error) => {
                     return (
@@ -752,6 +752,7 @@ pub(crate) async fn execute_tool_call_impl(
                 }
             };
             let reviewer = assigned_agent_for_task.as_deref().unwrap_or_default();
+            crate::studio_tool_contract::normalize_review_steps(&mut v);
             match crate::api_studio::studio_tool_apply_ticket_review_json(&root, reviewer, &v) {
                 Ok(ticket) => {
                     let encoded = serde_json::to_string_pretty(&ticket).unwrap_or_default();

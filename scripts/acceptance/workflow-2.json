@@ -1,0 +1,30 @@
+{
+  "ref": "mission",
+  "unit": "euros",
+  "min": 5,
+  "max": 900,
+  "start": "brouillon",
+  "edges": [
+    [
+      "brouillon",
+      "soumis",
+      "membre"
+    ],
+    [
+      "soumis",
+      "validé",
+      "responsable"
+    ],
+    [
+      "validé",
+      "remboursé",
+      "responsable"
+    ],
+    [
+      "soumis",
+      "brouillon",
+      "responsable"
+    ]
+  ],
+  "brief": "Validation de notes de frais. Référence : mission. Valeur : euros de 5 à 900. Parcours : brouillon puis soumis par le membre puis validé par le responsable puis remboursé par le responsable. Alternative : soumis vers brouillon par le responsable pour resoumission. Application web française avec serveur HTTP et SQLite, plusieurs tables relationnelles avec clés étrangères pour comptes, dossiers et historique horodaté. Authentification par inscription locale, connexion, déconnexion. Premier inscrit responsable, suivants membres. Un membre crée et consulte uniquement ses dossiers. Le responsable voit tous les dossiers. Refuser les étapes interdites et les valeurs hors limites côté serveur. Un dossier comporte une référence texte obligatoire et une valeur entière. Afficher les actions autorisées et tout l'historique par dossier. Les parcours alternatifs partent du même état indiqué."
+}

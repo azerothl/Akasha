@@ -1,0 +1,110 @@
+{
+  "brief": "Four de céramiste. Un artisan apporte de 1 à 20 carreaux entiers (qty). Sa cuisson prend 5 minutes fixes plus 2 minutes par carreau. Chaque minute est facturée 3 euros. Afficher aussi les minutes par artisan. Capacité totale de 60 minutes. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 21
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 8
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*(?:\\b63\\s*€|€\\s*63(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*63\\b",
+        "restante[^\\d\\n]*39\\s*min"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 17
+      },
+      "expect": [
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*180\\b",
+        "restante[^\\d\\n]*0\\s*min"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*180\\b",
+        "restante[^\\d\\n]*0\\s*min"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*117\\b",
+        "restante[^\\d\\n]*21\\s*min"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b17\\b[^\\n]*\\b39\\s*min[^\\n]*(?:\\b117\\s*€|€\\s*117(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*117\\b",
+        "restante[^\\d\\n]*21\\s*min"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 8
+      },
+      "expect": [
+        "Retour[^\\n]*\\b8\\b[^\\n]*\\b21\\s*min[^\\n]*(?:\\b63\\s*€|€\\s*63(?!\\d|[.,]\\d))",
+        "Total[^\\d\\n]*180\\b",
+        "restante[^\\d\\n]*0\\s*min"
+      ]
+    }
+  ]
+}

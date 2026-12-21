@@ -94,6 +94,21 @@ fn recover_orphaned_conversation_tasks(store_path: PathBuf) {
     });
 }
 
+// Local Studio runs and reviews share the same limited worker pool. Allow a
+// queued project to wait through several rounds without raising concurrency
+// or spending any of its inference budget.
+fn root_slot_wait(session: &str) -> std::time::Duration {
+    let studio = session.starts_with("code-studio-") || session.starts_with("studio-kanban-");
+    std::time::Duration::from_secs(if studio { 600 } else { 120 })
+}
+
+#[test]
+fn studio_queue_wait_is_separate_from_chat() {
+    assert_eq!(root_slot_wait("code-studio-project").as_secs(), 600);
+    assert_eq!(root_slot_wait("studio-kanban-review").as_secs(), 600);
+    assert_eq!(root_slot_wait("chat").as_secs(), 120);
+}
+
 fn fail_task_on_worker_slot_timeout(
     store_path: &std::path::Path,
     task_id: Uuid,
@@ -570,19 +585,28 @@ impl Daemon {
             info!(count = tasks.len(), "Restored tasks from persistence");
             let mut ids = Vec::new();
             for t in &tasks {
+                // The in-memory Studio channel does not survive process termination.
+                let orphaned_studio = t.parent_task_id.is_none()
+                    && t.studio_project_id.is_some()
+                    && matches!(t.assigned_agent.as_str(), "studio_fullstack" | "studio_reviewer")
+                    && store.has_event(t.id, "studio_ticket_link").unwrap_or(false)
+                    && matches!(t.status, akasha_store::TaskStatus::Pending | akasha_store::TaskStatus::Queued | akasha_store::TaskStatus::Running);
                 let undispatched_logistics = matches!(
                     t.status, akasha_store::TaskStatus::Pending | akasha_store::TaskStatus::Queued
                 ) && t.parent_task_id.is_none()
                     && t.assigned_agent == "conversation"
                     && store.has_event(t.id, crate::logistics_workflow::REQUEST_EVENT).unwrap_or(false);
                 if matches!(t.status, akasha_store::TaskStatus::Running | akasha_store::TaskStatus::WaitingUserInput)
-                    || undispatched_logistics
+                    || orphaned_studio || undispatched_logistics
                     || t.status == akasha_store::TaskStatus::Queued
                         && crate::studio_recovery::load(&db_path, t.id, false).ok().flatten().is_some()
                 {
                     match store.update_status(t.id, akasha_store::TaskStatus::Interrupted) {
                         Ok(_) => {
                             ids.push(t.id);
+                            if orphaned_studio {
+                                let _ = store.insert_event(t.id, "studio_restart_interrupted", Some(&serde_json::json!({"previous":t.status.as_str()})), &chrono::Utc::now().to_rfc3339());
+                            }
                             if let Err(error)=crate::studio_recovery::mark_interrupted(&db_path,t.id){warn!(task_id=%t.id,%error,"Cannot mark Studio checkpoint interrupted");}
                             info!(task_id = %t.id, "Task marked interrupted (daemon restart); can be resumed");
                         }
@@ -1152,7 +1176,7 @@ impl Daemon {
                                 );
                                 // #endregion
                                 let permit = match tokio::time::timeout(
-                                    std::time::Duration::from_secs(120),
+                                    root_slot_wait(&session_id),
                                     root_llm_sem.acquire_owned(),
                                 )
                                 .await

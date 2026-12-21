@@ -246,12 +246,28 @@ pub(crate) fn npm_prerequisites(
         _ => None,
     };
     if let Some(script) = script {
+        // A generated verification alias must not leave a server running.
+        if matches!(script, "build" | "test" | "check") {
+            if let Some(command) = value["scripts"][script].as_str().map(str::trim) {
+                let mut words = command.split_whitespace();
+                let launches_node = words.next() == Some("node")
+                    && words.next().is_some_and(|entry| !entry.starts_with('-'))
+                    && words.next().is_none();
+                if launches_node && value["scripts"]["start"].as_str().map(str::trim) == Some(command) {
+                    return Err(fail(
+                        "npm_verification_starts_app",
+                        format!("Script {script} duplicates the Node startup command."),
+                        "Use a terminating build or test. For a server, run a finite HTTP smoke test that starts and stops its own instance, never the long-running start command.",
+                    ));
+                }
+            }
+        }
         if !value["scripts"][script].is_string() {
             let available = value["scripts"]
                 .as_object()
                 .map(|scripts| scripts.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
-            return Err(fail("npm_script_missing",format!("Script {script} is not defined in package.json. Available: {}.",available.join(", ")),"Create the appropriate finite verification script for the requested project, then retry. Do not weaken acceptance checks."));
+            return Err(fail("npm_script_missing",format!("Script {script} is not defined in package.json. Available: {}.",available.join(", ")),"Check the actual stack. For interpreted code use a finite syntax check plus functional tests. Never copy start into build or test. Do not weaken acceptance checks."));
         }
     }
     Ok(())
@@ -277,6 +293,13 @@ mod npm_tests {
         )
         .unwrap();
         assert_eq!(check().unwrap_err()["error_code"], "npm_script_missing");
+        std::fs::write(
+            temp.path().join("package.json"),
+            r#"{"scripts":{"build":"node main.js","start":"node main.js"}}"#,
+        ).unwrap();
+        let alias = check().unwrap_err();
+        assert_eq!(alias["error_code"], "npm_verification_starts_app");
+        assert_eq!(alias["process_started"], false);
         assert!(super::npm_prerequisites(
             "npm",
             &["run".into(), "build".into(), "--if-present".into()],

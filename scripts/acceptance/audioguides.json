@@ -1,0 +1,122 @@
+{
+  "brief": "Location audioguides. Chaque école inscrit de 1 à 24 visiteurs entiers (qty). Un boîtier dessert cinq visiteurs au maximum, arrondir au supérieur séparément pour chaque école. Facturer 8 euros par boîtier plus 3 euros par visiteur. Afficher le nombre de boîtiers par école. Capacité totale de 31 visiteurs. Afficher le montant par ligne, le total en euros et la capacité restante dans son unité. Refuser les dépassements cumulés avant écriture. Recalcul après suppression. Interface française avec formulaire Nom et quantité, Ajouter, liste et Supprimer. Serveur HTTP, base SQLite persistante, validation côté serveur, noms uniques sans distinction de casse, refus des noms vides et des fractions.",
+  "steps": [
+    {
+      "id": "borne haute isolée",
+      "reject": {
+        "name": "Haut",
+        "qty": 25
+      }
+    },
+    {
+      "id": "borne basse",
+      "reject": {
+        "name": "Bas",
+        "qty": 0
+      }
+    },
+    {
+      "id": "fraction",
+      "reject": {
+        "name": "Decimal",
+        "qty": 1.5
+      }
+    },
+    {
+      "id": "vide",
+      "reject": {
+        "name": "  ",
+        "qty": 2
+      }
+    },
+    {
+      "id": "ajout",
+      "add": {
+        "name": "Aurore",
+        "qty": 12
+      },
+      "expect": [
+        "Aurore[^\\n]*\\b12\\b",
+        "Aurore[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*19\\s*visiteur",
+        "Aurore[^\\n]*(?:\\b3\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*3\\b)"
+      ]
+    },
+    {
+      "id": "doublon",
+      "reject": {
+        "name": "aurore",
+        "qty": 2
+      }
+    },
+    {
+      "id": "limite exacte",
+      "add": {
+        "name": "Rive",
+        "qty": 19
+      },
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])149\\s*(?:€|euros?)|€\\s*[:=]?\\s*149(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*visiteur",
+        "Rive[^\\n]*(?:\\b4\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*4\\b)"
+      ]
+    },
+    {
+      "id": "dépassement",
+      "reject": {
+        "name": "Trop",
+        "qty": 1
+      }
+    },
+    {
+      "id": "stockage",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])149\\s*(?:€|euros?)|€\\s*[:=]?\\s*149(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*visiteur",
+        "Rive[^\\n]*(?:\\b4\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*4\\b)"
+      ]
+    },
+    {
+      "id": "recalcul",
+      "remove": "Aurore",
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*12\\s*visiteur",
+        "Rive[^\\n]*(?:\\b4\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*4\\b)"
+      ]
+    },
+    {
+      "id": "suppression durable",
+      "restart": true,
+      "expect": [
+        "Rive[^\\n]*\\b19\\b",
+        "Rive[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])89\\s*(?:€|euros?)|€\\s*[:=]?\\s*89(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*12\\s*visiteur",
+        "Rive[^\\n]*(?:\\b4\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*4\\b)"
+      ]
+    },
+    {
+      "id": "réutilisation",
+      "add": {
+        "name": "Retour",
+        "qty": 12
+      },
+      "expect": [
+        "Retour[^\\n]*\\b12\\b",
+        "Retour[^\\n]*(?:(?<![\\d.,])60\\s*(?:€|euros?)|€\\s*[:=]?\\s*60(?!\\d|[.,]\\d))",
+        "^(?![^\\n]*(?:Aurore|Retour|Rive))[^\\n]*Total[^\\n]*(?:(?<![\\d.,])149\\s*(?:€|euros?)|€\\s*[:=]?\\s*149(?!\\d|[.,]\\d))",
+        "(?:restant|disponibl|libre|reste)[^\\d\\n]*0\\s*visiteur",
+        "Retour[^\\n]*(?:\\b3\\s*bo[iî]tier|bo[iî]tier(?:ute)?s?\\s*:?\\s*3\\b)"
+      ]
+    }
+  ]
+}

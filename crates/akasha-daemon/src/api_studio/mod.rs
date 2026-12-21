@@ -1,6 +1,10 @@
 //! HTTP handlers for `/api/studio/*` (Code Studio).
 mod acceptance;
 mod code_extensions;
+pub(crate) mod functional;
+pub(crate) mod review_check;
+pub(crate) mod server_probe;
+pub(crate) mod server_gate;
 mod guardrails;
 mod response_auditor;
 pub(crate) use acceptance::{
@@ -148,6 +152,14 @@ fn command_in_container_image(argv: &[String]) -> &'static str {
 }
 
 async fn run_build_in_container(
+    root: &Path,
+    argv: &[String],
+    timeout: u64,
+) -> Result<(Option<i32>, String, String), String> {
+    functional::run(root, argv, timeout, true).await
+}
+
+async fn container_inner(
     project_root: &Path,
     argv: &[String],
     timeout_sec: u64,
@@ -411,6 +423,14 @@ async fn studio_run_command_capture(
     argv: &[String],
     timeout_sec: u64,
 ) -> Result<(Option<i32>, String, String), String> {
+    functional::run(root, argv, timeout_sec, false).await
+}
+
+async fn capture_inner(
+    root: &Path,
+    argv: &[String],
+    timeout_sec: u64,
+) -> Result<(Option<i32>, String, String), String> {
     if argv.is_empty() {
         return Err("empty argv".into());
     }
@@ -561,7 +581,7 @@ const MAX_DESIGN_HINT_CHARS: usize = 4000;
 const MAX_DESIGN_DOC_CHARS: usize = 12000;
 const STUDIO_TICKETS_FILE: &str = ".akasha-studio-tickets.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudioTicketAcceptanceCriterion {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -1503,9 +1523,41 @@ pub(crate) fn studio_project_model_preference(
 pub fn studio_upsert_ticket(project_root: &Path, mut ticket: StudioTicket) -> Result<(), String> {
     normalize_ticket_dependencies(&mut ticket);
     let mut store = load_studio_tickets_store(project_root);
+    let protected = functional::needs_review_check(&ticket) || server_gate::applies(&ticket);
+    let approved = ticket.status == "done" || ticket.review_outcome.as_deref() == Some("approved");
     if let Some(idx) = store.tickets.iter().position(|t| t.id == ticket.id) {
+        let old = &store.tickets[idx];
+        let was_protected = functional::needs_review_check(old);
+        // A separate PATCH changing the reviewer must not disable verification.
+        if (was_protected && !functional::needs_review_check(&ticket)) || (server_gate::applies(old) && !server_gate::applies(&ticket)) {
+            return Err("La revue fonctionnelle de ce ticket est obligatoire.".into());
+        }
+        // A concurrent or later PATCH must not let a different contract inherit an existing
+        // verdict. Keep bookkeeping (evidence, timestamps, task IDs) editable.
+        if protected
+            && (approved || old.status == "done" || old.review_outcome.as_deref() == Some("approved"))
+            && (old.title != ticket.title
+                || old.description != ticket.description
+                || old.project_id != ticket.project_id
+                || old.creation_key != ticket.creation_key
+                || old.review_agent != ticket.review_agent
+                || old.acceptance_criteria != ticket.acceptance_criteria)
+        {
+            return Err("Le contrat d’un ticket approuvé ne peut pas être modifié. Créer un ticket d’évolution.".into());
+        }
+        if (ticket.status == "done" && old.status != "done")
+            || (ticket.review_outcome.as_deref() == Some("approved")
+                && old.review_outcome != ticket.review_outcome)
+        {
+            server_gate::guard(project_root, old, &ticket, &store.events)?;
+            functional::guard(project_root, old, &store.events)?;
+            functional::guard(project_root, &ticket, &store.events)?;
+        }
         store.tickets[idx] = ticket;
     } else {
+        if protected && approved {
+            return Err("Une revue du ticket existant est nécessaire avant approbation.".into());
+        }
         store.tickets.push(ticket);
     }
     save_studio_tickets_store(project_root, &store)
@@ -1929,6 +1981,15 @@ pub(crate) fn studio_seed_initial_backlog(
             vec!["integration".to_string()],
         ),
     ];
+    // Only the standard, freshly provisioned local UI opts into this plan.
+    // Preserve the full request, phase dependencies, budgets and reviewer.
+    let local_brief = load_studio_meta(project_root).and_then(|meta| meta.project_summary)
+        .filter(|s| !s.trim().is_empty() && s.len() <= 4096
+            && root_ticket.description.contains(s.as_str())
+            && root_ticket.description.ends_with("[Studio local par étapes v1]")
+            && project_root.join("src/test/studio-startup.test.tsx").is_file()
+            && project_root.join("src/App.css").is_file()
+            && review_check::stock_scaffold(project_root));
     let mut phase_ids: HashMap<String, String> = HashMap::new();
     let mut created_ids = Vec::new();
     for (key, (title, assigned_agent, phase_description, dependency_keys)) in phases.iter().enumerate() {
@@ -1977,7 +2038,7 @@ pub(crate) fn studio_seed_initial_backlog(
             .iter()
             .filter_map(|key| phase_ids.get(key).cloned())
             .collect();
-        let ticket = StudioTicket {
+        let mut ticket = StudioTicket {
             initial_backlog_root: false,
             id: ticket_id.clone(),
             project_id: root_ticket.project_id.clone(),
@@ -2012,6 +2073,25 @@ pub(crate) fn studio_seed_initial_backlog(
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
         };
+        if let Some(brief) = &local_brief {
+            let scope = match phase_key {
+                "foundation" => "Vérifier le point d’entrée React, le manifeste fourni et la compilation de production TypeScript et Vite à la racine.",
+                "features" => "Implémenter la demande dans l’interface et vérifier la compilation et les tests fournis.",
+                "integration" => "Tester le fonctionnement de l’interface intégrée et les changements d’état après interaction. Corriger les régressions.",
+                _ => "Recompiler la version finale et vérifier le parcours utilisateur selon la demande complète, y compris les refus et les résultats affichés.",
+            };
+            ticket.description = if key == 0 { scope.to_owned() } else { brief.clone() };
+            ticket.acceptance_criteria.truncate(1);
+            let criterion = &mut ticket.acceptance_criteria[0];
+            criterion.text = scope.to_owned();
+            criterion.id = Some(format!("local-scope-{phase_key}"));
+            if key > 0 {
+                let mut product = criterion.clone();
+                product.id = Some("local-product-brief".into());
+                product.text = brief.clone();
+                ticket.acceptance_criteria.insert(0, product);
+            }
+        }
         studio_upsert_ticket(project_root, ticket.clone())?;
         studio_append_ticket_event(
             project_root,
@@ -4135,6 +4215,65 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn bootstrap_cannot_skip_review_by_insertion_or_reassignment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut ticket = backlog_ticket("app", "done", &[], &[("behavior", "A")]);
+        ticket.creation_key = Some("bootstrap:local-frontend".into());
+        assert!(super::studio_upsert_ticket(root, ticket.clone()).is_err());
+        ticket.status = "review".into();
+        ticket.review_outcome = Some("approved".into());
+        assert!(super::studio_upsert_ticket(root, ticket.clone()).is_err());
+        assert!(super::studio_get_ticket(root, &ticket.id).is_none());
+        ticket.review_outcome = None;
+        super::studio_upsert_ticket(root, ticket.clone()).unwrap();
+
+        let mut bypass = ticket.clone();
+        bypass.review_agent = "studio_fullstack".into();
+        assert!(super::studio_upsert_ticket(root, bypass).is_err());
+        let mut bypass = ticket.clone();
+        bypass.creation_key = None;
+        assert!(super::studio_upsert_ticket(root, bypass).is_err());
+
+        // No proof is needed to request changes. Approval requires a current proof.
+        let mut verdict = serde_json::json!({"ticket_id":"app", "outcome":"approved"});
+        let review = |body: &serde_json::Value| {
+            super::studio_tool_apply_ticket_review_json(root, "studio_reviewer", body)
+        };
+        assert!(review(&verdict).is_err());
+        verdict["outcome"] = serde_json::json!("changes_requested");
+        verdict["corrective_steps"] = serde_json::json!(["Fix A"]);
+        assert_eq!(review(&verdict).unwrap().status, "in_progress");
+    }
+
+    #[test]
+    fn completed_bootstrap_preserves_the_reviewed_contract_but_allows_bookkeeping() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut ticket = backlog_ticket("app", "done", &[], &[("behavior", "A")]);
+        ticket.creation_key = Some("bootstrap:local-frontend".into());
+        ticket.review_outcome = Some("approved".into());
+        // Model a completed ticket loaded from a previous version.
+        let store = super::StudioTicketsStore {
+            tickets: vec![ticket.clone()],
+            ..Default::default()
+        };
+        super::save_studio_tickets_store(root, &store).unwrap();
+        let mut changed = ticket.clone();
+        changed.acceptance_criteria[0].text = "B".into();
+        assert!(super::studio_upsert_ticket(root, changed).is_err());
+        let mut changed = ticket.clone();
+        changed.description = "C".into();
+        assert!(super::studio_upsert_ticket(root, changed).is_err());
+        ticket.evidence.task_ids.push("review-task".into());
+        super::studio_upsert_ticket(root, ticket).unwrap();
+        let saved = super::studio_get_ticket(root, "app").unwrap();
+        assert_eq!(saved.acceptance_criteria[0].text, "A");
+        assert!(saved.description.is_empty());
+        assert_eq!(saved.evidence.task_ids, vec!["review-task"]);
     }
 
     #[test]
