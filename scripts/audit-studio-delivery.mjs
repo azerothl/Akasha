@@ -28,7 +28,9 @@ function inspect() {
   const t = matches[0];
   const revision = createHash('sha256').update(JSON.stringify([
     t.project_id,t.id,t.title,t.description,t.creation_key,t.review_agent,t.acceptance_criteria
-  ]));
+  ], (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value));
   const files = ['server.mjs','smoke.test.mjs','package.json'].map(name => {
     const meta = lstatSync(join(root, name));
     assert(meta.isFile() && meta.size <= 1024*1024, name);

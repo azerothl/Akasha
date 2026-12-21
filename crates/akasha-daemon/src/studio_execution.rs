@@ -509,7 +509,12 @@ impl GoalTracker {
                 let probe =
                     crate::api_studio::server_probe::run(root, &source, &ticket.description)
                         .await?;
-                outcome.checks.push(json!({"kind":"studio_browser_preflight","cycle":self.state.cycles,"checks":probe["checks"],"errors":probe["errors"]}));
+                let status = if probe["errors"] == json!([]) {
+                    "passed"
+                } else {
+                    "failed"
+                };
+                outcome.checks.push(json!({"kind":"studio_browser_preflight","status":status,"cycle":self.state.cycles,"checks":probe["checks"],"errors":probe["errors"]}));
                 for message in probe["errors"]
                     .as_array()
                     .into_iter()

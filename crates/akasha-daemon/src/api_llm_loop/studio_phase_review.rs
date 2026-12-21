@@ -399,7 +399,7 @@ Recompute all prices from the requirement independently. A claim of wrong row pr
                 }
                 return None;
             }
-            if answer["decision"] != "PASS"
+            if !matches!(answer["decision"].as_str(), Some("PASS" | "FAIL"))
                 || obs["errors"] != json!([])
                 || obs["views"].as_array()?.len() != 3
             {
@@ -409,7 +409,11 @@ Recompute all prices from the requirement independently. A claim of wrong row pr
             if !(16..=1000).contains(&reason.len()) {
                 return None;
             }
-            let body = json!({"ticket_id":id,"outcome":"approved","review_notes":format!("server.mjs vérifié — parcours, rôles, refus et journal SQLite. {reason}"),"corrective_steps":[]});
+            let body = if answer["decision"] == "FAIL" {
+                json!({"ticket_id":id,"outcome":"changes_requested","review_notes":reason,"corrective_steps":[reason]})
+            } else {
+                json!({"ticket_id":id,"outcome":"approved","review_notes":format!("server.mjs vérifié — parcours, rôles, refus et journal SQLite. {reason}"),"corrective_steps":[]})
+            };
             return Some(format!(
                 "TOOL_JSON: {}",
                 json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
@@ -713,6 +717,20 @@ fn workflow_review_requires_matching_roles_limits_and_explicit_verdict() {
         .prompt(temp.path(), ticket)
         .unwrap()
         .contains("soumis"));
+    let refused = audit
+        .decide(
+            temp.path(),
+            "id",
+            r#"{"decision":"FAIL","reason":"Le journal ne montre pas le rôle demandé."}"#,
+        )
+        .unwrap();
+    let rejection: Value =
+        serde_json::from_str(refused.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(rejection["arguments"]["outcome"], "changes_requested");
+    assert_eq!(
+        rejection["arguments"]["corrective_steps"][0],
+        rejection["arguments"]["review_notes"]
+    );
     let approved = audit.decide(temp.path(), "id", pass).unwrap();
     let envelope: Value =
         serde_json::from_str(approved.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
