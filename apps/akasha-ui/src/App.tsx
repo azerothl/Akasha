@@ -1787,7 +1787,9 @@ function App() {
   const [oneShotConsents, setOneShotConsents] = useState<RemoteConsent[]>([]);
   const selectedModels = modelsByThread.get(sessionId) ?? [];
   const remoteConsents = [...selectedModels, ...oneShotConsents];
+  const consentEditedDuringStartup = useRef(false);
   function setRemoteConsents(choices: RemoteConsent[]) {
+    consentEditedDuringStartup.current = true;
     const models = choices.filter(item => item.recipient.startsWith("model:"));
     setModelsByThread(prev => new Map(prev).set(sessionId, models));
     setOneShotConsents(choices.filter(item => !item.recipient.startsWith("model:")));
@@ -3002,7 +3004,8 @@ function App() {
                 const first = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "onboarding", port: DAEMON_PORT });
                 if (stale()) return;
                 const msg = first?.message?.trim();
-                if (msg && first?.session_id) {
+                // A late greeting must not switch the thread after a privacy choice.
+                if (msg && first?.session_id && (!consentEditedDuringStartup.current || first.session_id === data.session_id)) {
                   setMessages([{ role: "assistant", text: msg }]);
                   setSessionId(first.session_id);
                   try {
@@ -3022,7 +3025,7 @@ function App() {
                   msg = firstToday?.message?.trim();
                   sid = firstToday?.session_id;
                 }
-                if (msg && sid) {
+                if (msg && sid && (!consentEditedDuringStartup.current || sid === data.session_id)) {
                   setMessages([{ role: "assistant", text: msg }]);
                   setSessionId(sid);
                   try {
@@ -6018,6 +6021,12 @@ function App() {
         ]);
       }
       setLoading(false);
+      // Navigation clears the pending slot. Restore only the models captured at
+      // send time to the newly created thread, never to the active conversation.
+      if (!current && useNewSession && ack?.session_id && selectedModels.length) {
+        const createdId = ack.session_id;
+        setModelsByThread(prev => prev.has(createdId) ? prev : new Map(prev).set(createdId, selectedModels));
+      }
       if (current && ack?.session_id) {
         if (!sessionId) adoptDocument(ack.session_id);
         if (!sessionId) movePendingModels(ack.session_id);
