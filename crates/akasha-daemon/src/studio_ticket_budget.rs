@@ -2,6 +2,10 @@
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
+pub(crate) fn estimate(bytes: usize) -> u64 {
+    (bytes as u64).div_ceil(3)
+}
+
 pub(crate) struct Budget {
     key: String,
 }
@@ -58,7 +62,17 @@ impl Budget {
         // A compact retry may follow a turn with the full tool catalogue.
         // Keep the historical safety margin for comparable calls, but never
         // reserve more than twice the new estimate solely due to old context.
-        let input = estimate.max(last.min(estimate.saturating_mul(2)));
+        let padded = estimate.max(last.min(estimate.saturating_mul(2)));
+        // A previous larger prompt is not a minimum charge. Keep room for
+        // a short verdict when only the historic margin would block it.
+        let remaining = limit.saturating_sub(spent);
+        let minimum = u64::from(output.min(512));
+        let input = if remaining < padded.saturating_add(minimum)
+            && remaining >= estimate.saturating_add(minimum) {
+            estimate
+        } else {
+            padded
+        };
         let output = limit
             .saturating_sub(spent)
             .saturating_sub(input)
@@ -101,6 +115,11 @@ impl Budget {
 mod tests {
     use super::*;
     #[test]
+    fn estimates_round_up_partial_tokens() {
+        assert_eq!(estimate(0),0);
+        assert_eq!(estimate(30001),10001);
+    }
+    #[test]
     fn compact_retry_does_not_inherit_the_full_previous_context() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("budget.sqlite");
@@ -111,6 +130,17 @@ mod tests {
         let r = b.reserve(&db, 50000, 2000, 6000).unwrap().unwrap();
         assert_eq!((r.input, r.output), (4000, 5000));
         assert!(!b.ready(&db, 50000).unwrap());
+    }
+    #[test]
+    fn compact_verdict_uses_remaining_allowance_without_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("budget.sqlite");
+        let b = Budget::new("p", "t", true);
+        let r = b.reserve(&db, 50000, 12000, 5000).unwrap().unwrap();
+        assert!(b.settle(&db,r,12000,47000,50000).unwrap());
+        let r = b.reserve(&db,50000,2200,4000).unwrap().unwrap();
+        assert_eq!((r.input,r.output),(2200,800));
+        assert!(!b.ready(&db,50000).unwrap());
     }
     #[test]
     fn concurrent_attempts_share_the_same_limit() {

@@ -101,7 +101,11 @@ impl StudioHealth {
             }
         }
         // A cold or queued local runner may still be loading after 20s.
-        let cap = if route.provider.eq_ignore_ascii_case("ollama") { 60 } else { 20 };
+        // An autonomous generation can occupy the local GPU for >60s.
+        // Leave at least half the caller budget for the actual completion.
+        let cap = if route.provider.eq_ignore_ascii_case("ollama") {
+            (budget.as_secs() / 2).clamp(60, 120)
+        } else { 20 };
         let probe_budget = budget.min(Duration::from_secs(cap));
         let deadline = tokio::time::Instant::now() + probe_budget;
         let _guard=tokio::time::timeout_at(deadline,self.gate.lock()).await.map_err(|_|"studio_qualification_timeout: autre qualification en cours ; réessayez après sa fin".to_string())?;

@@ -604,6 +604,8 @@ pub struct StudioTicketEvidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_report: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
 }
 
@@ -2677,6 +2679,29 @@ pub fn studio_tool_create_ticket_json(
     Ok(ticket)
 }
 
+fn apply_ticket_evidence(ticket: &mut StudioTicket, body_v: &serde_json::Value) -> Result<(), String> {
+    if let Some(value) = body_v.get("evidence") {
+        let evidence = serde_json::from_value::<StudioTicketEvidence>(value.clone())
+            .map_err(|_| "evidence_invalid".to_string())?;
+        let mut files = Vec::new();
+        for file in evidence.files {
+            let file = file.trim();
+            if !file.is_empty() && !files.iter().any(|existing| existing == file) {
+                files.push(file.to_string());
+            }
+        }
+        ticket.evidence.files = files;
+        ticket.evidence.summary = evidence
+            .summary
+            .map(|summary| summary.trim().to_string())
+            .filter(|summary| !summary.is_empty());
+        // The scheduler replaces summary with diagnostics on timeout. Retain
+        // the last author report separately, never as an approval signal.
+        ticket.evidence.verification_report = ticket.evidence.summary.clone();
+    }
+    Ok(())
+}
+
 /// Agent tool: PATCH ticket fields from JSON (`ticket_id` or `id` required). Same validation rules as HTTP PATCH.
 pub fn studio_tool_apply_ticket_patch_json(
     project_root: &Path,
@@ -2848,22 +2873,7 @@ pub fn studio_tool_apply_ticket_patch_json(
             Err(_) => return Err("acceptance_criteria_invalid".to_string()),
         }
     }
-    if let Some(value) = body_v.get("evidence") {
-        let evidence = serde_json::from_value::<StudioTicketEvidence>(value.clone())
-            .map_err(|_| "evidence_invalid".to_string())?;
-        let mut files = Vec::new();
-        for file in evidence.files {
-            let file = file.trim();
-            if !file.is_empty() && !files.iter().any(|existing| existing == file) {
-                files.push(file.to_string());
-            }
-        }
-        ticket.evidence.files = files;
-        ticket.evidence.summary = evidence
-            .summary
-            .map(|summary| summary.trim().to_string())
-            .filter(|summary| !summary.is_empty());
-    }
+    apply_ticket_evidence(&mut ticket, body_v)?;
     let mut recovered_execution: Option<(String, Option<String>)> = None;
     if body_v.get("recover_stuck_execution").and_then(|x| x.as_bool()) == Some(true) {
         if ticket.status != "in_progress" && ticket.status != "review" {
@@ -5059,6 +5069,7 @@ mod tests {
         .expect("apply the evidence patch");
         assert_eq!(updated.evidence.files, vec!["src/main.ts", "tests/main.spec.ts"]);
         assert_eq!(updated.evidence.summary.as_deref(), Some("npm run build passed."));
+        assert_eq!(updated.evidence.verification_report, updated.evidence.summary);
         assert_eq!(updated.evidence.task_ids, vec!["daemon-linked-task"]);
     }
 
