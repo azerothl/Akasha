@@ -18,6 +18,7 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@dagrejs/dagre": "^1.1.5",
     "@floating-ui/react": "^0.27.19",
     "@tauri-apps/api": "~2.11.1",
     "@tiptap/extension-image": "^3.26.0",
@@ -28,6 +29,7 @@
     "@tiptap/extension-underline": "^3.26.0",
     "@tiptap/react": "^3.26.0",
     "@tiptap/starter-kit": "^3.26.0",
+    "emojibase-data": "^18.0.0",
     "leaflet": "^1.9.4",
     "marked": "^18.0.5",
     "react": "^18.2.0",

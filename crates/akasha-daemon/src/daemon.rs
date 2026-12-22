@@ -701,7 +701,8 @@ impl Daemon {
                     Err(_) => None,
                 }
             };
-            if tools_executor.is_some() {
+            if let Some(executor) = &tools_executor {
+                crate::deep_research::watch::start(crate::deep_research::build_research_context(llm_router.clone(), executor.clone(), data_dir));
                 info!(path = %tools_policy_path.display(), "Tools policy loaded");
             }
 
