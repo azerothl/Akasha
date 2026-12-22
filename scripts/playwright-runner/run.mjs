@@ -381,6 +381,32 @@ async function dispatch(line) {
     case 'network':
       send({ok:true,result:{url:scrubUrl(page?.url() ?? ''), entries:networkLog}});
       break;
+    case 'research_read': {
+      // Separate ephemeral context: no task cookies, redirects or cross-origin assets.
+      let isolated;
+      try {
+        const target = new URL(params.url);
+        if (target.protocol !== 'https:' || target.username || target.password || !domainAllowed(target.href)) throw new Error('Research URL not permitted');
+        isolated = await browser.newContext({serviceWorkers:'block',acceptDownloads:false});
+        await isolated.routeWebSocket('**/*', socket => socket.close());
+        await isolated.route('**/*', async route => {
+          const req = route.request();
+          if (req.method() !== 'GET' || new URL(req.url()).origin !== target.origin || !domainAllowed(req.url())) return route.abort();
+          const response = await route.fetch({maxRedirects:0, timeout:10000});
+          if (response.status() >= 300 && response.status() < 400) return route.abort();
+          await route.fulfill({response});
+        });
+        const tab = await isolated.newPage();
+        const response = await tab.goto(target.href,{waitUntil:'domcontentloaded',timeout:15000});
+        if (!response?.ok()) throw new Error('No readable document');
+        await tab.waitForFunction(()=>document.body?.innerText.trim().length>180,null,{timeout:4000}).catch(()=>{});
+        if (tab.url() !== target.href) throw new Error('Unexpected navigation');
+        const text = await tab.evaluate(()=>(document.querySelector('main,article') || document.body).innerText.slice(0,60000));
+        send({ok:true,result:{text}});
+      } catch(error) {send({ok:false,error:scrubText(error.message)});}
+      finally {await isolated?.close().catch(()=>{});}
+      break;
+    }
     case 'navigate':
       await handleNavigate(params);
       break;

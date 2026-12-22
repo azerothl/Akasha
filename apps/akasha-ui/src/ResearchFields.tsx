@@ -1235,11 +1235,17 @@ export function activateFields(root: HTMLElement, solve: typeof solveFields) {
         angle?.addEventListener("input", draw, opt);
         let worker: Worker | undefined;
         let cached: ReturnType<typeof solve> | undefined;
-        ctrl.signal.addEventListener("abort", () => worker?.terminate());
-        function refresh() {
-            pause();
+        let workerUrl: string | undefined;
+        function stopWorker() {
             worker?.terminate();
             worker = undefined;
+            if (workerUrl) URL.revokeObjectURL(workerUrl);
+            workerUrl = undefined;
+        }
+        ctrl.signal.addEventListener("abort", stopWorker);
+        function refresh() {
+            pause();
+            stopWorker();
             const params = inputs.map((i) => {
                 i.parentElement!.querySelector("span")!.textContent = format(
                     i.valueAsNumber,
@@ -1274,11 +1280,11 @@ export function activateFields(root: HTMLElement, solve: typeof solveFields) {
                 "self.onmessage=({data})=>{try{self.postMessage((" +
                 solve.toString() +
                 ")(...data))}catch{self.postMessage(null)}}";
-            const url = URL.createObjectURL(
-                new Blob([source], { type: "text/javascript" }),
-            );
             try {
-                const task = new Worker(url);
+                workerUrl = URL.createObjectURL(
+                    new Blob([source], { type: "text/javascript" }),
+                );
+                const task = new Worker(workerUrl);
                 worker = task;
                 result = undefined;
                 out.textContent = en ? "Computing…" : "Calcul en cours…";
@@ -1287,23 +1293,20 @@ export function activateFields(root: HTMLElement, solve: typeof solveFields) {
                 mechanism.textContent = observation.textContent = "";
                 task.onmessage = (event) => {
                     if (worker !== task || ctrl.signal.aborted) return;
-                    task.terminate();
-                    worker = undefined;
+                    stopWorker();
                     if (defaults && event.data) cached = event.data;
                     display(event.data);
                 };
                 task.onerror = () => {
                     if (worker === task && !ctrl.signal.aborted) {
-                        task.terminate();
-                        worker = undefined;
+                        stopWorker();
                         sync();
                     }
                 };
                 task.postMessage([plan, params, edit]);
             } catch {
+                stopWorker();
                 sync();
-            } finally {
-                URL.revokeObjectURL(url);
             }
         }
         function display(value: ReturnType<typeof solve> | undefined) {
