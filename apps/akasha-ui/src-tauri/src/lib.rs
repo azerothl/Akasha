@@ -945,7 +945,7 @@ fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-const CODE_STUDIO_NPM_PACKAGE: &str = "akasha-code-studio@0.10.0";
+const CODE_STUDIO_NPM_PACKAGE: &str = "https://github.com/azerothl/Akasha-code-studio/releases/download/v0.10.2/akasha-code-studio-0.10.2.tgz";
 
 fn npm_command(args: &[&str]) -> std::process::Command {
     #[cfg(windows)]

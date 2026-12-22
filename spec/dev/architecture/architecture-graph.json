@@ -1,7 +1,7 @@
 {
   "meta": {
     "product": "Akasha",
-    "version": "0.13.1",
+    "version": "0.13.2",
     "description": "Akasha local-first : contrôles de tâches et approbations, validation des résultats intermédiaires, intégration locale optionnelle avec Akasha Brain, documents sourcés, OCR et sauvegardes chiffrées.",
     "defaultPort": 3876,
     "dataDir": "~/akasha (or AKASHA_DATA_DIR)",

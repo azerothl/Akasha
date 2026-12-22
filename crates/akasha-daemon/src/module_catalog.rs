@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const CODE_STUDIO_ID: &str = "code-studio";
-pub const CODE_STUDIO_VERSION: &str = "0.10.0";
+pub const CODE_STUDIO_VERSION: &str = "0.10.2";
 pub const CODE_STUDIO_URL: &str = "http://127.0.0.1:5178/";
 const CODE_STUDIO_NPM_NAME: &str = "akasha-code-studio";
 const CODE_STUDIO_ENTRYPOINT: &str = "bin/akasha-code-studio.mjs";
@@ -157,7 +157,7 @@ pub async fn list() -> Vec<AppModule> {
         kind: "web-app",
         source_url: "https://github.com/azerothl/akasha-code-studio",
         url: CODE_STUDIO_URL,
-        install_command: "npm install --global akasha-code-studio@0.10.0",
+        install_command: "npm install --global https://github.com/azerothl/Akasha-code-studio/releases/download/v0.10.2/akasha-code-studio-0.10.2.tgz",
         launch_command: "akasha-code-studio",
         requirements: &["Node.js 22.12+, 24.x ou 26+", "npm"],
         node_available: runtime.node_available,
