@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-calendar"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "chrono",
  "serde",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-cli"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-core",
  "akasha-embedded-llm",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-cluster"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-core"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-daemon"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-calendar",
  "akasha-cluster",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-embedded-llm"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-embeddings"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "fastembed",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-evals"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-core",
  "akasha-llm",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-llm"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-core",
  "akasha-embedded-llm",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-plugin-api"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-plugin-host"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-plugin-api",
  "anyhow",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-rag"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-store"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-vault",
  "anyhow",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-tools"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-core",
  "anyhow",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-tui"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -394,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-vault"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "akasha-workspace-graph"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "akasha-store",
  "anyhow",

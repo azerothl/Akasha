@@ -1,7 +1,7 @@
 {
   "meta": {
     "product": "Akasha",
-    "version": "0.13.0",
+    "version": "0.13.1",
     "description": "Akasha local-first : contrôles de tâches et approbations, validation des résultats intermédiaires, intégration locale optionnelle avec Akasha Brain, documents sourcés, OCR et sauvegardes chiffrées.",
     "defaultPort": 3876,
     "dataDir": "~/akasha (or AKASHA_DATA_DIR)",
@@ -384,7 +384,7 @@
       "label": "Code Studio",
       "layer": "clients",
       "crate": "Akasha-code-studio (separate repository)",
-      "description": "Web client for project-scoped coding work: model selection, conversation, Kanban, editor, preview, and task recovery. Uses the Akasha daemon on port 3876.",
+      "description": "Web client for project-scoped coding work: model selection, conversation, Kanban, editor, preview, and task recovery. Uses the Akasha daemon on port 3876. The optional local Node launcher coordinates checkpointed chat and Kanban builds with Ollama and isolated Docker checks.",
       "apis": [
         "POST /api/studio/projects",
         "GET /api/studio/projects/:id/tickets",
@@ -397,7 +397,7 @@
       "label": "Studio Projects & Kanban",
       "layer": "data",
       "crate": "akasha-daemon/api_studio",
-      "description": "Project-scoped metadata, ticket relationships, prerequisites, acceptance evidence, and task links persisted by the daemon."
+      "description": "Project-scoped metadata, ticket relationships, prerequisites, acceptance evidence, release checks for HTTP and SQLite projects, and task links persisted by the daemon."
     },
     {
       "id": "module-catalog",
