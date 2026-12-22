@@ -925,8 +925,8 @@ export function activateSpatial(root: HTMLElement, solve: typeof solveSpatial) {
                         ((2 * z) / n - 1) * 0.84,
                     );
                 for (let d = 0; d < 3; d++)
-                    for (let j of [0, n])
-                        for (let k of [0, n]) {
+                    for (const j of [0, n])
+                        for (const k of [0, n]) {
                             const edge = (q: number) =>
                                 d === 0
                                     ? pos(q, j, k)

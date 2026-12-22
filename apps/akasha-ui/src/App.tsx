@@ -51,6 +51,7 @@ import { ChatViewport } from "./components/ChatViewport";
 import { ChatCompositionBar, type ComposerMode } from "./components/ChatCompositionBar";
 import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
 
+import { NavIcon } from "./components/NavIcon";
 import { MonoIcon } from "./components/MonoIcon";
 import { useHashRoute } from "./hooks/useHashRoute";
 import { pendingRbitnet } from "./cookbookFilters";
@@ -7455,8 +7456,6 @@ function App() {
               <button type="button" className="btn-secondary" onClick={()=>setResearchDraft(false)}>{en?"Cancel":"Annuler"}</button>
             </div>}
             <div className="chat-footer-tools">
-            {!researchDraft && !chatIncognito && <button type="button" className="btn-secondary" aria-expanded={researchDraft}
-              onClick={()=>setResearchDraft(v=>!v)} disabled={loading||!!researchLaunch}>Deep Research</button>}
             {activeSteeringTaskId && (
               <Tooltip
                 content={
@@ -7527,6 +7526,19 @@ function App() {
                   aria-describedby="send-hint"
                 />
                 <div className="input-group-prepend">
+                  {!researchDraft && !chatIncognito && (
+                    <button
+                      type="button"
+                      className="input-group-btn btn-secondary"
+                      aria-label="Deep Research"
+                      title="Deep Research"
+                      onClick={() => setResearchDraft(true)}
+                      disabled={loading || !!researchLaunch}
+                    >
+                      <NavIcon id="research" />
+                      <span className="input-group-btn-label">Deep Research</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="input-group-btn btn-secondary"
