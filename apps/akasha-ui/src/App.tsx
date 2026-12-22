@@ -51,6 +51,7 @@ import { ChatViewport } from "./components/ChatViewport";
 import { ChatCompositionBar, type ComposerMode } from "./components/ChatCompositionBar";
 import { ActiveWorkDrawer } from "./components/ActiveWorkDrawer";
 
+import { NavIcon } from "./components/NavIcon";
 import { MonoIcon } from "./components/MonoIcon";
 import { useHashRoute } from "./hooks/useHashRoute";
 import { pendingRbitnet } from "./cookbookFilters";
@@ -1809,6 +1810,10 @@ function App() {
   const [savedNote, setSavedNote] = useState<NoteMeta | null>(null);
   const historySearchRef = useRef<HTMLInputElement>(null);
   const [message, setMessage] = useState(loadRecoveryDraft);
+  const [researchLaunch,setResearchLaunch]=useState<{topic:string;rounds:number}|null>(null);
+  const [researchDraft,setResearchDraft]=useState(false);
+  const [researchRounds,setResearchRounds]=useState(1);
+  useEffect(()=>setResearchDraft(false),[sessionId,tab,chatIncognito]);
   const [chatResearchContext, setChatResearchContext] = useState<ChatResearchContext | null>(null);
   const [chatNoteContext, setChatNoteContext] = useState<ChatNoteContext | null>(null);
   const [notePickerOpen, setNotePickerOpen] = useState(false);
@@ -7474,6 +7479,19 @@ function App() {
                 ))}
               </div>
             )}
+            {researchDraft && !chatIncognito && <div className="chat-research-launch" role="group" aria-label="Deep Research">
+              <strong>Deep Research</strong>
+              <span>{en?"Only the text below will be used for Web research. Your conversation and attachments stay here.":"Seul le texte saisi ci-dessous servira à la recherche Web. La conversation et les pièces jointes restent ici."}</span>
+              <label>{en?"Rounds":"Étapes"} <input aria-label={en?"Research rounds":"Étapes de recherche"} type="number" min={1} max={16} value={researchRounds} onChange={e=>setResearchRounds(Math.max(1,Math.min(16,Math.trunc(Number(e.target.value)||1))))}/></label>
+              <button id="chat-research-submit" type="button" className="btn-primary" disabled={loading||historyLoading||!message.trim()||!!researchLaunch}
+                onClick={()=>{
+                  setResearchLaunch({topic:message.trim(),rounds:researchRounds});
+                  setResearchDraft(false);
+                  setConsumerHome(false);
+                  setTab("research");
+                }}>{en?"Start Deep Research":"Lancer Deep Research"}</button>
+              <button type="button" className="btn-secondary" onClick={()=>setResearchDraft(false)}>{en?"Cancel":"Annuler"}</button>
+            </div>}
             <div className="chat-footer-tools">
             {activeSteeringTaskId && (
               <Tooltip
@@ -7531,6 +7549,10 @@ function App() {
                     if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing) return;
                     e.preventDefault();
                     if (historyLoading) return;
+                    if (researchDraft && !chatIncognito) {
+                      document.getElementById("chat-research-submit")?.focus();
+                      return;
+                    }
                     const mode = e.altKey ? "follow_up"
                       : activeSteeringTaskId ? "steering" : "immediate";
                     setChatDeliveryMode(mode);
@@ -7541,6 +7563,19 @@ function App() {
                   aria-describedby="send-hint"
                 />
                 <div className="input-group-prepend">
+                  {!researchDraft && !chatIncognito && (
+                    <button
+                      type="button"
+                      className="input-group-btn btn-secondary"
+                      aria-label="Deep Research"
+                      title="Deep Research"
+                      onClick={() => setResearchDraft(true)}
+                      disabled={loading || !!researchLaunch}
+                    >
+                      <NavIcon id="research" />
+                      <span className="input-group-btn-label">Deep Research</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="input-group-btn btn-secondary"
@@ -7650,7 +7685,7 @@ function App() {
                     onIncognitoChange={changeChatIncognito}
                     disabled={loading}
                   />}
-                  <div className="input-group-append">
+                  <div className="input-group-append" hidden={researchDraft && !chatIncognito}>
                     <button
                       type="button"
                       className="input-group-btn btn-primary"
@@ -7681,7 +7716,11 @@ function App() {
             <RemoteConsentPicker sessionModels fetchEndpoint={fetchSystemEndpoint} value={remoteConsents} onChange={setRemoteConsents}
               disabled={loading} locale={locale} hasVoice={voiceStatus?.stt_configured} />
             <p id="send-hint" className="hint chat-send-hint">
-              {locale === "en"
+              {researchDraft && !chatIncognito
+                ? (locale === "en"
+                  ? "Enter to focus Launch Deep Research · Shift+Enter for a new line"
+                  : "Entrée pour sélectionner « Lancer Deep Research » · Maj+Entrée pour une nouvelle ligne")
+                : locale === "en"
                 ? "Enter to send · Shift+Enter for a new line · Alt+Enter to queue after the current task"
                 : "Entrée pour envoyer · Maj+Entrée pour une nouvelle ligne · Alt+Entrée pour envoyer après la tâche en cours"}
             </p>
@@ -7710,6 +7749,9 @@ function App() {
           {(tab === "research" || visitedTabs.has("research")) && <DeepResearchPanel
             fetchEndpoint={fetchSystemEndpoint}
             locale={locale}
+            chatLaunch={researchLaunch}
+            onLaunchHandled={()=>setResearchLaunch(null)}
+            onChatStarted={sent=>setMessage(draft=>draft.trim()===sent?"":draft)}
             onDiscussReport={discussResearchReport}
           />}
         </section>

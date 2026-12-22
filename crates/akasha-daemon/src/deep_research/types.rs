@@ -70,8 +70,23 @@ pub struct SkippedSource {
     pub reason: String,
 }
 
+#[derive(Debug,Clone,Serialize,Deserialize)]
+pub struct VisualPoint {
+    #[serde(default)]
+    pub relation: Option<[String; 3]>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub label: String,
+    pub sentence: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReportMeta {
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub visual_points: Vec<VisualPoint>,
+    #[serde(default)]
+    pub dossier: super::dossier::Dossier,
     #[serde(default)]
     pub excerpts_only: bool,
     /// Professional reformulated title (not the raw user question).
@@ -118,6 +133,8 @@ pub struct ResearchPermission {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeepResearchRun {
     #[serde(default)]
+    pub dossier: super::dossier::Dossier,
+    #[serde(default)]
     pub diagnostics: std::collections::BTreeMap<String, u32>,
     pub id: String,
     pub topic: String,
@@ -141,6 +158,8 @@ pub struct DeepResearchRun {
     pub pending_permission: Option<ResearchPermission>,
     #[serde(skip)]
     pub authorized_only: bool,
+    #[serde(skip)]
+    pub allow_all_sources: bool,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
@@ -148,6 +167,8 @@ pub struct DeepResearchRun {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartResearchRequest {
+    #[serde(default)]
+    pub focus: Vec<PublicFocus>,
     pub topic: String,
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
@@ -165,6 +186,7 @@ fn default_max_time() -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
+    pub focus: Vec<PublicFocus>,
     pub max_rounds: u32,
     pub max_time_secs: u64,
     /// Max Brave results requested per search query (API cap 10).
@@ -191,6 +213,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            focus: Vec::new(),
             max_rounds: 12,
             max_time_secs: 1200,
             max_search_results: 10,
@@ -218,4 +241,24 @@ pub struct ResearchPlanJson {
     pub source_types: Vec<String>,
     #[serde(default)]
     pub success_criteria: Option<String>,
+}
+
+// This closed vocabulary is the only channel between local matching and Web planning.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum PublicFocus { Measurement, Temperature, Comparison, Prediction, Uncertainty, Duration, Observation, Cost, Compatibility }
+impl PublicFocus {
+    pub fn terms(self)->&'static str {
+        match self {
+            Self::Measurement=>"méthodes de mesure et précision",
+            Self::Temperature=>"effet de la température",
+            Self::Comparison=>"comparaison expérimentale facteurs de variation",
+            Self::Prediction=>"prévision et facteurs locaux",
+            Self::Uncertainty=>"limites et incertitudes",
+            Self::Duration=>"durée et évolution dans le temps",
+            Self::Observation=>"conditions et méthodes d’observation",
+            Self::Cost=>"coûts et limites",
+            Self::Compatibility=>"compatibilité et contraintes techniques",
+        }
+    }
 }

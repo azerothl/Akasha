@@ -25,6 +25,13 @@ export function researchQualityNote(note: string, en: boolean): string {
 }
 
 export type ResearchReportMeta = {
+  scenarios?: import("./ResearchSimulation").Scenario[];
+  motion?: import("./ResearchMotion").Motion | import("./ResearchSpatial").Spatial | import("./ResearchFields").FieldModel;
+  simulation?: import("./ResearchSimulation").Simulation;
+  edges?: {verified_direction?:boolean;evidence?:string;from:string;action:string;to:string;detail:string;url:string}[];
+  localMatches?: import("./ResearchLocal").LocalMatch[];
+  visual_points?: {relation?:string[]|null;icon?:string|null;label:string; sentence:string; url:string}[];
+  dossier?: import("./ResearchEvidence").Dossier;
   excerpts_only?: boolean;
   report_title?: string;
   category: string;
@@ -477,16 +484,6 @@ function safeOgImageUrl(url?: string): string | null {
   }
 }
 
-function buildIllustrationsHtml(meta: ResearchReportMeta): string {
-  const imgs = meta.sources
-    .map((s) => safeOgImageUrl(s.og_image))
-    .filter((u): u is string => Boolean(u))
-    .slice(0, 4);
-  if (!imgs.length) return "";
-  const tags = imgs.map((src) => `<img src="${escapeHtml(src)}" alt="" loading="lazy" decoding="async" />`).join("");
-  return `<div class="research-report-illustrations" aria-hidden="true">${tags}</div>`;
-}
-
 function buildSourcesHtml(meta: ResearchReportMeta, locale: "fr" | "en"): string {
   if (!meta.sources.length) return "";
   const heading = locale === "en" ? "Sources" : "Sources";
@@ -505,7 +502,7 @@ function buildSourcesHtml(meta: ResearchReportMeta, locale: "fr" | "en"): string
       } catch {
         /* keep */
       }
-      const thumb = safeOgImageUrl(s.og_image);
+      const thumb = meta.dossier ? null : safeOgImageUrl(s.og_image);
       const thumbHtml = thumb
         ? `<img class="research-source-thumb" src="${escapeHtml(thumb)}" alt="" loading="lazy" />`
         : `<div class="research-source-thumb-placeholder"></div>`;
@@ -645,26 +642,24 @@ function buildCoverHtml(doc: ResearchReportDocument, locale: "fr" | "en"): strin
   const en = locale === "en";
   const stats = meta
     ? `<div class="research-report-stats-grid">
-        <span>${escapeHtml(meta.category)}</span>
+        <span>${escapeHtml(en ? meta.category : new Map([["comparison","Comparatif"],["howto","Guide pratique"],["general","Synthèse"],["technical","Dossier technique"]]).get(meta.category) ?? "Recherche")}</span>
         <span>${meta.word_count} ${en ? "words" : "mots"}</span>
         <span>${meta.sources.length} ${en ? "sources" : "sources"}</span>
-        <span>${meta.rounds} ${en ? "rounds" : "tours"} · ${meta.duration_secs}s</span>
+        <span>${meta.rounds} ${en ? (meta.rounds===1?"round":"rounds") : (meta.rounds===1?"tour":"tours")} · ${Math.floor(meta.duration_secs/60)} min ${meta.duration_secs%60} s</span>
         ${meta.providers_used.length === 0 && meta.sources.length > 0
           ? `<span>${en ? "pages read directly" : "pages lues directement"}</span>`
           : meta.search_degraded ? `<span>${en ? "degraded (no web)" : "dégradé (sans web)"}</span>` : ""}
         ${meta.sources_sufficient === false ? `<span>${en ? "thin sources" : "sources limitées"}</span>` : ""}
       </div>`
     : "";
-  const methodology = meta ? buildMethodologyHtml(meta, locale) : "";
-  const illustrations = meta ? buildIllustrationsHtml(meta) : "";
+
+
 
   return `<header class="research-report-cover">
     <h1>${title}</h1>
     <p class="meta">${date}</p>
     ${stats}
-    ${illustrations}
-  </header>
-  ${methodology}`;
+  </header>`;
 }
 
 function buildFullReportCss(theme: ResearchReportTheme): string {
@@ -678,14 +673,29 @@ export async function buildResearchReportHtml(
   const locale = doc.locale ?? "fr";
   const { preprocessResearchReportMarkdown } = await import("./researchReportMarkdown");
   const sourcesList = doc.reportMeta?.sources ?? [];
+  const {activateFields,solveFields,requestedFields}=await import("./ResearchFields");
+  const {activateSpatial,solveSpatial}=await import("./ResearchSpatial");
+  const {activateMotion,solveMotion}=await import("./ResearchMotion");
+  const {activateExperiments}=await import("./ResearchSimulation");
   const processedMd = preprocessResearchReportMarkdown(doc.reportMarkdown, sourcesList, locale);
-  const bodyHtml = await renderReportBodyHtml(processedMd);
+  const [{ createElement }, { renderToStaticMarkup }, { Evidence, reportSections }, { ResearchReader, followArticle }, readerStyle] = await Promise.all([
+    import("react"), import("react-dom/server"), import("./ResearchEvidence"), import("./ResearchReader"), import("./researchReaderStyles"),
+  ]);
+  const sections = reportSections(processedMd, doc.reportMeta);
+  const fragments = await Promise.all(sections.map(s=>renderReportBodyHtml(s.body)));
+  // Only the HTML already sanitized by the Markdown renderer goes into this slot.
+  const bodyHtml = renderToStaticMarkup(createElement(ResearchReader, {
+    sections, topic:doc.topic, meta:doc.reportMeta, en:locale==="en",
+    render:(_body:string,i:number)=>createElement("div",{dangerouslySetInnerHTML:{__html:fragments[i]}}),
+  }));
+  const evidence = renderToStaticMarkup(createElement(Evidence, {data:doc.reportMeta?.dossier,en:locale==="en"}));
+  const methodology = doc.reportMeta ? buildMethodologyHtml(doc.reportMeta,locale) : "";
   const theme = doc.displayTheme ?? "dark";
   const title = escapeHtml(reportCoverTitle(doc));
   const cover = buildCoverHtml(doc, locale);
   const sources = doc.reportMeta ? buildSourcesHtml(doc.reportMeta, locale) : "";
   const lang = locale === "en" ? "en" : "fr";
-  const css = buildFullReportCss(theme);
+  const css = buildFullReportCss(theme) + readerStyle.readerCss;
   const printBar = options?.printBar
     ? `<div class="research-report-print-bar no-print">
         <span>${escapeHtml(options.printBar.hint)}</span>
@@ -708,8 +718,13 @@ export async function buildResearchReportHtml(
     <main class="research-report-body markdown-rendered">
     ${bodyHtml}
     </main>
+    ${evidence}
+    ${methodology ? `<details class="rr-appendix"><summary>${locale==="en"?"Research methods":"Méthode de recherche"}</summary>${methodology}</details>` : ""}
     ${sources}
   </div>
+  ${(doc.reportMeta?.motion || requestedFields(doc.reportMeta?.user_question||doc.topic)) ? `<script>(${activateMotion.toString()})(document.querySelector(".rr-reader"),${solveMotion.toString()});(${activateSpatial.toString()})(document.querySelector(".rr-reader"),${solveSpatial.toString()});(${activateFields.toString()})(document.querySelector(".rr-reader"),${solveFields.toString()})</script>` : ""}
+  ${doc.reportMeta?.simulation ? `<script>(${activateExperiments.toString()})(document.querySelector(".rr-reader"))</script>` : ""}
+  <script>(${followArticle.toString()})(document.querySelector(".rr-reader"))</script>
 </body>
 </html>`;
 }

@@ -59,8 +59,17 @@ fn init_tracing(data_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Parsing large Web documents can exhaust the default Windows worker
+    // stack before a panic handler can run. Reserve virtual stack space.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(16 * 1024 * 1024)
+        .build()?
+        .block_on(run_daemon())
+}
+
+async fn run_daemon() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref()==Some("--consumer-build-info") {
         let metadata=std::hint::black_box(BUILD_METADATA);
         println!("{}",metadata.strip_prefix("AKASHA_CONSUMER_INFO_V1:").and_then(|value|value.strip_suffix(":END_AKASHA_CONSUMER_INFO_V1")).expect("build metadata"));

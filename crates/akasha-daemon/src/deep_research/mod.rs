@@ -1,5 +1,8 @@
 //! IterResearch-style deep research engine (Odysseus / Alibaba DeepResearch inspired).
 
+mod dossier;
+mod mechanism;
+pub(crate) mod watch;
 mod engine;
 mod grounding;
 mod parse;
@@ -28,6 +31,9 @@ pub async fn handle_deep_research_routes(
     body: Option<&[u8]>,
     ctx: &ResearchContext,
 ) -> Option<String> {
+    if path_only == "/api/research/deep/watches" || path_only.starts_with("/api/research/deep/watches/"){
+        return Some(watch::handle(ctx,method,path_only,body).await);
+    }
     if method == "POST" && path_only == "/api/research/deep/start" {
         let Some(v) = parse_json_body(body) else {
             return Some(json_response(
@@ -57,6 +63,7 @@ pub async fn handle_deep_research_routes(
         }
         let max_rounds = req.max_rounds.clamp(1, 16);
         let config = types::EngineConfig {
+            focus: req.focus.into_iter().take(2).collect(),
             max_rounds,
             max_time_secs: req.max_time_secs.clamp(60, 3600),
             ..Default::default()
@@ -88,11 +95,19 @@ pub async fn handle_deep_research_routes(
         }
     } else if method == "POST" && path_only.starts_with("/api/research/deep/runs/") {
         let rest = path_only.trim_start_matches("/api/research/deep/runs/");
-        if let Some(run_id) = rest.strip_suffix("/authorized-only") {
+        if let Some(id) = rest.strip_suffix("/illustrate") {
+            return Some(mechanism::handle(ctx,id,parse_json_body(body)).await);
+        }
+        let all = rest.ends_with("/allow-all-sources");
+        if let Some(run_id) = rest.strip_suffix("/authorized-only").or_else(|| rest.strip_suffix("/allow-all-sources")) {
+            if all && parse_json_body(body).and_then(|v| v["confirmed"].as_bool()) != Some(true) {
+                return Some(json_response("400 Bad Request", r#"{"error":"confirmation_required"}"#));
+            }
             let mut changed = false;
             ResearchStore::global().update(run_id, |run| {
                 if run.pending_permission.take().is_some() {
-                    run.authorized_only = true;
+                    run.authorized_only = !all;
+                    run.allow_all_sources = all;
                     changed = true;
                 }
             }).await;

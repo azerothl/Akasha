@@ -98,7 +98,7 @@ for(const outcome of ['ready','direct','limited','empty','error','retained','rep
         report_markdown:phase==='done'?(outcome==='empty'?'No information could be gathered for this question.':'# Collections\n\nVec est une séquence contiguë. [Documentation Rust](https://doc.rust-lang.org/std/collections/).'):null,
         report_meta:{sources,sources_sufficient:outcome==='ready'||outcome==='direct',quality_warnings:[],search_degraded:outcome==='direct',category:'general',word_count:20,rounds:1,duration_secs:1,providers_used:outcome==='direct'?[]:['fixture']}}});
     });
-    await page.goto('/#/research');const topic=page.locator('.research-content textarea');
+    await page.goto('/#/research');const topic=page.getByRole('textbox', { name: 'Sujet de recherche', exact: true });
     const run=page.getByRole('button',{name:'Lancer la recherche',exact:true});
     await topic.fill('   ');await expect(run).toBeDisabled();await topic.fill('Rust collections');await run.click();
     await expect(page.getByRole('button',{name:'Annuler',exact:true})).toBeVisible();
@@ -133,7 +133,7 @@ for (const accepted of [true, false]) {
       return route.fulfill(accepted?{json:{ok:true}}:{status:503,json:{error:'unavailable'}});
     });
     await page.goto('/#/research');
-    await page.locator('.research-content textarea').fill('Cancellation control');
+    await page.getByRole('textbox', { name: 'Sujet de recherche', exact: true }).fill('Cancellation control');
     await page.getByRole('button',{name:'Lancer la recherche',exact:true}).click();
     await page.getByRole('button',{name:'Annuler',exact:true}).click();
     if (accepted) {
@@ -171,7 +171,7 @@ test('unconsulted citation diagnostic survives reload without exposing a report'
       report_markdown:null,report_meta:null,error:polls===1?null:diagnostic}});
   });
   await page.goto('/#/research');
-  await page.locator('.research-content textarea').fill('Citation validation');
+  await page.getByRole('textbox', { name: 'Sujet de recherche', exact: true }).fill('Citation validation');
   await page.getByRole('button',{name:'Lancer la recherche',exact:true}).click();
   await expect(page.locator('.research-result-notice[role="alert"]')).toContainText(diagnostic);
   await expect(page.locator('.research-report-toolbar')).toHaveCount(0);
@@ -241,7 +241,7 @@ for (const resume of [false,true]) {
     }}));
     await page.goto('/#/research');
     if(!resume) {
-      await page.locator('.research-content textarea').fill('Diagnostic test');
+      await page.getByRole('textbox', { name: 'Sujet de recherche', exact: true }).fill('Diagnostic test');
       await page.getByRole('button',{name:'Lancer la recherche',exact:true}).click();
     }
     await expect(page.locator('.research-result-notice[role="alert"]')).toContainText('Aucune source exploitable');
