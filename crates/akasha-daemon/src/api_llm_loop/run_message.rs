@@ -2475,6 +2475,9 @@ pub(crate) async fn run_message_via_llm(
             None => { abort_recovery!("Impossible de rattacher le budget au ticket Kanban"); }
         }
     } else { None };
+    let correction_turn = kanban_budget.is_some() && assigned_agent == "studio_fullstack"
+        && linked_ticket.and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
+            .is_some_and(|t| t.review_outcome.as_deref() == Some("changes_requested"));
     let scheduled_review = linked_ticket
         .filter(|_|code_studio_disk_task && assigned_agent=="studio_reviewer")
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
@@ -3165,6 +3168,12 @@ pub(crate) async fn run_message_via_llm(
                         crate::studio_capabilities::select_native_names(names,
                             run_outcome.checks.iter().rev().find(|check|check["kind"]=="native_catalogue_discovery").and_then(|check|check["tool"].as_str()))
                     };
+                    if correction_turn && !literal_only && scope_unchanged {
+                        let discovered = run_outcome.checks.iter().rev()
+                            .find(|c| c["kind"] == "native_catalogue_discovery")
+                            .and_then(|c| c["tool"].as_str());
+                        super::studio_turn::phase::focus_correction(&mut names, discovered);
+                    }
                     if entry_read && names.iter().any(|n| n == "read_file") {
                         names.retain(|n| n == "read_file");
                     } else if initial_write && names.iter().any(|n| n == "write_code") {
@@ -6274,7 +6283,15 @@ pub(crate) async fn run_message_via_llm(
                             if server_review && success && effective_role_tool=="read_file" && tool_args.first().is_some_and(|p| p.trim_start_matches("workspace:/")=="server.mjs"){
                                 server_audit.observe(&res);
                             }
-                            phase_review.record(effective_role_tool, tool_args, success, &res);
+                            let mut observed = tool_args.to_vec();
+                            if effective_role_tool == "read_file" {
+                                if let Some(path) = observed.first_mut() {
+                                    if let Ok(relative) = std::path::Path::new(path.as_str()).strip_prefix(&tool_disk_workspace_root) {
+                                        *path = relative.to_string_lossy().replace('\\', "/");
+                                    }
+                                }
+                            }
+                            phase_review.record(effective_role_tool, &observed, success, &res);
                         }
                         if success {
                             if effective_role_tool == "read_file" && !res.contains("(truncated,") {
