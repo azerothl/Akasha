@@ -3964,8 +3964,8 @@ pub(crate) fn memory_profile_for_task(
 
     if enriched {
         apply_env_overrides(MemoryProfile {
-            recent_turns_limit: 15,
-            recent_context_max_chars: 2_000,
+            recent_turns_limit: if assigned_agent == "ask" { 24 } else { 15 },
+            recent_context_max_chars: if assigned_agent == "ask" { 8_000 } else { 2_000 },
             semantic_top_k: 5,
             episodic_limit: 5,
             facts_limit: 10,
@@ -3983,8 +3983,8 @@ pub(crate) fn memory_profile_for_task(
         })
     } else {
         apply_env_overrides(MemoryProfile {
-            recent_turns_limit: 6,
-            recent_context_max_chars: 800,
+            recent_turns_limit: 20,
+            recent_context_max_chars: 6_000,
             semantic_top_k: 2,
             episodic_limit: 1,
             facts_limit: 0,
