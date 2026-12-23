@@ -244,16 +244,16 @@ pub(crate) fn cancel_prefix(text: &str) -> bool {
 }
 
 pub(crate) fn prefix(turns: &[ConversationTurn], request: &str) -> Option<String> {
-    let current = request.to_lowercase();
-    if [
-        "sans préfixe",
-        "uniquement en chiffres",
-        "json uniquement",
-        "without prefix",
-    ]
-    .iter()
-    .any(|p| current.contains(p))
-    {
+    static EXACT_OUTPUT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?ix)\b(?:sans\s+pr[ée]fixe|without\s+(?:a\s+)?prefix|",
+            r"(?:uniquement|seulement|juste|seul(?:ement)?|only|just)\s+",
+            r"(?:(?:en|le|les|un|la|des|the|a|with|in)\s+)*(?:nombres?|chiffres?|résultat|valeur|number|digits?|result|json)|",
+            r"(?:nombre|chiffres?|résultat|valeur|number|digits?|result|json)\s+(?:uniquement|seulement|seul(?:e|s)?|only)|",
+            r"json\s+(?:strict|brut)|(?:strict|raw)\s+json)\b"
+        )).unwrap()
+    });
+    if EXACT_OUTPUT.is_match(request) {
         return None;
     }
     for line in std::iter::once(request).chain(
@@ -758,6 +758,24 @@ mod tests {
         assert!(!text.contains("19 euros"));
         assert!(text.chars().count() <= 4000);
         assert!(context(&turns, "Quel tarif ?", 0, 4000).is_empty());
+    }
+
+    #[test]
+    fn exact_numeric_output_overrides_the_prefix_for_one_turn() {
+        let mut turns = vec![user("Commence chaque réponse par ZEF.")];
+        for instruction in [
+            "Réponds uniquement le nombre.",
+            "Juste le résultat.",
+            "En chiffres uniquement.",
+            "Only the number.",
+            "Digits only.",
+            "JSON strict.",
+        ] {
+            let question = format!("Combien font 2 + 3 ? {instruction}");
+            assert_eq!(prefix(&turns, &question), None, "{instruction}");
+            turns.push(user(&question));
+            assert_eq!(prefix(&turns, "Et 4 + 8 ?").as_deref(), Some("ZEF"));
+        }
     }
 
     #[test]
