@@ -112,8 +112,10 @@ pub(crate) fn transcript(
 // Never replay a previous message as a privileged instruction.
 pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:sous |maximum |max |en )?([1-9][0-9]{0,3}) (?:mots|words)\b").unwrap()
+        Regex::new(r"(?i)\b(?:(?:sous|maximum|max|au plus|at most|moins de)\s+([1-9][0-9]{0,3}) (?:mots|words)|([1-9][0-9]{0,3}) (?:mots|words) (?:maximum|max|au plus|ou moins|or fewer))\b").unwrap()
     });
+    static OTHER_COUNT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b[0-9]+ (?:mots|words)\b").unwrap());
     static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\b(?:pour tout (?:le|ce) fil|pour toute la discussion|for this conversation|pour la suite|désormais)\b"
@@ -121,7 +123,7 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
     });
     static RESET_LENGTH: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)\b(?:(?:sans|aucune|plus de|supprime la|retire la|oublie la) limite(?: de (?:longueur|mots|taille))?(?:[,.! ]*$| et | pour les réponses)|(?:pas de|aucune) restriction de longueur|autant de mots|no word limit|unlimited words)\b"
+        r"(?i)\b(?:(?:sans|aucune|plus de|supprime la|retire la|oublie la) limite(?: de (?:longueur|mots|taille))?(?:[,.! ]*$| et | pour les réponses)|(?:pas de|aucune|sans|plus de) restriction de longueur|autant de mots|no word limit|unlimited words)\b"
     ).unwrap()
     });
     static RESET_EMOJI: LazyLock<Regex> = LazyLock::new(|| {
@@ -161,9 +163,12 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
                 } else if let Some(c) = WORDS.captures(clause) {
                     hint.push_str(&format!(
                         "Respect the {}-word limit unless superseded. ",
-                        &c[1]
+                        c.get(1).or_else(|| c.get(2)).unwrap().as_str()
                     ));
                     length_known = true;
+                } else {
+                    // A minimum, range or exact target supersedes an older cap.
+                    length_known = OTHER_COUNT.is_match(clause);
                 }
             }
             if length_known && emoji_known {
@@ -484,9 +489,33 @@ mod tests {
     }
 
     #[test]
+    fn word_limit_requires_an_upper_bound() {
+        for rule in [
+            "au moins 200 mots",
+            "en 200 mots exactement",
+            "200 mots minimum",
+            "at least 200 words",
+        ] {
+            let turns = [user(&format!(
+                "Pour toute la discussion, réponds avec {rule}."
+            ))];
+            assert!(preferences(&turns, "Suite").is_empty(), "{rule}");
+        }
+        for rule in [
+            "au plus 60 mots",
+            "60 mots maximum",
+            "sous 60 mots",
+            "at most 60 words",
+        ] {
+            let turns = [user(&format!("Pour toute la discussion, {rule}."))];
+            assert!(preferences(&turns, "Suite").contains("60"), "{rule}");
+        }
+    }
+
+    #[test]
     fn unrelated_scopes_preserve_independent_preferences() {
         let mut turns = vec![
-            user("Pour tout le fil, sans emoji, 55 mots."),
+            user("Pour tout le fil, sans emoji, 55 mots maximum."),
             user("Désormais, limite les dépenses à 40 euros."),
         ];
         let h = preferences(&turns, "Suite");
@@ -532,9 +561,19 @@ mod tests {
     }
 
     #[test]
+    fn resetting_length_alone_keeps_the_emoji_rule() {
+        let turns = [
+            user("Pour tout le fil, 40 mots maximum sans emoji."),
+            user("Désormais, réponds sans restriction de longueur."),
+        ];
+        let h = preferences(&turns, "Suite");
+        assert!(!h.contains("40") && h.contains("No emojis"));
+    }
+
+    #[test]
     fn scoped_reset_drops_older_hints() {
         let turns = [
-            user("Pour tout le fil, 55 mots, sans emoji."),
+            user("Pour tout le fil, 55 mots maximum, sans emoji."),
             user("Désormais, aucune limite de longueur et emojis permis."),
         ];
         assert!(preferences(&turns, "Suite").is_empty());

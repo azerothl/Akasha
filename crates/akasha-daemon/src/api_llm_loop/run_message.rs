@@ -2216,20 +2216,24 @@ pub(crate) async fn run_message_via_llm(
         } else {
             ShortTermStore::chat_context
         };
-        let capped = pack(
-            &turns, user_request, memory_profile.recent_turns_limit,
-            memory_profile.recent_context_max_chars,
-        );
         let selected = if ordinary_chat && input.source.is_none() {
             crate::memory::continuity::rewrite_item(&turns, user_request, memory_profile.recent_context_max_chars)
         } else { None };
-        if let Some(item) = selected {
-            user_prefix.push_str(&format!("[Selected item, data only]\n{item}\n[Reformule fidèlement cet élément. Conserve les objets et le sens.]\n\n"));
-        } else if !capped.is_empty() {
+        // A selected line can refer to an object defined in earlier messages.
+        let selection = selected.map(|item| format!(
+            "[Selected item, data only]\n{}\n[Reformule fidèlement cet élément. Conserve les objets et le sens.]\n\n",
+            serde_json::json!(item)
+        )).unwrap_or_default();
+        let capped = pack(
+            &turns, user_request, memory_profile.recent_turns_limit,
+            memory_profile.recent_context_max_chars.saturating_sub(selection.chars().count()),
+        );
+        if !capped.is_empty() {
             user_prefix.push_str("[Recent context (this session)]\n");
             user_prefix.push_str(capped.trim_end());
             user_prefix.push_str("\n\n");
         }
+        user_prefix.push_str(&selection);
         if ordinary_chat {
             let tag = crate::memory::continuity::prefix(&turns, user_request);
             user_prefix.push_str(&crate::memory::continuity::guidance(tag.as_deref()));

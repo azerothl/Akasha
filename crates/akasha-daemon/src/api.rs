@@ -2057,10 +2057,11 @@ fn mentions_transport(message: &str) -> bool {
     static TRAVEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\b(?:bus|(?:un|mon|le|prochain) vol|(?:réserver|horaires? des?|prochains?) (?:un |des )?vols?|vols? (?:pour|vers|à destination|[a-z]{2}\s?\d+)|vols? de \w+ (?:à|vers|pour)|terminal \d+|terminaux de départ)\b").unwrap()
     });
+    // Exclude only the ambiguous phrase, not other travel in the request.
     static OTHER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:usb|pci|pcie|can|i2c|spi|mémoire|données|police|plainte|bijoux|identité|vélos?|voitures?|portables?|cambriolage|fraude|magasin|étalage|logiciel|processeur|système|événements|messages)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:bus (?:de |d['’])?(?:usb|pci|pcie|can|i2c|spi|mémoire|données|logiciel|processeur|système|événements|messages)|vols? (?:de |d['’]|à l['’]|en )(?:bijoux|identité|vélos?|voitures?|portables?|magasin|étalage))\b").unwrap()
     });
-    RE.is_match(message) || (TRAVEL.is_match(message) && !OTHER.is_match(message))
+    RE.is_match(message) || TRAVEL.is_match(&OTHER.replace_all(message, " "))
 }
 
 #[test]
@@ -2068,7 +2069,7 @@ fn transport_respects_word_boundaries() {
     for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux", "les vols de vélos", "un vol de voiture", "bus de données"] {
         assert!(!compute_message_intent_flags(s).transport, "{s}");
     }
-    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "le prochain bus", "un vol", "gares", "métros", "aéroports", "tramways"] {
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "le prochain bus", "le bus accepte les vélos ?", "bus pour le magasin", "un vol pour Rome avec pièce d’identité", "le bus USB puis le prochain bus pour Lyon", "un vol", "gares", "métros", "aéroports", "tramways"] {
         assert!(compute_message_intent_flags(s).transport, "{s}");
     }
 }
