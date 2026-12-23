@@ -445,7 +445,7 @@ pub(crate) async fn run(
     };
     let result = if let Some((answer, _)) = local {
         let answer = match &prefix {
-            Some(tag) if arithmetic(question).is_some() => format!("{tag} {answer}"),
+            Some(tag) if verified => format!("{tag} {answer}"),
             _ => answer,
         };
         stream_delta(bus, path, task_id, &answer, &answer);
@@ -459,7 +459,8 @@ pub(crate) async fn run(
             require_tool: false,
             conversation: (!history.is_empty()).then(|| vec![ConversationMessage::context_data(history)]),
             tools: None,
-            prompt: format!("{}{original}", crate::memory::continuity::guidance(prefix.as_deref())),
+            prompt: format!("{}{}{original}", crate::memory::continuity::guidance(prefix.as_deref()),
+                crate::memory::continuity::preferences(&turns, question)),
             max_tokens: Some(256),
             temperature: None,
             top_p: None,

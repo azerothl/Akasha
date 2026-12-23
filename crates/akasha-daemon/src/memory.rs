@@ -248,6 +248,9 @@ impl ShortTermStore {
                 Some(t) => t,
                 None => return,
             };
+            // Carry forward only a validated display token. A generated
+            // summary is never parsed as a user preference.
+            let tag = continuity::prefix(&turns[..count.min(turns.len())], "");
             if count >= turns.len() {
                 turns.clear();
                 turns.push(ConversationTurn {
@@ -263,6 +266,12 @@ impl ShortTermStore {
                         content: format!("Summary of previous conversation: {}", summary),
                     },
                 );
+            }
+            if let Some(tag) = tag {
+                turns.insert(1, ConversationTurn {
+                    role: "format".into(),
+                    content: format!("Start every answer with {tag}."),
+                });
             }
             if self.persistence_dir.is_some() {
                 turns.clone()

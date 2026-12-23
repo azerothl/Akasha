@@ -2049,12 +2049,22 @@ pub(crate) fn web_followup_tools_configured(policy: &akasha_tools::ToolsPolicy) 
     web_fetch_ok || browser_ok
 }
 
-/// True when the user likely refers to the SNCF regional product "TER".
-/// Substring `ter ` must not be used: it matches inside "connecter", "twitter", etc.
-fn message_mentions_ter_train_line(message_lower: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bter\b").expect("valid regex"));
-    re.is_match(message_lower)
+// Match whole words: "retirer", "comparer" and "contrainte" are not transit queries.
+fn mentions_transport(message: &str) -> bool {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:ter|rer|train|tgv|sncf|gare|transilien|bus|métro|metro|tramway|tram|vol|aéroport|aeroport|airport|terminal|itinéraire|itineraire|départ de|depart de|arrivée à|arrivee a)\b").unwrap()
+    });
+    RE.is_match(message)
+}
+
+#[test]
+fn transport_respects_word_boundaries() {
+    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux"] {
+        assert!(!compute_message_intent_flags(s).transport, "{s}");
+    }
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon"] {
+        assert!(compute_message_intent_flags(s).transport, "{s}");
+    }
 }
 
 // This hint used to force a webcam capture for mentions of "micro" (even
@@ -2215,40 +2225,7 @@ pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags 
             .any(|k| m.contains(k));
             github && vault
         },
-        transport: message_mentions_ter_train_line(&m)
-            || [
-                "train",
-                "tgv",
-                "sncf",
-                "gare ",
-                "horaires de train",
-                "horaires de bus",
-                "horaires du train",
-                "billet de train",
-                "trajet en train",
-                "rer ",
-                "transilien",
-                "bus ",
-                "métro ",
-                "metro ",
-                "tramway",
-                "tram ",
-                "vol ",
-                "aéroport",
-                "aeroport",
-                "airport",
-                "terminal ",
-                "itinéraire",
-                "itineraire",
-                "horaires de métro",
-                "horaires du métro",
-                "départ de ",
-                "depart de ",
-                "arrivée à ",
-                "arrivee a ",
-            ]
-            .iter()
-            .any(|k| m.contains(k)),
+        transport: mentions_transport(&m),
         geolocation_distance: [
             "distance entre",
             "distance between",
