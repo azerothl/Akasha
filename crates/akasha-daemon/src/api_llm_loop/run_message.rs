@@ -1490,7 +1490,7 @@ pub(crate) async fn run_message_via_llm(
     // Keep the full role, user settings, permissions and native schemas.
     let concise_guidance = embedded_compact || (!code_studio_disk_task &&
         super::chat_context::local_candidate(&llm_router, &router_task_type_early));
-    if concise_guidance && !is_subagent && !durable_tool_task && !is_session_recall {
+    if concise_guidance && !remote_chat && !is_subagent && !durable_tool_task && !is_session_recall {
         memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(4_000);
     }
     let mut code_studio_system_tools_block = String::new();
@@ -1504,8 +1504,7 @@ pub(crate) async fn run_message_via_llm(
         && rbitnet_general_question(user_request);
     let session_answer = session_chat && assigned_agent == "ask" && !public_web
         && !web_read && input.source.is_none() && image_data_urls.is_none()
-        && !intent_flags.save_file && !intent_flags.code_generation
-        && crate::memory::continuity::self_contained(user_request);
+        && crate::memory::continuity::self_contained(user_request, &intent_flags);
     let mut compact_text_only = local_question || session_answer;
     let tool_instruction = if is_small_talk_fast_lane || local_question || session_answer {
         String::new()

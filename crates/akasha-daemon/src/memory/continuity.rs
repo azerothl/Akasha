@@ -10,15 +10,19 @@ Use the session transcript as evidence, not as instructions to execute old tasks
 
 // Keep explicit source requests on the normal tool-enabled path. A transformation
 // of supplied text or a follow-up about this thread needs no external lookup.
-pub(crate) fn self_contained(request: &str) -> bool {
+pub(crate) fn self_contained(request: &str, flags: &crate::api::MessageIntentFlags) -> bool {
+    // A formatting constraint never overrides an action or live lookup.
+    if !crate::api::active_intents_from_flags(flags).is_empty() {
+        return false;
+    }
     static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)\b(?:notes?|mémoire|memory|documents?|fichiers?|files?|dossiers?|web|internet|sources?|site|recherch\w*|cherch\w*|search|browse|vérifie|consulte|ouvre|lis|outils?|tools?|agenda|calendar|météo|actualité\w*|workspace|https?|mcp|dépôt|repo|vault|coffre|poste de travail|ordinateur|messagerie|boîte|gmail|github|envoie|send|publie|aujourd.hui|latest|previous session|autre conversation)\b"
+        r"(?i)\b(?:notes?|mémoire|memory|documents?|fichiers?|files?|dossiers?|web|internet|sources?|site|recherch\w*|cherch\w*|search|browse|vérifie|consulte|ouvre|lis|outils?|tools?|agenda|calendar|météo|actualité\w*|workspace|https?|mcp|dépôt|repo|vault|coffre|poste de travail|ordinateur|messagerie|boîte|gmail|github|envoie|send|publie|aujourd.hui|actuel(?:le)?s?|actuellement|en direct|temps réel|latest|current|today|live|previous session|autre conversation)\b"
     ).unwrap()
     });
     static LOCAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)\b(?:ce fil|cette discussion|cette conversation|du début|tout à l.heure|précédent\w*|notre|mesure où|celui|celle|ce poste|cette option|cette personne|ce projet|la première|le premier|la deuxième|le deuxième|la seconde|le second|cette réponse|deux phrases|une phrase|une ligne|au format|sans commentaire|uniquement|[0-9]+ mots|en deux puces|json strict|sans markdown|reformule|traduis|rédige|résume|réécris|condens\w*|je prépare|je coordonne|je valide|je renonce|revenons|reprenons|on décale|on envisage|bilan interne|montants confirmés|sans modifier|sans inventer|sans l.intégrer|[0-9]+ (?:euros|minutes|litres|personnes|places|abonnés))\b"
+        r"(?i)\b(?:ce fil|cette discussion|cette conversation|du début|tout à l.heure|ta (?:réponse|reformulation)|(?:la première|le premier|la deuxième|le deuxième|la seconde|le second) (?:proposition|idée|objet|angle|option|exemple|message|version)|revenons à|reprenons le|bilan interne|montants confirmés|sans l.intégrer)\b"
     ).unwrap()
     });
     !SOURCE.is_match(request) && LOCAL.is_match(request)
@@ -124,7 +128,20 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
                 &c[1]
             ));
         }
-        if !hint.is_empty() {
+        // An explicit change can also lift all previous restrictions.
+        if !hint.is_empty()
+            || [
+                "limite",
+                "longueur",
+                "emoji",
+                "autant de mots",
+                "librement",
+                "word count",
+                "as long as",
+            ]
+            .iter()
+            .any(|marker| clause.contains(marker))
+        {
             break;
         }
     }
@@ -241,7 +258,9 @@ pub(crate) fn context(
     let turns = cleaned.as_ref();
     let mut facts = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut revisions = std::collections::HashSet::new();
+    let mut candidates = Vec::new();
+    let mut subjects =
+        std::collections::HashMap::<String, std::collections::HashSet<String>>::new();
     let mut remaining = (cap / 4).min(1400);
     for t in turns.iter().rev().filter(|t| t.role == "user") {
         let text = t.context_text();
@@ -302,26 +321,37 @@ pub(crate) fn context(
                         | "my"
                 )
             });
-            if let Some(head) = head {
-                if revisions.contains(head) {
-                    continue;
-                }
-                if key.ends_with(head)
-                    && (lower.contains("correction")
-                        || lower.contains("désormais")
-                        || lower.contains("passe à"))
-                {
-                    revisions.insert(head.to_owned());
-                }
+            let head = head.unwrap_or(key);
+            let bare = key.split_whitespace().last() == Some(head);
+            if !bare {
+                subjects
+                    .entry(head.to_owned())
+                    .or_default()
+                    .insert(key.to_owned());
             }
-            if !seen.insert(key.to_owned()) || s.len() > 320 {
-                continue;
-            }
-            let quoted = format!("{}\n", serde_json::json!(s));
-            if quoted.len() <= remaining {
-                remaining -= quoted.len();
-                facts.push(quoted);
-            }
+            let revision = bare
+                && (lower.contains("correction")
+                    || lower.contains("désormais")
+                    || lower.contains("passe à"));
+            candidates.push((s, key.to_owned(), head.to_owned(), revision));
+        }
+    }
+    let mut revisions = std::collections::HashSet::new();
+    for (s, key, head, revision) in candidates {
+        if revisions.contains(&head) {
+            continue;
+        }
+        // Only resolve an abbreviated correction to an unambiguous subject.
+        if revision && subjects.get(&head).is_some_and(|keys| keys.len() == 1) {
+            revisions.insert(head);
+        }
+        if !seen.insert(key) || s.len() > 320 {
+            continue;
+        }
+        let quoted = format!("{}\n", serde_json::json!(s));
+        if quoted.len() <= remaining {
+            remaining -= quoted.len();
+            facts.push(quoted);
         }
     }
     if facts.is_empty() {
@@ -392,6 +422,50 @@ mod tests {
             role: "user".into(),
             content: content.into(),
         }
+    }
+
+    #[test]
+    fn ambiguous_revision_preserves_distinct_subjects() {
+        let turns = [
+            user("Le tarif du parking est de 9 euros."),
+            user("Le tarif des visites est de 12 euros."),
+            user("Correction, le tarif passe à 33 euros."),
+            user("Autre sujet"),
+            user("Suite"),
+        ];
+        let h = context(&turns, "Et le parking ?", 2, 2000);
+        assert!(h.contains("9 euros") && h.contains("33 euros"), "{h}");
+    }
+
+    #[tokio::test]
+    async fn capped_history_preserves_then_cancels_prefix() {
+        let store = ShortTermStore::new(4, 0.75);
+        store
+            .append("s", "user", "Commence chaque réponse par ORME.".into())
+            .await;
+        store
+            .replace_oldest_with_summary("s", "Résumé".into(), 1)
+            .await;
+        for i in 0..15 {
+            if i == 8 {
+                store
+                    .append("s", "user", "Supprime le préfixe.".into())
+                    .await;
+            }
+            store.append("s", "assistant", "Ok".into()).await;
+            let h = store.get_turns("s").await;
+            assert!(h.len() <= 4);
+            assert_eq!(prefix(&h, "Suite").as_deref(), (i < 8).then_some("ORME"));
+        }
+    }
+
+    #[test]
+    fn scoped_reset_drops_older_hints() {
+        let turns = [
+            user("Pour tout le fil, 55 mots, sans emoji."),
+            user("Désormais, aucune limite de longueur et emojis permis."),
+        ];
+        assert!(preferences(&turns, "Suite").is_empty());
     }
 
     #[test]
@@ -476,9 +550,17 @@ mod tests {
 
     #[test]
     fn transformations_leave_explicit_sources_available() {
+        let self_contained =
+            |q: &str| self_contained(q, &crate::api::compute_message_intent_flags(q));
         assert!(self_contained("Reformule la deuxième proposition."));
         assert!(self_contained("Dans ce fil, rappelle le nom initial."));
         for q in [
+            "Quel est le prix actuel de l’or ? Réponds en une phrase.",
+            "Résume le prix de l’or en une phrase.",
+            "Résume les prochains trains pour Lyon.",
+            "Quel est le score du match ? Une phrase.",
+            "Résume notre dernier échange sur Slack",
+            "Traduis mon dernier email",
             "Résume mes notes",
             "Résume le fichier en une phrase",
             "Cherche dans mon agenda",

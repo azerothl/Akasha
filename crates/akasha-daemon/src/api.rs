@@ -2052,17 +2052,23 @@ pub(crate) fn web_followup_tools_configured(policy: &akasha_tools::ToolsPolicy) 
 // Match whole words: "retirer", "comparer" and "contrainte" are not transit queries.
 fn mentions_transport(message: &str) -> bool {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:ter|rer|train|tgv|sncf|gare|transilien|bus|métro|metro|tramway|tram|vol|aéroport|aeroport|airport|terminal|itinéraire|itineraire|départ de|depart de|arrivée à|arrivee a)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:ter|rer|trains?|tgvs?|sncf|gares?|transiliens?|m[ée]tros?|tram(?:way)?s?|a[ée]roports?|airports?|itin[ée]raires?|d[ée]parts? de|arriv[ée]es? [àa])\b").unwrap()
     });
-    RE.is_match(message)
+    static TRAVEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:le bus|un bus|les bus|en bus|du bus|bus \d+|vols? (?:pour|vers|de|à destination|[a-z]{2}\s?\d+)|terminal \d+|terminaux de départ)\b").unwrap()
+    });
+    static OTHER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:usb|pci|pcie|can|i2c|spi|mémoire|données|police|plainte|bijoux|identité)\b").unwrap()
+    });
+    RE.is_match(message) || (TRAVEL.is_match(message) && !OTHER.is_match(message))
 }
 
 #[test]
 fn transport_respects_word_boundaries() {
-    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux"] {
+    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux"] {
         assert!(!compute_message_intent_flags(s).transport, "{s}");
     }
-    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon"] {
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "gares", "métros", "aéroports", "tramways"] {
         assert!(compute_message_intent_flags(s).transport, "{s}");
     }
 }
