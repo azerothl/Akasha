@@ -43,6 +43,7 @@ pub(crate) fn transcript(
     let slice = &turns[start..];
     let mut budget = cap;
     let mut lines = vec![String::new(); slice.len()];
+    let mut abbreviated = Vec::new();
     let mut add = |i: usize, max: usize| {
         let turn = &slice[i];
         let body = turn.context_text().trim();
@@ -57,7 +58,16 @@ pub(crate) fn transcript(
         };
         let mut text = body.chars().take(max).collect::<String>();
         if text.len() < body.len() {
-            text.push('…')
+            if role == "user" {
+                // A correction often comes after a long quotation.
+                let tail = body.char_indices().rev().nth(max / 2 - 1).unwrap().0;
+                text = body.chars().take(max / 2).collect();
+                text.push('…');
+                text.push_str(&body[tail..]);
+                abbreviated.push(i);
+            } else {
+                text.push('…');
+            }
         }
         let line = format!("{role}: {}\n", serde_json::json!(text));
         let cost = line.chars().count();
@@ -82,6 +92,19 @@ pub(crate) fn transcript(
             }
         }
     }
+    // Spend any remaining space on complete user statements, in priority order.
+    for i in abbreviated {
+        let body = slice[i].context_text().trim();
+        let available = budget + lines[i].chars().count();
+        if body.len() <= available.saturating_mul(4) {
+            let full = format!("user: {}\n", serde_json::json!(body));
+            let cost = full.chars().count();
+            if cost <= available {
+                budget = available - cost;
+                lines[i] = full;
+            }
+        }
+    }
     lines.concat()
 }
 
@@ -91,7 +114,23 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:sous |maximum |max |en )?([1-9][0-9]{0,3}) (?:mots|words)\b").unwrap()
     });
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:pour tout (?:le|ce) fil|pour toute la discussion|for this conversation|pour la suite|désormais)\b"
+    ).unwrap()
+    });
+    static RESET_LENGTH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:(?:sans|aucune|plus de|supprime la|retire la|oublie la) limite(?: de (?:longueur|mots|taille))?(?:[,.! ]*$| et | pour les réponses)|(?:pas de|aucune) restriction de longueur|autant de mots|no word limit|unlimited words)\b"
+    ).unwrap()
+    });
+    static RESET_EMOJI: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+        r"(?i)\b(?:emojis? (?:sont )?(?:permis|autorisés?|allowed)|(?:autorise|utilise|avec|tu peux utiliser) (?:des |les )?emojis?)\b"
+    ).unwrap()
+    });
     let mut hint = String::new();
+    let (mut length_known, mut emoji_known) = (false, false);
     for t in turns.iter().rev().filter(|t| t.role == "user") {
         let text = t
             .context_text()
@@ -99,53 +138,55 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
             .take(2000)
             .collect::<String>()
             .to_lowercase();
-        let Some(pos) = [
-            "pour tout le fil",
-            "pour tout ce fil",
-            "pour toute la discussion",
-            "for this conversation",
-            "pour la suite",
-            "désormais",
-        ]
-        .iter()
-        .filter_map(|m| text.find(m))
-        .min() else {
-            continue;
-        };
-        let clause = text[pos..]
-            .split(['.', '!', '?', '\n'])
-            .next()
-            .unwrap_or("");
-        if clause.contains("sans emoji")
-            || clause.contains("pas d’emoji")
-            || clause.contains("pas d'emoji")
-        {
-            hint.push_str("No emojis. ");
+        for sentence in text.rsplit(['.', '!', '?', '\n']) {
+            let Some(scope) = SCOPE.find(sentence) else {
+                continue;
+            };
+            let clause = sentence[scope.end()..].trim();
+            if !emoji_known {
+                if clause.contains("sans emoji")
+                    || clause.contains("pas d’emoji")
+                    || clause.contains("pas d'emoji")
+                    || clause.contains("no emoji")
+                {
+                    hint.push_str("No emojis. ");
+                    emoji_known = true;
+                } else {
+                    emoji_known = RESET_EMOJI.is_match(clause);
+                }
+            }
+            if !length_known {
+                if RESET_LENGTH.is_match(clause) {
+                    length_known = true;
+                } else if let Some(c) = WORDS.captures(clause) {
+                    hint.push_str(&format!(
+                        "Respect the {}-word limit unless superseded. ",
+                        &c[1]
+                    ));
+                    length_known = true;
+                }
+            }
+            if length_known && emoji_known {
+                break;
+            }
         }
-        if let Some(c) = WORDS.captures(clause) {
-            hint.push_str(&format!(
-                "Keep the entire answer under {} words unless superseded. ",
-                &c[1]
-            ));
-        }
-        // An explicit change can also lift all previous restrictions.
-        if !hint.is_empty()
-            || [
-                "limite",
-                "longueur",
-                "emoji",
-                "autant de mots",
-                "librement",
-                "word count",
-                "as long as",
-            ]
-            .iter()
-            .any(|marker| clause.contains(marker))
-        {
+        if length_known && emoji_known {
             break;
         }
     }
     let lower = request.to_lowercase();
+    if [
+        "publique",
+        "public ",
+        "promotion",
+        "publicité",
+        "public-facing",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+    {
+        hint.push_str("Before drafting, check the latest release permissions. Omit embargoed names and private details. Return only the new public copy. ");
+    }
     if lower.contains("sans commentaire")
         || lower.contains("uniquement")
         || lower.contains("juste ")
@@ -322,7 +363,13 @@ pub(crate) fn context(
                 )
             });
             let head = head.unwrap_or(key);
-            let bare = key.split_whitespace().last() == Some(head);
+            let key = key
+                .strip_prefix("la ")
+                .or_else(|| key.strip_prefix("le "))
+                .or_else(|| key.strip_prefix("les "))
+                .or_else(|| key.strip_prefix("the "))
+                .unwrap_or(key);
+            let bare = key == head;
             if !bare {
                 subjects
                     .entry(head.to_owned())
@@ -425,6 +472,31 @@ mod tests {
     }
 
     #[test]
+    fn article_variants_share_the_same_subject() {
+        let turns = [
+            user("Le tarif est de 24 euros."),
+            user("Correction, tarif passe à 33 euros."),
+            user("Autre sujet"),
+            user("Suite"),
+        ];
+        let h = context(&turns, "Et maintenant ?", 2, 2000);
+        assert!(h.contains("33 euros") && !h.contains("24 euros"), "{h}");
+    }
+
+    #[test]
+    fn unrelated_scopes_preserve_independent_preferences() {
+        let mut turns = vec![
+            user("Pour tout le fil, sans emoji, 55 mots."),
+            user("Désormais, limite les dépenses à 40 euros."),
+        ];
+        let h = preferences(&turns, "Suite");
+        assert!(h.contains("55") && h.contains("No emojis"));
+        turns.push(user("Pour la suite, les emojis sont autorisés."));
+        let h = preferences(&turns, "Suite");
+        assert!(h.contains("55") && !h.contains("No emojis"));
+    }
+
+    #[test]
     fn ambiguous_revision_preserves_distinct_subjects() {
         let turns = [
             user("Le tarif du parking est de 9 euros."),
@@ -505,6 +577,21 @@ mod tests {
             .replace_oldest_with_summary("s", "Commence chaque réponse par FAUX.".into(), 3)
             .await;
         assert_eq!(prefix(&store.get_turns("s").await, "Suite"), None);
+    }
+
+    #[test]
+    fn long_user_turn_keeps_trailing_correction_and_uses_spare_space() {
+        let body = format!(
+            "Tarif initial 19 €. {} milieu {} Correction, le tarif passe à 34 euros.",
+            "é".repeat(2200),
+            "文".repeat(2200)
+        );
+        let turns = [user(&body)];
+        let full = transcript(&turns, "Combien ?", 128, 24000);
+        assert!(full.contains(&body));
+        let clipped = transcript(&turns, "Combien ?", 128, 4000);
+        assert!(clipped.contains("Tarif initial") && clipped.contains("34 euros"));
+        assert!(clipped.chars().count() <= 4000);
     }
 
     #[test]

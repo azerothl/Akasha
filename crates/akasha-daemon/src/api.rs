@@ -2055,20 +2055,20 @@ fn mentions_transport(message: &str) -> bool {
         regex::Regex::new(r"(?i)\b(?:ter|rer|trains?|tgvs?|sncf|gares?|transiliens?|m[ée]tros?|tram(?:way)?s?|a[ée]roports?|airports?|itin[ée]raires?|d[ée]parts? de|arriv[ée]es? [àa])\b").unwrap()
     });
     static TRAVEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:le bus|un bus|les bus|en bus|du bus|bus \d+|vols? (?:pour|vers|de|à destination|[a-z]{2}\s?\d+)|terminal \d+|terminaux de départ)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:bus|(?:un|mon|le|prochain) vol|(?:réserver|horaires? des?|prochains?) (?:un |des )?vols?|vols? (?:pour|vers|à destination|[a-z]{2}\s?\d+)|vols? de \w+ (?:à|vers|pour)|terminal \d+|terminaux de départ)\b").unwrap()
     });
     static OTHER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:usb|pci|pcie|can|i2c|spi|mémoire|données|police|plainte|bijoux|identité)\b").unwrap()
+        regex::Regex::new(r"(?i)\b(?:usb|pci|pcie|can|i2c|spi|mémoire|données|police|plainte|bijoux|identité|vélos?|voitures?|portables?|cambriolage|fraude|magasin|étalage|logiciel|processeur|système|événements|messages)\b").unwrap()
     });
     RE.is_match(message) || (TRAVEL.is_match(message) && !OTHER.is_match(message))
 }
 
 #[test]
 fn transport_respects_word_boundaries() {
-    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux"] {
+    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux", "les vols de vélos", "un vol de voiture", "bus de données"] {
         assert!(!compute_message_intent_flags(s).transport, "{s}");
     }
-    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "gares", "métros", "aéroports", "tramways"] {
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "le prochain bus", "un vol", "gares", "métros", "aéroports", "tramways"] {
         assert!(compute_message_intent_flags(s).transport, "{s}");
     }
 }
