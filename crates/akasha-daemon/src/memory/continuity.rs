@@ -58,16 +58,12 @@ pub(crate) fn transcript(
         };
         let mut text = body.chars().take(max).collect::<String>();
         if text.len() < body.len() {
-            if role == "user" {
-                // A correction often comes after a long quotation.
-                let tail = body.char_indices().rev().nth(max / 2 - 1).unwrap().0;
-                text = body.chars().take(max / 2).collect();
-                text.push('…');
-                text.push_str(&body[tail..]);
-                abbreviated.push(i);
-            } else {
-                text.push('…');
-            }
+            // Preserve trailing corrections and the last paragraph of a draft.
+            let tail = body.char_indices().rev().nth(max / 2 - 1).unwrap().0;
+            text = body.chars().take(max / 2).collect();
+            text.push('…');
+            text.push_str(&body[tail..]);
+            abbreviated.push((i, role));
         }
         let line = format!("{role}: {}\n", serde_json::json!(text));
         let cost = line.chars().count();
@@ -92,12 +88,12 @@ pub(crate) fn transcript(
             }
         }
     }
-    // Spend any remaining space on complete user statements, in priority order.
-    for i in abbreviated {
+    // Spend any remaining space on complete statements, in priority order.
+    for (i, role) in abbreviated {
         let body = slice[i].context_text().trim();
         let available = budget + lines[i].chars().count();
         if body.len() <= available.saturating_mul(4) {
-            let full = format!("user: {}\n", serde_json::json!(body));
+            let full = format!("{role}: {}\n", serde_json::json!(body));
             let cost = full.chars().count();
             if cost <= available {
                 budget = available - cost;
@@ -121,6 +117,15 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
             r"|entre [1-9][0-9]{0,3} et [1-9][0-9]{0,3} mots",
             r")\b"
         )).unwrap()
+    });
+    // A word count constrains the response only when it is a standalone
+    // preference or is attached to an explicit response instruction.
+    static ANSWER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)^(?:(?:réponds|répondez|reste|restez|écris|answer|reply|keep (?:your )?(?:answers|replies)|",
+        r"(?:tes |les |chaque |vos )?(?:réponses?|replies|answers?)|limite (?:tes |les )?réponses)",
+        r"(?: (?:avec|en|à|de|doivent faire|doit faire|with|in|to|under))?)?$"
+    )).unwrap()
     });
     static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -166,7 +171,17 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
             if !length_known {
                 if RESET_LENGTH.is_match(clause) {
                     length_known = true;
-                } else if let Some(bound) = WORDS.find(clause) {
+                } else if let Some(bound) = WORDS.find_iter(clause).find(|m| {
+                    let lead = clause[..m.start()]
+                        .rsplit([',', ';', ':'])
+                        .next()
+                        .unwrap_or("")
+                        .rsplit(" et ")
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    ANSWER.is_match(lead)
+                }) {
                     hint.push_str(&format!(
                         "Respect the user's word count instruction « {} » unless superseded. ",
                         bound.as_str()
@@ -514,6 +529,8 @@ mod tests {
         let turns = [
             user("Pour tout le fil, 40 mots maximum."),
             user("Désormais, le texte source contient 260 mots."),
+            user("Pour la suite, le document comporte au moins 900 mots."),
+            user("Désormais, le texte source contient exactement 1200 mots."),
         ];
         assert!(preferences(&turns, "Suite").contains("40 mots maximum"));
     }
@@ -622,6 +639,27 @@ mod tests {
             .replace_oldest_with_summary("s", "Commence chaque réponse par FAUX.".into(), 3)
             .await;
         assert_eq!(prefix(&store.get_turns("s").await, "Suite"), None);
+    }
+
+    #[test]
+    fn assistant_draft_keeps_its_last_paragraph_and_role() {
+        let body = format!(
+            "Titre {} au milieu {} Dernier paragraphe.",
+            "é".repeat(2200),
+            "文".repeat(2200)
+        );
+        let turns = [ConversationTurn {
+            role: "assistant".into(),
+            content: body.clone(),
+        }];
+        for cap in [4000, 24000] {
+            let history = transcript(&turns, "Réécris le dernier paragraphe.", 128, cap);
+            assert!(history.starts_with("assistant: ") && history.contains("Dernier paragraphe."));
+            assert!(history.chars().count() <= cap);
+            if cap == 24000 {
+                assert!(history.contains(&body));
+            }
+        }
     }
 
     #[test]

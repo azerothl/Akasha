@@ -2056,25 +2056,30 @@ fn mentions_transport(message: &str) -> bool {
     });
     // Require travel context for ambiguous names. Do not let an unrelated
     // hardware or theft term elsewhere in the message veto a real route.
+    static TECHNICAL_BUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bbus(?:\s+(?:de\s+|d['’]))?\s*(?:usb|série|serie|serial|can|i2c|spi|pci[e]?|système|mémoire|données|contrôle|adresses?|communication|événements|messages|informatique|logiciel|matériel|processeur|terrain)\b").unwrap()
+    });
     static TRAVEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?ix)\b(?:",
-            r"(?:prochains?|derniers?|prendre|réserver|horaires?|arrêt|station|ligne|billet|attendre|raté|en|trajet|retard)",
-            r"(?:\s+(?:un|le|les|mon|des|du|de|ce|la|en|pour)){0,2}\s+(?:bus|vols?)",
-            r"|(?:bus|vols?)\s+(?:pour|vers|à\s+destination|accepte|part|arrive|passe|dessert|annulé|supprimé|en\s+retard|[a-z]{0,2}\d+)",
+            r"(?:prochains?|derniers?|prendre|réserver|horaires?|arrêt|station|ligne|billet|attendre|raté|trajet|retard|annulation|où\s+(?:est|sont|passe|prendre)|quand\s+(?:passe|part|arrive))",
+            r"(?:\s+(?:un|le|les|mon|nos|mes|son|des|du|de|ce|la|en|pour)){0,2}\s+(?:bus|vols?)",
+            r"|en\s+bus|(?:bus|vols?)\s+(?:pour|vers|à\s+destination|accepte|part|arrive|passe|dessert|en\s+retard|[a-z]{0,2}\s?\d+)",
+            r"|(?:bus|vols?)(?:\s+\w+){0,4}\s+(?:annulés?|supprimés?|retardés?|décollent?|atterrit|décolle|embarquement)",
             r"|vols?\s+de\s+\w+\s+(?:à|vers|pour)|terminal\s+\d+|terminaux\s+de\s+départ",
             r")\b|^\s*(?:(?:le|un|mon)\s+)?(?:bus|vols?)\s*[?.!]*\s*$"
         )).unwrap()
     });
-    RE.is_match(message) || TRAVEL.is_match(message)
+    RE.is_match(message) || TRAVEL.is_match(&TECHNICAL_BUS.replace_all(message," "))
+
 }
 
 #[test]
 fn transport_respects_word_boundaries() {
-    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux", "les vols de vélos", "un vol de voiture", "bus de données", "Le vol de mon sac", "le vol à la tire", "Explique le bus de contrôle", "Comment fonctionne le bus série ?"] {
+    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux", "les vols de vélos", "un vol de voiture", "bus de données", "Le vol de mon sac", "le vol à la tire", "Explique le bus de contrôle", "Comment fonctionne le bus série ?", "communication en bus USB", "ligne de bus série", "bus de contrôle"] {
         assert!(!compute_message_intent_flags(s).transport, "{s}");
     }
-    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "le prochain bus", "le bus accepte les vélos ?", "bus pour le magasin", "un vol pour Rome avec pièce d’identité", "le bus USB puis le prochain bus pour Lyon", "un vol", "gares", "métros", "aéroports", "tramways"] {
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "où est le bus ?", "mon vol a été annulé", "statut du vol AF 123", "le prochain bus", "le bus accepte les vélos ?", "bus pour le magasin", "un vol pour Rome avec pièce d’identité", "le bus USB puis le prochain bus pour Lyon", "un vol", "gares", "métros", "aéroports", "tramways"] {
         assert!(compute_message_intent_flags(s).transport, "{s}");
     }
 }
