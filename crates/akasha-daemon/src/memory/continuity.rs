@@ -111,11 +111,17 @@ pub(crate) fn transcript(
 // Only fixed, bounded presentation hints are derived from prior user text.
 // Never replay a previous message as a privileged instruction.
 pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
+    // Keep the comparator verbatim. An isolated word count may describe
+    // a source document and does not change a standing answer preference.
     static WORDS: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(?:(?:sous|maximum|max|au plus|at most|moins de)\s+([1-9][0-9]{0,3}) (?:mots|words)|([1-9][0-9]{0,3}) (?:mots|words) (?:maximum|max|au plus|ou moins|or fewer))\b").unwrap()
+        Regex::new(concat!(
+            r"(?i)\b(?:",
+            r"(?:pas moins de|pas plus de|au moins|au plus|sous|maximum|max|minimum|at most|at least|moins de|exactement|exactly|no more than|no less than) [1-9][0-9]{0,3} (?:mots|words)",
+            r"|[1-9][0-9]{0,3} (?:mots|words) (?:maximum|max|minimum|min|au plus|au moins|ou moins|or fewer|or more|exactement|exactly)",
+            r"|entre [1-9][0-9]{0,3} et [1-9][0-9]{0,3} mots",
+            r")\b"
+        )).unwrap()
     });
-    static OTHER_COUNT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)\b[0-9]+ (?:mots|words)\b").unwrap());
     static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\b(?:pour tout (?:le|ce) fil|pour toute la discussion|for this conversation|pour la suite|désormais)\b"
@@ -160,15 +166,12 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
             if !length_known {
                 if RESET_LENGTH.is_match(clause) {
                     length_known = true;
-                } else if let Some(c) = WORDS.captures(clause) {
+                } else if let Some(bound) = WORDS.find(clause) {
                     hint.push_str(&format!(
-                        "Respect the {}-word limit unless superseded. ",
-                        c.get(1).or_else(|| c.get(2)).unwrap().as_str()
+                        "Respect the user's word count instruction « {} » unless superseded. ",
+                        bound.as_str()
                     ));
                     length_known = true;
-                } else {
-                    // A minimum, range or exact target supersedes an older cap.
-                    length_known = OTHER_COUNT.is_match(clause);
                 }
             }
             if length_known && emoji_known {
@@ -489,27 +492,30 @@ mod tests {
     }
 
     #[test]
-    fn word_limit_requires_an_upper_bound() {
+    fn word_count_instructions_keep_their_comparator() {
         for rule in [
             "au moins 200 mots",
-            "en 200 mots exactement",
+            "pas moins de 60 mots",
+            "60 mots exactement",
             "200 mots minimum",
             "at least 200 words",
-        ] {
-            let turns = [user(&format!(
-                "Pour toute la discussion, réponds avec {rule}."
-            ))];
-            assert!(preferences(&turns, "Suite").is_empty(), "{rule}");
-        }
-        for rule in [
             "au plus 60 mots",
             "60 mots maximum",
             "sous 60 mots",
             "at most 60 words",
         ] {
-            let turns = [user(&format!("Pour toute la discussion, {rule}."))];
-            assert!(preferences(&turns, "Suite").contains("60"), "{rule}");
+            let turns = [
+                user("Pour tout le fil, 40 mots maximum."),
+                user(&format!("Pour toute la discussion, réponds avec {rule}.")),
+            ];
+            let h = preferences(&turns, "Suite");
+            assert!(h.contains(rule) && !h.contains("40 mots"), "{rule}: {h}");
         }
+        let turns = [
+            user("Pour tout le fil, 40 mots maximum."),
+            user("Désormais, le texte source contient 260 mots."),
+        ];
+        assert!(preferences(&turns, "Suite").contains("40 mots maximum"));
     }
 
     #[test]
