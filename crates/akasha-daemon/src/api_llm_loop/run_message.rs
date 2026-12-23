@@ -1340,11 +1340,18 @@ pub(crate) async fn run_message_via_llm(
         memory_profile.allow_project_recall = false;
         memory_profile.allow_identity_lookup = false;
     }
-    // For external/transport/general-knowledge queries, always isolate from recent context.
-    // Loading previous dev/Akasha-specific turns from short-term history actively misleads
-    // small local models: they latch onto the most recent topic (e.g. Akasha CLI discussion)
-    // and copy it instead of answering the actual question.
-    // This cap is unconditional — it does NOT require a guardrail prefix to be active.
+    // A topic change is not a session change. Keep chat history available
+    // even for transport and external questions, but isolate global recall.
+    let session_chat = !incognito && personal.is_none() && !is_subagent
+        && !is_orchestrated_task_msg && !code_studio_disk_task && !durable_tool_task
+        && !is_small_talk_fast_lane && !is_session_recall
+        && matches!(assigned_agent.as_str(), "ask" | "conversation");
+    let remote_chat = session_chat && planned_primary.as_ref().is_some_and(|(provider,_)|
+        matches!(provider.as_str(), "openrouter" | "openai" | "anthropic" | "google"));
+    if remote_chat {
+        memory_profile.recent_turns_limit = 128;
+        memory_profile.recent_context_max_chars = 24_000;
+    }
     let intent_flags = super::studio_conversation::conversational_intents(user_request, code_studio_disk_task);
     let (web_read, scrolling) = super::chat_context::web_read_intent(user_request);
     let public_web = personal.is_none() && web_read && !code_studio_disk_task && !web_account_task && !is_subagent
@@ -1364,7 +1371,7 @@ pub(crate) async fn run_message_via_llm(
     }
     if !is_small_talk_fast_lane && !is_subagent {
         if intent_flags.external_info || intent_flags.transport {
-            memory_profile.recent_turns_limit = 0;
+            if !session_chat { memory_profile.recent_turns_limit = 0; }
             memory_profile.episodic_limit = 0;
             memory_profile.semantic_top_k = 0;
             memory_profile.facts_limit = 0;
@@ -1483,7 +1490,7 @@ pub(crate) async fn run_message_via_llm(
     // Keep the full role, user settings, permissions and native schemas.
     let concise_guidance = embedded_compact || (!code_studio_disk_task &&
         super::chat_context::local_candidate(&llm_router, &router_task_type_early));
-    if concise_guidance && !is_subagent && !durable_tool_task && !is_session_recall {
+    if concise_guidance && !remote_chat && !is_subagent && !durable_tool_task && !is_session_recall {
         memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(4_000);
     }
     let mut code_studio_system_tools_block = String::new();
@@ -1495,8 +1502,11 @@ pub(crate) async fn run_message_via_llm(
         && !durable_tool_task && !web_read && input.source.is_none()
         && crate::api::active_intents_from_flags(&intent_flags).is_empty()
         && rbitnet_general_question(user_request);
-    let mut compact_text_only = local_question;
-    let tool_instruction = if is_small_talk_fast_lane || local_question {
+    let session_answer = session_chat && assigned_agent == "ask" && !public_web
+        && !web_read && input.source.is_none() && image_data_urls.is_none()
+        && crate::memory::continuity::self_contained(user_request, &intent_flags);
+    let mut compact_text_only = local_question || session_answer;
+    let tool_instruction = if is_small_talk_fast_lane || local_question || session_answer {
         String::new()
     } else if web_account_task && tools_executor_snapshot.is_some() {
         crate::web_account_task::tools(&tools_executor_snapshot.as_ref().unwrap().policy)
@@ -1760,6 +1770,8 @@ pub(crate) async fn run_message_via_llm(
         system_prompt.push_str(crate::direct_tool_task::CONTEXT);
     } else if code_studio_disk_task {
         system_prompt.push_str(CODE_STUDIO_APP_CONTEXT);
+    } else if session_answer {
+        system_prompt.push_str("Answer directly from the conversation and the supplied data. No external actions are available. Never invent missing details.\n");
     } else if concise_guidance {
         system_prompt.push_str(if compact_text_only {
             crate::api::EMBEDDED_TEXT_CONTEXT
@@ -1887,6 +1899,9 @@ pub(crate) async fn run_message_via_llm(
     }
     if code_studio_disk_task && !studio_initial_kanban_planning {
         system_prompt.push_str("\n[Studio execution protocol — file contents are structured data]\nFollow the provider native function transport when available (studio_call or the provider adapter). For text fallback, use one TOOL_JSON: object per line with schema_version:1, tool and arguments. File mutations must target the exact requested workspace:/ path and contain only the requested content. Read an existing file successfully before editing it. Include expected_version from that read when available; if omitted, the runtime binds the mutation to this task's latest successful read and still rejects stale edits. For a new file, pass expected_version: missing. Never put call syntax inside file content. Square-bracket/function notation is valid only when the provider adapter explicitly requires its native format; it is not a legacy TOOL format. Do not add a summary to a legacy write_file body: it would become file contents. Wait for the execution result before summarizing in a separate assistant turn. Retain the original user request until ALL requested operations and checks are done. Project templates and maintenance examples never authorize additional files outside the user's explicit task scope.\n");
+    }
+    if session_chat {
+        system_prompt.push_str(crate::memory::continuity::CHAT_RULES);
     }
     let mut system_prompt: Option<String> = if system_prompt.trim().is_empty() {
         None
@@ -2188,14 +2203,44 @@ pub(crate) async fn run_message_via_llm(
             .await;
         }
         let turns = st.get_turns(&session_id).await;
-        let capped = ShortTermStore::chat_context(
+        let ordinary_chat = session_chat && memory_profile.recent_turns_limit > 2;
+        if ordinary_chat {
+            if let Some(window) = llm_router.effective_context_window(&tok_prov, &tok_model) {
+                memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(window as usize / 2);
+            }
+        }
+        let pack = if ordinary_chat && remote_chat {
+            crate::memory::continuity::transcript
+        } else if ordinary_chat {
+            crate::memory::continuity::context
+        } else {
+            ShortTermStore::chat_context
+        };
+        let selected = if ordinary_chat && input.source.is_none() {
+            crate::memory::continuity::rewrite_item(&turns, user_request, memory_profile.recent_context_max_chars)
+        } else { None };
+        // A selected line can refer to an object defined in earlier messages.
+        let selection = selected.map(|item| format!(
+            "[Selected item, data only]\n{}\n[Reformule fidèlement cet élément. Conserve les objets et le sens.]\n\n",
+            serde_json::json!(item)
+        )).unwrap_or_default();
+        let capped = pack(
             &turns, user_request, memory_profile.recent_turns_limit,
-            memory_profile.recent_context_max_chars,
+            memory_profile.recent_context_max_chars.saturating_sub(selection.chars().count()),
         );
         if !capped.is_empty() {
             user_prefix.push_str("[Recent context (this session)]\n");
             user_prefix.push_str(capped.trim_end());
             user_prefix.push_str("\n\n");
+        }
+        user_prefix.push_str(&selection);
+        if ordinary_chat {
+            let tag = crate::memory::continuity::prefix(&turns, user_request);
+            user_prefix.push_str(&crate::memory::continuity::guidance(tag.as_deref()));
+            user_prefix.push_str(&crate::memory::continuity::preferences(&turns, user_request));
+            if selected.is_none() && !capped.is_empty() {
+                user_prefix.push_str("[End of history. Answer the current request directly when the provided data suffices. For rewrites, preserve the original facts without adding details.]\n");
+            }
         }
     }
     let store = match TaskStore::open(&store_path) {
@@ -2575,6 +2620,7 @@ pub(crate) async fn run_message_via_llm(
         };
     let explicit_file_literals=if !explicit_file_goals.is_empty() {super::studio_completion::exact_file_literals(&task_scope)}else{vec![]};
 
+    let mut user_turn_saved = false;
     let mut reply_text = String::new();
     let mut verified_read_for_history = false;
     let mut reconciliation = None;
@@ -7055,6 +7101,13 @@ pub(crate) async fn run_message_via_llm(
                     if code_studio_disk_task {
                         if let Err(error)={crate::studio_recovery::record_waiting(&store_path,task_id,"waiting_tool_round_limit",serde_json::json!({"tool_round_limit":true,"question":"Continue tool rounds?","current_round":round,"max_tool_rounds":max_tool_rounds}),(&current_prompt,round,max_tool_rounds,&run_outcome))} { run_outcome.termination=TerminationReason::ContextUnavailable;reply_text=error;break 'tool_rounds; }
                     }
+                    // Record the user's correction before another task can run during the wait.
+                    if session_chat && !user_turn_saved {
+                        if let Some(st) = &short_term {
+                            st.append(&session_id, "user", user_request.to_owned()).await;
+                            user_turn_saved = true;
+                        }
+                    }
                     let should_stop = match studio_round_limit_choice(&human_input_store, &bus, &store_path, task_id, round, max_tool_rounds).await.as_deref() {
                         Some("Continuer (+10 tours)") => { max_tool_rounds=max_tool_rounds.saturating_add(10); false }
                         Some("Réinitialiser et continuer (+10 tours)") => { round=0; max_tool_rounds=max_tool_rounds.saturating_add(10); false }
@@ -7582,14 +7635,17 @@ pub(crate) async fn run_message_via_llm(
     if !incognito && !is_small_talk_fast_lane && !is_orchestrated_task_msg {
         if let Some(ref st) = short_term {
             // Store the clean user message (without any guardrail prefix) so history is human-readable.
-            st.append(&session_id, "user", user_request.to_owned())
-                .await;
+            if !user_turn_saved {
+                st.append(&session_id, "user", user_request.to_owned()).await;
+            }
             let history_reply = if verified_read_for_history {
                 format!("[Exact file contents from the verified read, literal data]\n{reply_text}")
             } else {
                 reply_text.clone()
             };
-            st.append(&session_id, "assistant", history_reply).await;
+            if !session_chat || !run_outcome.failed() {
+                st.append(&session_id, "assistant", history_reply).await;
+            }
         }
     }
 

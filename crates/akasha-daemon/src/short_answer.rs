@@ -253,8 +253,16 @@ fn simple_question(message: &str) -> bool {
     ).unwrap()
     });
     let text = message.trim();
+    // A standalone inflection request needs no note or journal tools.
+    static INFLECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)^(?:donne|quel est) le (?:pluriel|féminin|masculin|singulier) de [\p{L}-]{1,40}\s*[?.!]?$"
+    ).unwrap());
+    static SHORT_FORMAT: LazyLock<Regex> = LazyLock::new(|| Regex::new(
+        r"(?i)\s+(?:réponse courte|en un mot|un seul mot)(?: en un mot ou un chiffre)?[.!]?$"
+    ).unwrap());
+    let subject = SHORT_FORMAT.replace(text, "");
     GREETING.is_match(text)
-        || (QUESTION.is_match(text)
+        || ((QUESTION.is_match(&subject) || INFLECTION.is_match(&subject))
             && !EXCLUSION.is_match(text)
             && !CONCRETE_CONTEXT.is_match(text)
             && !NEEDS_CONTEXT.is_match(text))
@@ -284,7 +292,9 @@ pub(crate) fn plain_chat(message: &str, mode: Option<&str>, request: &str) -> bo
 }
 
 pub(crate) fn route_reason(message: &str) -> Option<&'static str> {
-    if missing_target(message).is_some() {
+    if crate::memory::continuity::cancel_prefix(message) {
+        Some("chat_format_reset")
+    } else if missing_target(message).is_some() {
         Some("clarify_target")
     } else if arithmetic(message).is_some() {
         Some("local_arithmetic")
@@ -323,6 +333,9 @@ fn decimal(value: u64, scale: u64, places: usize) -> String {
 }
 
 fn local_answer(message: &str) -> Option<(String, bool)> {
+    if crate::memory::continuity::cancel_prefix(message) {
+        return Some(("OK".to_owned(), false));
+    }
     // The short-answer route was persisted before dispatch. Do not re-read
     // mutable session history here, as another message could have arrived.
     if EXACT_CHOICE.is_match(message.trim()) {
@@ -418,6 +431,11 @@ pub(crate) async fn run(
     let local = local_answer(question).filter(|_| {
         arithmetic(question).is_none() || crate::usage_models::selection(data, "quick").is_none()
     });
+    let turns = match memory {
+        Some(memory) => memory.get_turns(session_id).await,
+        None => Vec::new(),
+    };
+    let prefix = crate::memory::continuity::prefix(&turns, question);
     let verified = local.as_ref().is_some_and(|(_, verified)| *verified);
     let mut model_turns = 0;
     // Local answers consume no model budget. Check before even probing a route.
@@ -426,22 +444,23 @@ pub(crate) async fn run(
         _ => None,
     };
     let result = if let Some((answer, _)) = local {
+        let answer = match &prefix {
+            Some(tag) if verified => format!("{tag} {answer}"),
+            _ => answer,
+        };
         stream_delta(bus, path, task_id, &answer, &answer);
         Ok(answer)
     } else if let Some(reason) = budget_error {
         Err(reason.to_owned())
     } else {
         let plan = crate::usage_routing::plan(router,data,"quick","conversation").await;
-        let turns = match memory {
-            Some(memory) => memory.get_turns(session_id).await,
-            None => Vec::new(),
-        };
-        let history = ShortTermStore::chat_context(&turns, message, 6, 2_000);
+        let history = crate::memory::continuity::context(&turns, message, 16, 4000);
         let request = CompletionRequest {
             require_tool: false,
             conversation: (!history.is_empty()).then(|| vec![ConversationMessage::context_data(history)]),
             tools: None,
-            prompt: original.into(),
+            prompt: format!("{}{}{original}", crate::memory::continuity::guidance(prefix.as_deref()),
+                crate::memory::continuity::preferences(&turns, question)),
             max_tokens: Some(256),
             temperature: None,
             top_p: None,
@@ -834,6 +853,11 @@ mod tests {
 
     #[test]
     fn routing_is_conservative_about_tasks_and_external_context() {
+        assert_eq!(route_reason("Supprime le préfixe."), Some("chat_format_reset"));
+        assert_eq!(local_answer("Supprime le préfixe. Réponds uniquement OK."), Some(("OK".to_owned(),false)));
+        assert!(simple_question("Quel est le féminin de danseur ? Réponse courte en un mot ou un chiffre."));
+        assert!(simple_question("Donne le pluriel de journal. Réponse courte en un mot ou un chiffre."));
+        assert!(!simple_question("Donne le pluriel de journal et ouvre mon fichier."));
         assert_eq!(
             route_reason("Qu’est-ce qu’un algorithme ?"),
             Some("autonomous_conversation")

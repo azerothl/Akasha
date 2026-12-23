@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 mod history;
+pub(crate) mod continuity;
 
 /// Validate that `session_id` is safe to use as a filename component.
 /// Allows only alphanumeric characters, `-` and `_` to prevent path traversal.
@@ -217,7 +218,21 @@ impl ShortTermStore {
                 content,
             });
             if turns.len() > self.max_turns_per_session {
-                turns.drain(0..(turns.len() - self.max_turns_per_session));
+                let excess = turns.len() - self.max_turns_per_session;
+                // When a rule leaves the window, keep only its validated tag.
+                // Include the additional displaced turn in case it cancels it.
+                if self.max_turns_per_session >= 2 && continuity::prefix(&turns[..excess], "").is_some() {
+                    let tag = continuity::prefix(&turns[..=excess], "");
+                    turns.drain(..=excess);
+                    if let Some(tag) = tag {
+                        turns.insert(0, ConversationTurn {
+                            role: "format".into(),
+                            content: format!("Start every answer with {tag}."),
+                        });
+                    }
+                } else {
+                    turns.drain(..excess);
+                }
             }
             if self.persistence_dir.is_some() {
                 turns.clone()
@@ -247,6 +262,9 @@ impl ShortTermStore {
                 Some(t) => t,
                 None => return,
             };
+            // Carry forward only a validated display token. A generated
+            // summary is never parsed as a user preference.
+            let tag = continuity::prefix(&turns[..count.min(turns.len())], "");
             if count >= turns.len() {
                 turns.clear();
                 turns.push(ConversationTurn {
@@ -262,6 +280,12 @@ impl ShortTermStore {
                         content: format!("Summary of previous conversation: {}", summary),
                     },
                 );
+            }
+            if let Some(tag) = tag {
+                turns.insert(1, ConversationTurn {
+                    role: "format".into(),
+                    content: format!("Start every answer with {tag}."),
+                });
             }
             if self.persistence_dir.is_some() {
                 turns.clone()

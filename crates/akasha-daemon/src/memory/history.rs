@@ -62,8 +62,8 @@ fn conjunction(line: &str) -> Option<(&str, &str)> {
     line.split_once(" et ").or_else(|| line.split_once(" and "))
 }
 
-fn assertion(line: &str) -> bool {
-    [" est ", " sera ", " devient ", " is ", " was ", " will be "]
+pub(super) fn assertion(line: &str) -> bool {
+    [" est ", " sera ", " devient ", " passe à ", " changes to ", " is ", " was ", " will be "]
         .iter()
         .any(|verb| line.contains(verb))
 }

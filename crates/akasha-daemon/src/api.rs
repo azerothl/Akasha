@@ -2049,12 +2049,39 @@ pub(crate) fn web_followup_tools_configured(policy: &akasha_tools::ToolsPolicy) 
     web_fetch_ok || browser_ok
 }
 
-/// True when the user likely refers to the SNCF regional product "TER".
-/// Substring `ter ` must not be used: it matches inside "connecter", "twitter", etc.
-fn message_mentions_ter_train_line(message_lower: &str) -> bool {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re = RE.get_or_init(|| regex::Regex::new(r"(?i)\bter\b").expect("valid regex"));
-    re.is_match(message_lower)
+// Match whole words: "retirer", "comparer" and "contrainte" are not transit queries.
+fn mentions_transport(message: &str) -> bool {
+    static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:ter|rer|trains?|tgvs?|sncf|gares?|transiliens?|m[ée]tros?|tram(?:way)?s?|a[ée]roports?|airports?|itin[ée]raires?|d[ée]parts? de|arriv[ée]es? [àa])\b").unwrap()
+    });
+    // Require travel context for ambiguous names. Do not let an unrelated
+    // hardware or theft term elsewhere in the message veto a real route.
+    static TECHNICAL_BUS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\bbus(?:\s+(?:de\s+|d['’]))?\s*(?:usb|série|serie|serial|can|i2c|spi|pci[e]?|système|mémoire|données|contrôle|adresses?|communication|événements|messages|informatique|logiciel|matériel|processeur|terrain)\b").unwrap()
+    });
+    static TRAVEL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?ix)\b(?:",
+            r"(?:prochains?|derniers?|prendre|réserver|horaires?|arrêt|station|ligne|billet|attendre|raté|trajet|retard|annulation|où\s+(?:est|sont|passe|prendre)|quand\s+(?:passe|part|arrive))",
+            r"(?:\s+(?:un|le|les|mon|nos|mes|son|des|du|de|ce|la|en|pour)){0,2}\s+(?:bus|vols?)",
+            r"|en\s+bus|(?:bus|vols?)\s+(?:pour|vers|à\s+destination|accepte|part|arrive|passe|dessert|en\s+retard|[a-z]{0,2}\s?\d+)",
+            r"|(?:bus|vols?)(?:\s+\w+){0,4}\s+(?:annulés?|supprimés?|retardés?|décollent?|atterrit|décolle|embarquement)",
+            r"|vols?\s+de\s+\w+\s+(?:à|vers|pour)|terminal\s+\d+|terminaux\s+de\s+départ",
+            r")\b|^\s*(?:(?:le|un|mon)\s+)?(?:bus|vols?)\s*[?.!]*\s*$"
+        )).unwrap()
+    });
+    RE.is_match(message) || TRAVEL.is_match(&TECHNICAL_BUS.replace_all(message," "))
+
+}
+
+#[test]
+fn transport_respects_word_boundaries() {
+    for s in ["retirer ce poste", "comparer les offres", "réintégrer la dépense", "une contrainte forte", "arbitrer entre les deux", "Ouvre le terminal", "le bus USB", "plainte pour vol de bijoux", "les vols de vélos", "un vol de voiture", "bus de données", "Le vol de mon sac", "le vol à la tire", "Explique le bus de contrôle", "Comment fonctionne le bus série ?", "communication en bus USB", "ligne de bus série", "bus de contrôle"] {
+        assert!(!compute_message_intent_flags(s).transport, "{s}");
+    }
+    for s in ["RER B", "prendre le TER.", "le bus ?", "train", "gare de Lyon", "Quels sont les prochains trains pour Lyon ?", "vols pour Lyon", "horaires de bus", "bus pour Lyon", "où est le bus ?", "mon vol a été annulé", "statut du vol AF 123", "le prochain bus", "le bus accepte les vélos ?", "bus pour le magasin", "un vol pour Rome avec pièce d’identité", "le bus USB puis le prochain bus pour Lyon", "un vol", "gares", "métros", "aéroports", "tramways"] {
+        assert!(compute_message_intent_flags(s).transport, "{s}");
+    }
 }
 
 // This hint used to force a webcam capture for mentions of "micro" (even
@@ -2215,40 +2242,7 @@ pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags 
             .any(|k| m.contains(k));
             github && vault
         },
-        transport: message_mentions_ter_train_line(&m)
-            || [
-                "train",
-                "tgv",
-                "sncf",
-                "gare ",
-                "horaires de train",
-                "horaires de bus",
-                "horaires du train",
-                "billet de train",
-                "trajet en train",
-                "rer ",
-                "transilien",
-                "bus ",
-                "métro ",
-                "metro ",
-                "tramway",
-                "tram ",
-                "vol ",
-                "aéroport",
-                "aeroport",
-                "airport",
-                "terminal ",
-                "itinéraire",
-                "itineraire",
-                "horaires de métro",
-                "horaires du métro",
-                "départ de ",
-                "depart de ",
-                "arrivée à ",
-                "arrivee a ",
-            ]
-            .iter()
-            .any(|k| m.contains(k)),
+        transport: mentions_transport(&m),
         geolocation_distance: [
             "distance entre",
             "distance between",
@@ -3964,8 +3958,8 @@ pub(crate) fn memory_profile_for_task(
 
     if enriched {
         apply_env_overrides(MemoryProfile {
-            recent_turns_limit: 15,
-            recent_context_max_chars: 2_000,
+            recent_turns_limit: if assigned_agent == "ask" { 24 } else { 15 },
+            recent_context_max_chars: if assigned_agent == "ask" { 8_000 } else { 2_000 },
             semantic_top_k: 5,
             episodic_limit: 5,
             facts_limit: 10,
@@ -3983,8 +3977,8 @@ pub(crate) fn memory_profile_for_task(
         })
     } else {
         apply_env_overrides(MemoryProfile {
-            recent_turns_limit: 6,
-            recent_context_max_chars: 800,
+            recent_turns_limit: 20,
+            recent_context_max_chars: 6_000,
             semantic_top_k: 2,
             episodic_limit: 1,
             facts_limit: 0,
