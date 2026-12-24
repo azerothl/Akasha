@@ -158,7 +158,9 @@ pub async fn handle_envelope(
     envelope: MessageEnvelope,
 ) -> anyhow::Result<Uuid> {
     if let Some(data_dir) = store_path.parent() {
-        let preview = envelope.display_request.as_deref().unwrap_or(&envelope.raw_message);
+        let preview = crate::api_llm_loop::chat_context::observable_request(
+            &envelope.raw_message, envelope.display_request.as_deref(), envelope.incognito,
+        ).unwrap_or("");
         let hook_payload = serde_json::json!({
             "channel_type": envelope.channel_type.as_str(),
             "channel_id": envelope.channel_id,

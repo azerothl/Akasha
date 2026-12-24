@@ -528,7 +528,8 @@ User message:\n{}",
             crate::privacy::grant(store_path.parent().ok_or_else(||anyhow::anyhow!("data directory unavailable"))?, &format!("task:{task_id}"), &remote_consents, 2)?;
         }
 
-        let initial_message = initial_task_message(message, display_request);
+        let initial_message = crate::api_llm_loop::chat_context::observable_request(message, display_request, incognito)
+            .and_then(|visible| initial_task_message(visible, None));
 
         // Determine a preliminary assigned_agent (without LLM) so the task can be persisted
         // immediately, satisfying the "ack < 500ms" guarantee and ensuring the task_id is in
@@ -691,7 +692,10 @@ User message:\n{}",
         }
 
         // Use task_id as correlation so GET /api/tasks/{task_id}/events returns these events.
-        let _ = self.bus.send(EventEnvelope::new(EventType::UserRequestReceived, Some(serde_json::json!({ "message": message }))).with_correlation(task_id));
+        let _ = self.bus.send(EventEnvelope::new(
+            EventType::UserRequestReceived,
+            crate::api_llm_loop::chat_context::request_event_payload(message, display_request, incognito),
+        ).with_correlation(task_id));
         emit_timeline_for_task(&self.bus, Some(store_path), task_id, "request_received", None);
         let _ = self.bus.send(
             EventEnvelope::new(
@@ -1179,6 +1183,87 @@ mod tests {
             assert_eq!(store.get(id).unwrap().unwrap().assigned_agent, mode.unwrap_or("conversation"));
             assert!(!store.has_event(id, "selector_start").unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn uploaded_sources_do_not_enter_event_cache_or_persistence() {
+        use akasha_core::{EventEnvelope, EventType};
+        use crate::agents::TaskPersistenceMsg;
+        use crate::api_llm_loop::chat_context::{request_event_payload, with_documents};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _receiver) = crate::agents::new_event_bus();
+        let (tx, mut tasks) = tokio::sync::mpsc::channel(2);
+        let (persist_tx, persist_rx) = std::sync::mpsc::channel();
+        let cache: crate::api::EventsCache = Default::default();
+        let subscriber = tokio::spawn(crate::agents::run_events_subscriber(
+            bus.clone(), cache.clone(), Some(persist_tx)));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while bus.receiver_count() < 2 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let agent = super::MainAgent::new(bus.clone(),
+            super::OrchestratorSender::new(tx.clone(), tx.clone()),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry()).with_direct_conversation_tx(tx);
+        for incognito in [false, true] {
+            let question = "Résume en une phrase le document joint.";
+            let marker = if incognito { "PRIVE-7931" } else { "SOURCE-8492" };
+            let framed = with_documents(question, &format!("[Document « control.txt »]\n{marker}"));
+            let id = agent.handle_message(
+                &db, &framed, Some(question), uuid::Uuid::new_v4(), true, "chat", None,
+                super::TaskPriority::UserNormal, None, None, None, incognito,
+            ).await.unwrap();
+            let task = tokio::time::timeout(std::time::Duration::from_secs(3), tasks.recv())
+                .await.unwrap().unwrap();
+            assert_eq!(task.task_id, id);
+            assert!(task.message.contains(marker), "the inference transport must retain the source");
+            // Simulate the worker's second request-received event from the exact
+            // message that was dispatched; the worker uses this same helper.
+            bus.send(EventEnvelope::new(
+                EventType::UserRequestReceived,
+                request_event_payload(&task.message, None, incognito),
+            ).with_correlation(id)).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                loop {
+                    let ready = cache.read().await.get(&id).is_some_and(|events|
+                        events.iter().filter(|event| event.event_type == "user_request_received").count() == 2);
+                    if ready { break }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            let assert_request = |payload: Option<&serde_json::Value>| {
+                if incognito { assert!(payload.is_none()); }
+                else { assert_eq!(payload.unwrap()["message"], question); }
+            };
+            for ev in cache.read().await.get(&id).unwrap().iter()
+                .filter(|ev| ev.event_type == "user_request_received") {
+                assert_request(ev.payload.as_ref());
+            }
+            {
+                let store = akasha_store::TaskStore::open(&db).unwrap();
+                // Consume the production subscriber's actual serialized writer queue.
+                while let Ok(msg) = persist_rx.try_recv() {
+                    if let TaskPersistenceMsg::Event { task_id, event_type, payload, at } = msg {
+                        store.insert_event(task_id, &event_type, payload.as_ref(), &at).unwrap();
+                    }
+                }
+                let persisted = store.get_events(id).unwrap();
+                let events: Vec<_> = persisted.iter().filter(|ev| ev.event_type == "user_request_received").collect();
+                assert_eq!(events.len(), 2);
+                for ev in events { assert_request(ev.payload.as_ref()); }
+                let stored_task = store.get(id).unwrap().unwrap();
+                assert!(!format!("{:?}", stored_task.initial_message).contains(marker));
+                if incognito { assert!(stored_task.initial_message.is_none()); }
+            }
+            let response = crate::api_routes_tasks::get_task_events(&db, &cache, id).await;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            assert!(!response.contains(marker));
+            cache.write().await.clear();
+            let persisted_only = crate::api_routes_tasks::get_task_events(&db, &cache, id).await;
+            assert!(!persisted_only.contains(marker));
+            assert!(persisted_only.contains("user_request_received"));
+        }
+        subscriber.abort();
     }
 
     #[tokio::test]

@@ -498,6 +498,12 @@ mod tests {
         assert!(store.delete_session("a").await);
         assert!(store.chat_documents_for("a", "Quel est le code du document joint ?").await.is_empty());
         assert!(!store.chat_documents_for("b", "Quel est le code du document joint ?").await.is_empty());
+        for i in 0..crate::chat_attachments::MAX_CACHED_SESSIONS {
+            store.set_chat_documents(&format!("other-{i}"), parsed("AUTRE-DOC-7843")).await;
+        }
+        assert!(store.chat_documents_for("b", "Que dit ce document ?").await.is_empty());
+        assert!(crate::chat_attachments::requires_upload("Que dit ce document ?"));
+        assert!(!crate::chat_attachments::requires_upload("Quel temps fait-il ?"));
     }
 
     #[test]

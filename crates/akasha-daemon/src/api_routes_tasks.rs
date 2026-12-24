@@ -2180,11 +2180,22 @@ if method == "POST" && path == "/api/message" {
         .and_then(|v| v.get("display_message").and_then(|v| v.as_str()))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&message).to_string();
+    let incognito = body_json
+        .as_ref()
+        .map(|v| {
+            v.get("incognito")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+                || v.get("no_memory")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
     let uploads = body_json.as_mut()
         .and_then(serde_json::Value::as_object_mut)
         .and_then(|body| body.remove("attachments"));
     let attachments = if let Some(uploads) = uploads {
-        match tokio::task::spawn_blocking(move || crate::chat_attachments::parse(Some(&uploads))).await {
+        match tokio::task::spawn_blocking(move || crate::chat_attachments::parse_for_chat(Some(&uploads), incognito)).await {
             Ok(Ok(attachments)) => attachments,
             Ok(Err(error)) => return Some(chat_attachment_error(error)),
             Err(_) => return Some(json_response("500 Internal Server Error", r#"{"error":"handle_failed"}"#)),
@@ -2225,17 +2236,6 @@ if method == "POST" && path == "/api/message" {
         let body = serde_json::json!({ "error": "prompt_injection_rejected", "detail": e.to_string() });
         return Some(json_response("400 Bad Request", &body.to_string()));
     }
-    let incognito = body_json
-        .as_ref()
-        .map(|v| {
-            v.get("incognito")
-                .and_then(|x| x.as_bool())
-                .unwrap_or(false)
-                || v.get("no_memory")
-                    .and_then(|x| x.as_bool())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
     // The consumer wizard never asks for a name. Its first ordinary question
     // must not be interpreted as one, nor may private messages save a profile.
     let mut message = message;
@@ -2434,7 +2434,7 @@ if method == "POST" && path == "/api/message" {
         };
         if !matching.is_empty() {
             Some(crate::chat_attachments::context(&matching))
-        } else if crate::chat_attachments::references_upload(&display_request)
+        } else if crate::chat_attachments::requires_upload(&display_request)
             && crate::api_llm_loop::chat_context::split_input(&message, true).source.is_none()
         {
             return Some(chat_attachment_error(crate::chat_attachments::AttachmentError::missing()));

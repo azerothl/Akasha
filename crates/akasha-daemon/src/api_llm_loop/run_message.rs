@@ -1431,7 +1431,7 @@ pub(crate) async fn run_message_via_llm(
     let _ = bus.send(
         EventEnvelope::new(
             EventType::UserRequestReceived,
-            Some(serde_json::json!({ "message": message })),
+            super::chat_context::request_event_payload(&message, None, incognito),
         )
         .with_correlation(task_id),
     );

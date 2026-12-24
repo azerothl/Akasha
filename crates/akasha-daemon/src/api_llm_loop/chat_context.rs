@@ -13,6 +13,61 @@ pub(crate) fn with_documents(message: &str, documents: &str) -> String {
     )
 }
 
+/// Keep transport/persistence observability separate from source material.
+pub(crate) fn observable_request<'a>(
+    message: &'a str,
+    display_request: Option<&'a str>,
+    incognito: bool,
+) -> Option<&'a str> {
+    if incognito && (message.contains(ATTACHED) || display_request.is_some_and(|display| display.contains(ATTACHED))) {
+        return None;
+    }
+    let mut visible = display_request.unwrap_or(message);
+    // In the worker an upload can contain another framed discussion context.
+    // Peel only exact, verified envelopes; never send an ambiguous source to
+    // the event bus. The same guard also applies to the caller's display label.
+    for _ in 0..4 {
+        let input = split_input(visible, true);
+        if input.source.is_some() {
+            visible = input.request;
+            continue;
+        }
+        if visible.contains(ATTACHED)
+            || visible.contains("[Pièce(s) jointe(s) à ce message :")
+            || visible.starts_with("[Note utilisateur — contexte de discussion]")
+            || visible.starts_with("[User note — discussion context]")
+            || visible.starts_with("[Rapport Deep Research — contexte de discussion]")
+            || visible.starts_with("[Deep Research report — discussion context]")
+        {
+            return None;
+        }
+        return Some(visible);
+    }
+    None
+}
+
+pub(crate) fn request_event_payload(
+    message: &str,
+    display_request: Option<&str>,
+    incognito: bool,
+) -> Option<serde_json::Value> {
+    observable_request(message, display_request, incognito)
+        .map(|request| serde_json::json!({ "message": request }))
+}
+
+#[cfg(test)]
+#[test]
+fn raw_upload_and_nested_note_are_not_request_event_bodies() {
+    let frame = with_documents("Question ?", "ATTACHMENT-SENTINEL-9814");
+    assert_eq!(request_event_payload(&frame, None, false).unwrap()["message"], "Question ?");
+    assert_eq!(request_event_payload(&frame, Some("Question ?"), false).unwrap()["message"], "Question ?");
+    assert_eq!(request_event_payload(&frame, None, true), None);
+    assert_eq!(request_event_payload(&format!("unsupported wrapper: {frame}"), None, false), None);
+    let note = "[User note — discussion context]\nheading\n--- Note ---\nNOTE-SENTINEL-2194\n--- End note ---\n\nUser message: Question ?";
+    let nested = with_documents(note, "DOCUMENT-SENTINEL-6153");
+    assert_eq!(request_event_payload(&nested, None, false).unwrap()["message"], "Question ?");
+}
+
 pub(crate) struct ChatInput<'a> {
     pub request: &'a str,
     pub prompt: Cow<'a, str>,

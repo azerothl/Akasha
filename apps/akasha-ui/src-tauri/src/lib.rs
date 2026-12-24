@@ -220,7 +220,7 @@ async fn send_message_ack(
                 let code = error.get("error").and_then(serde_json::Value::as_str);
                 let detail = error.get("detail").and_then(serde_json::Value::as_str);
                 if matches!(code, Some("invalid_chat_attachment" | "attachment_too_large" |
-                    "missing_chat_attachment" | "chat_attachment_immediate_only")) {
+                    "missing_chat_attachment" | "chat_attachment_immediate_only" | "chat_attachment_incognito_unavailable")) {
                     if let Some(detail) = detail { return Err(detail.to_owned()); }
                 }
             }
