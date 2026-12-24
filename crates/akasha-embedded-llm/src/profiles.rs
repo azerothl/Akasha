@@ -2,7 +2,11 @@
 
 use crate::hardware::HardwareProfile;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+const PROFILES_FILE: &str = "dev/quality/embedded_profiles.json";
+const BUNDLED_PROFILES: &str = include_str!("../../../spec/dev/quality/embedded_profiles.json");
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProfilesDocument {
@@ -33,45 +37,33 @@ pub struct StaticCandidate {
     pub engine: String,
 }
 
-pub fn embedded_profiles_path() -> PathBuf {
-    if let Ok(v) = std::env::var("AKASHA_SPEC_DIR") {
-        let p = PathBuf::from(v.trim())
-            .join("dev")
-            .join("quality")
-            .join("embedded_profiles.json");
-        if p.is_file() {
-            return p;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            for rel in [
-                "spec/dev/quality/embedded_profiles.json",
-                "../spec/dev/quality/embedded_profiles.json",
-            ] {
-                let p = exe_dir.join(rel);
-                if p.is_file() {
-                    return p;
-                }
-            }
-        }
-    }
-    for c in [
-        PathBuf::from("spec/dev/quality/embedded_profiles.json"),
-        PathBuf::from("../spec/dev/quality/embedded_profiles.json"),
-    ] {
-        if c.is_file() {
-            return c;
-        }
-    }
-    PathBuf::from("spec/dev/quality/embedded_profiles.json")
+/// Use the profile compiled from the versioned spec unless an explicit
+/// AKASHA_SPEC_DIR supplies its own profile. Release packages can contain a
+/// reduced spec directory, and neither an installer nor the working directory
+/// needs to carry the default profile.
+pub fn load_profiles() -> Result<ProfilesDocument, String> {
+    let spec_dir = std::env::var("AKASHA_SPEC_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| PathBuf::from(value.trim()));
+    load_profiles_from_spec_dir(spec_dir.as_deref())
 }
 
-pub fn load_profiles() -> Result<ProfilesDocument, String> {
-    let path = embedded_profiles_path();
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| format!("read profiles {}: {e}", path.display()))?;
-    serde_json::from_str(&raw).map_err(|e| format!("parse profiles: {e}"))
+fn load_profiles_from_spec_dir(spec_dir: Option<&Path>) -> Result<ProfilesDocument, String> {
+    if let Some(spec_dir) = spec_dir {
+        let path = spec_dir.join(PROFILES_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => return parse_profiles(&raw, &path.display().to_string()),
+            // Some launchers set AKASHA_SPEC_DIR for a reduced packaged spec.
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("read profiles {}: {err}", path.display())),
+        }
+    }
+    parse_profiles(BUNDLED_PROFILES, "bundled embedded_profiles.json")
+}
+
+fn parse_profiles(raw: &str, source: &str) -> Result<ProfilesDocument, String> {
+    serde_json::from_str(raw).map_err(|err| format!("parse profiles {source}: {err}"))
 }
 
 pub fn tier_for_id<'a>(doc: &'a ProfilesDocument, tier_id: &str) -> Option<&'a ProfileTier> {
@@ -162,9 +154,7 @@ pub fn models_for_tier(tier_id: &str) -> Result<Vec<String>, String> {
         Ok(manifest
             .models
             .iter()
-            .filter(|m| {
-                m.profile_tiers.is_empty() || m.profile_tiers.iter().any(|t| t == tier_id)
-            })
+            .filter(|m| m.profile_tiers.is_empty() || m.profile_tiers.iter().any(|t| t == tier_id))
             .map(|m| m.id.clone())
             .collect())
     }
@@ -181,19 +171,53 @@ mod tests {
     use crate::hardware::HardwareProfile;
 
     #[test]
-    fn profiles_json_parses() {
-        if !embedded_profiles_path().is_file() {
-            return;
+    fn profiles_json_parses_without_checkout() {
+        let spec = tempfile::tempdir().expect("isolated spec directory");
+        let doc = load_profiles_from_spec_dir(Some(spec.path())).expect("bundled profiles");
+        assert_eq!(doc.version, 1);
+        for id in [
+            "cpu_only",
+            "cpu_capable_32gb",
+            "gpu_low_4gb",
+            "gpu_mid_8gb",
+            "gpu_high_12gb",
+        ] {
+            let tier = tier_for_id(&doc, id).expect("profile for detected hardware tier");
+            assert!(!tier.model_priority.is_empty());
+            assert!(!tier.calibration_ngl_options.is_empty());
         }
-        let doc = load_profiles().expect("profiles");
-        assert!(!doc.tiers.is_empty());
+    }
+
+    #[test]
+    fn explicit_profile_is_used_and_invalid_profile_is_not_masked() {
+        let spec = tempfile::tempdir().expect("isolated spec directory");
+        let path = spec.path().join(PROFILES_FILE);
+        std::fs::create_dir_all(path.parent().expect("profile parent")).expect("create spec");
+        std::fs::write(
+            &path,
+            r#"{"version":1,"tiers":[{"id":"test","label":"custom"}]}"#,
+        )
+        .expect("write profile");
+        let doc = load_profiles_from_spec_dir(Some(spec.path())).expect("overridden profiles");
+        assert_eq!(doc.tiers[0].id, "test");
+
+        std::fs::write(&path, "{ invalid").expect("write invalid profile");
+        let err = load_profiles_from_spec_dir(Some(spec.path())).unwrap_err();
+        assert!(err.starts_with("parse profiles"));
+        assert!(err.contains("embedded_profiles.json"));
+    }
+
+    #[test]
+    fn unreadable_profile_is_not_masked() {
+        let spec = tempfile::tempdir().expect("isolated spec directory");
+        std::fs::create_dir_all(spec.path().join(PROFILES_FILE)).expect("create invalid resource");
+        let err = load_profiles_from_spec_dir(Some(spec.path())).unwrap_err();
+        assert!(err.starts_with("read profiles"));
+        assert!(err.contains("embedded_profiles.json"));
     }
 
     #[test]
     fn gpu_low_candidates_prefer_cpu_ngl() {
-        if !embedded_profiles_path().is_file() {
-            return;
-        }
         let profile = HardwareProfile {
             ram_gb: 32,
             vram_mb: Some(4096),
