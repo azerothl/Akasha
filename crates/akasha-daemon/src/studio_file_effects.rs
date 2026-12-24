@@ -222,6 +222,17 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
                 );
                 list_end = verb_end + object.get(0)?.end();
                 raw = object.name("path")?.as_str();
+                // In a nominal phrase such as "frais de dossier par groupe",
+                // a bare preposition after the noun is not a path. Explicit
+                // names, quoted paths and genuine destinations remain binding.
+                if kind.is_some()
+                    && matches!(object.name("prep")?.as_str().to_lowercase().as_str(), "de" | "du")
+                    && matches!(raw.to_lowercase().as_str(), "par" | "pour" | "de" | "du" | "sur")
+                    && object.name("det")?.as_str().split_whitespace().count() == 1
+                    && request[list_end..].split_whitespace().next().is_some()
+                {
+                    return None;
+                }
                 source = clean(raw);
                 if !raw.starts_with(['`', '"', '\''])
                     && !source.contains(['.', '/', '\\'])
@@ -1714,5 +1725,16 @@ mod tests {
         )
         .unwrap();
         assert!(outcome.confirmed_file_mutation());
+    }
+}
+
+
+#[test]
+fn nominal_phrases_do_not_create_spurious_file_goals() {
+    let goals = parsed("Ajouter 3 euros de dossier par groupe. Écris seulement server.mjs");
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0].1, "server.mjs");
+    for request in ["Crée le dossier par", "Ajouter un fichier dans le dossier par", "Crée un dossier nommé par"] {
+        assert!(parsed(request).iter().any(|g|g.1 == "par" && g.3 == Some(true)));
     }
 }

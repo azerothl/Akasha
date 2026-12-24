@@ -41,13 +41,15 @@ pub fn spawn(data_dir: PathBuf, store_path: PathBuf, main_agent: MainAgent) {
             .as_deref(),
     );
     tokio::spawn(async move {
+        // A failed resume must not spin on the same checkpoint every tick.
+        let mut resumed = std::collections::HashSet::new();
         let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             // Tokio's first tick is immediate, so the backlog is checked as soon
             // as the daemon starts instead of waiting a full interval.
             interval.tick().await;
-            let dispatched = dispatch_idle_projects(&data_dir, &store_path, &main_agent).await;
+            let dispatched = dispatch_idle_projects(&data_dir, &store_path, &main_agent, &mut resumed).await;
             if dispatched > 0 {
                 tracing::info!(
                     projects = dispatched,
@@ -69,6 +71,7 @@ async fn dispatch_idle_projects(
     data_dir: &Path,
     store_path: &Path,
     main_agent: &MainAgent,
+    resumed: &mut std::collections::HashSet<uuid::Uuid>,
 ) -> usize {
     let projects_dir = crate::studio::studio_projects_base(data_dir);
     let entries = match std::fs::read_dir(&projects_dir) {
@@ -148,6 +151,105 @@ async fn dispatch_idle_projects(
             }
         }
         let tickets_before_reconciliation = studio_list_tickets(&root);
+        // Resume a linked task under the project reservation, before failure
+        // reconciliation can create a second task for the same effects.
+        let mut reserved = false;
+        for ticket in &tickets_before_reconciliation {
+            let blocked = ticket.status == "blocked"
+                && matches!(ticket.evidence.resume_status.as_deref(), Some("review" | "in_progress"))
+                && has_automatic_failure_for_current_task(ticket, &root);
+            if !blocked && !matches!(ticket.status.as_str(), "in_progress" | "review") {
+                continue;
+            }
+            let Some(id) = ticket.related_task_id.as_deref() else {
+                continue;
+            };
+            if task_statuses.get(id) != Some(&TaskStatus::Interrupted) {
+                continue;
+            }
+            let Ok(task) = uuid::Uuid::parse_str(id) else {
+                continue;
+            };
+            let Ok(store) = TaskStore::open(store_path) else {
+                reserved = true;
+                break;
+            };
+            let legacy = !store.has_event(task, "studio_restart_interrupted").unwrap_or(false);
+            if legacy && !studio_list_ticket_events(&root, &ticket.id).iter().any(|e| {
+                e.event_type == "ticket_dispatch_scheduled"
+                    && e.payload.as_ref().and_then(|v| v["task_id"].as_str()) == Some(id)
+            }) {
+                continue;
+            }
+            let Ok(Some(row)) = store.get(task) else {
+                reserved = true;
+                break;
+            };
+            if row.studio_project_id.as_deref() != Some(project_id.as_str())
+                || row.status != TaskStatus::Interrupted
+            {
+                reserved = true;
+                break;
+            }
+            let ledger = crate::studio_tool_contract::recovery_summary(store_path, task);
+            let checkpoint = crate::studio_recovery::load(store_path, task, false);
+            if let (Ok(log), Ok(cp)) = (ledger, checkpoint) {
+                if log["unknown_count"] == 0 {
+                    match cp {
+                        Some(c) if c.waiting.is_none() && c.phase.starts_with("interrupted:") => {
+                            if c.project_id != project_id || c.agent != row.assigned_agent
+                                || c.agent != ticket_agent_for_dispatch(ticket, &tickets_before_reconciliation)
+                            {
+                                continue;
+                            }
+                            if legacy {
+                                if !c.session_id.starts_with(&format!("studio-kanban-{project_id}-"))
+                                    || store.has_event(task, "studio_ticket_link").unwrap_or(true)
+                                {
+                                    continue;
+                                }
+                                let now = chrono::Utc::now().to_rfc3339();
+                                if store.insert_event(task, "studio_ticket_link",
+                                    Some(&serde_json::json!({"ticket_id": ticket.id})), &now).is_err()
+                                    || store.insert_event(task, "studio_restart_interrupted", None, &now).is_err()
+                                {
+                                    reserved = true;
+                                    break;
+                                }
+                            }
+                            if blocked && api_studio::studio_attach_task_to_ticket(
+                                &root, &ticket.id, id, "kanban_scheduler",
+                            ).is_err() {
+                                reserved = true;
+                                break;
+                            }
+                            if !resumed.contains(&task) && main_agent.resume_task(store_path, task).is_ok() {
+                                resumed.insert(task);
+                                let _ = store.insert_event(
+                                    task,
+                                    "studio_restart_resumed",
+                                    Some(&serde_json::json!({"round":c.round})),
+                                    &chrono::Utc::now().to_rfc3339(),
+                                );
+                                dispatched += 1;
+                            }
+                        }
+                        None if log["operations"].as_array().is_some_and(Vec::is_empty)
+                            && !store.has_event(task, "tool_invoked").unwrap_or(true) =>
+                        {
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // No replay when waiting for input, a checkpoint is unreadable or an effect is unknown.
+            reserved = true;
+            break;
+        }
+        if reserved {
+            continue;
+        }
         for ticket in &tickets_before_reconciliation {
             record_terminal_task_failure(&root, ticket, &task_statuses, store_path);
             record_completed_task_without_review(&root, ticket, &task_statuses, store_path);
@@ -349,7 +451,7 @@ async fn dispatch_idle_projects(
             });
         let correction = selected_ticket.zip(selected_agent)
             .and_then(|(ticket, agent)| local_correction_goal(&root, ticket, agent));
-        let tracked_correction = correction.is_some();
+
         if let Some(mut goal) = correction {
             // The compact worker receives the goal, not the scheduler's
             // message. Retain the last failed assertion across task boundaries.
@@ -381,7 +483,7 @@ async fn dispatch_idle_projects(
             Ok(task_id) => {
                 if let Some(ticket) = selected_ticket {
                     let _ = api_studio_event(&root, ticket, task_id, project_id.as_str());
-                    if tracked_correction {
+                    {
                         if let Err(error) = TaskStore::open(store_path).and_then(|store| {
                             store.insert_event(
                                 task_id,
@@ -390,7 +492,7 @@ async fn dispatch_idle_projects(
                                 &chrono::Utc::now().to_rfc3339(),
                             )
                         }) {
-                            tracing::warn!(%task_id, %error, "Could not link scheduled correction");
+                            tracing::warn!(%task_id, %error, "Could not link scheduled task");
                         }
                     }
                     let _ = api_studio::studio_attach_task_to_ticket(
@@ -456,7 +558,9 @@ fn local_correction_goal(
         // A scheduled retry otherwise loses the original goal and reloads the
         // entire tool catalogue. Restore only the fixed bootstrap commands.
         let retry = ticket.status == "blocked"
-            && ticket.evidence.resume_status.as_deref() == Some("in_progress");
+            && (ticket.evidence.resume_status.as_deref() == Some("in_progress")
+                || (ticket.evidence.resume_status.is_none()
+                    && ticket.evidence.summary.as_deref().is_some_and(|s|s.starts_with("Vérification incomplète"))));
         let correction = ticket.status == "in_progress"
             && ticket.review_outcome.as_deref() == Some("changes_requested")
             && !ticket.corrective_steps.is_empty();
@@ -739,6 +843,11 @@ fn ticket_can_be_retried(
     if !related_task_terminal {
         return false;
     }
+    if ticket.related_task_id.as_ref().is_some_and(|id| {
+        task_statuses.get(id)==Some(&TaskStatus::Interrupted)
+        && uuid::Uuid::parse_str(id).ok().is_some_and(|task|
+            TaskStore::open(store_path).ok().and_then(|store|store.has_event(task,"studio_restart_interrupted").ok())==Some(true))
+    }) { return true; }
     if !automatically_blocked && ticket.related_task_id.as_ref().is_some_and(|id| {
         task_statuses.get(id) == Some(&TaskStatus::Completed)
             && uuid::Uuid::parse_str(id).ok()
@@ -1039,6 +1148,7 @@ fn record_completed_task_without_review(
     if ticket.status == "in_progress" {
         let mut blocked = ticket.clone();
         blocked.status = "blocked".to_string();
+        blocked.evidence.resume_status = Some("in_progress".into());
         blocked.evidence.summary = Some(format!("Vérification incomplète : {context}"));
         blocked.updated_at = chrono::Utc::now().to_rfc3339();
         let _ = api_studio::studio_upsert_ticket(project_root, blocked);
@@ -1287,6 +1397,13 @@ mod tests {
         assert!(goal.objective.contains("Afficher le cumul"));
         assert_eq!(goal.criteria.criteria.len(), 3);
         assert!(local_correction_goal(root, &t, "studio_reviewer").is_none());
+        let mut legacy=t.clone();
+        legacy.status="blocked".into();
+        legacy.evidence.summary=Some("Vérification incomplète".into());
+        legacy.evidence.resume_status=None;
+        assert!(local(&legacy).is_some());
+        legacy.evidence.resume_status=Some("review".into());
+        assert!(local(&legacy).is_none());
         let mut changed = scripts;
         changed["scripts"]["pretest"] = serde_json::json!("echo unexpected");
         std::fs::write(manifest, changed.to_string()).unwrap();

@@ -34,11 +34,40 @@ pub(crate) async fn run(root: &Path, source: &str, brief: &str) -> Result<Value,
     let capacity =
         regex::Regex::new(r"capacité totale de (\d{1,8}) ([\p{L}]{3,30})\s*[.!;]").unwrap();
     let limit = capacity.captures(&s);
+    let metric =
+        regex::Regex::new(r"afficher (?:aussi )?(?:les |le nombre de )([\p{L}]{3,30}) par [\p{L}]+").unwrap();
+    // Only infer a missing derived measure when the original input has a
+    // different explicit unit, and the task also requires a price per row.
+    let input_unit = regex::Regex::new(r"\d+ ([\p{L}]+) (?:entiers|entières) \(qty\)").unwrap();
+    let extra = metric.captures(&s).and_then(|m| {
+        let unit = input_unit.captures(&s)?;
+        (m[1] != unit[1]
+            && ![
+                "prix",
+                "montants",
+                "coûts",
+                "tarifs",
+                "quantités",
+                "noms",
+                "données",
+                "résultats",
+                "commandes",
+            ]
+            .contains(&&m[1]))
+        .then(|| m[1].to_owned())
+    });
     let options = json!({
+        "strictRange":bounds.as_ref().is_some_and(|b|s[b.get(0).unwrap().end()..].split(['.', '\n']).next().is_some_and(|suffix|suffix.contains("(qty)"))),
+        "workflow":source.contains("const spec=")&&source.contains("CREATE TABLE IF NOT EXISTS dossiers("),
+        "extra":extra,
+        "collection":source.contains("const cfg=rules(1);") && source.contains("function rules("),
+        "pricingBrief":s,
         "limit":limit.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
+        "explicitRemainingUnit": s.contains("dans son unité") || s.contains("avec son unité"),
         "unit":limit.as_ref().map(|v|v[2].to_owned()),
         "min":bounds.as_ref().and_then(|v|v[1].parse::<u32>().ok()),
         "max":bounds.as_ref().and_then(|v|v[2].parse::<u32>().ok()),
+        "lineAmount":regex::Regex::new(r"(?:montant|prix|coût|tarif)(?: final| net| total)? (?:par |de chaque |pour chaque )").unwrap().is_match(&s) && (s.contains("euro")||s.contains('€')),
         "rowDiscount":regex::Regex::new(r"afficher (?:aussi )?la (?:remise|réduction) par [\p{L}]+").unwrap().is_match(&s),
         "discount":s.contains("remise") || s.contains("réduction"),
         "rowPrices":(["montant par ligne","montant de chaque ligne","prix par ligne","prix de chaque ligne"].iter().any(|term|s.contains(*term))) && s.contains("total en euros") && !["taxe","livraison","global","ttc","hors taxe","sur le total","sur l’ensemble","sur l'ensemble","total net","supplément collectif"].iter().any(|term|s.contains(*term)),
@@ -140,6 +169,7 @@ pub(crate) async fn compare(
     version: &str,
     call: &str,
     brief: &str,
+    task: uuid::Uuid,
 ) -> Result<Option<String>, String> {
     use sha2::{Digest, Sha256};
     let path = root.join("server.mjs");
@@ -153,15 +183,97 @@ pub(crate) async fn compare(
     if format!("{:x}", Sha256::digest(old.as_bytes())) != version {
         return Err("Source modifiée pendant la reprise".into());
     }
-    if !old.contains(".listen(") {
-        return Ok(None);
-    }
     let envelope: Value =
         serde_json::from_str(call.trim_start_matches("TOOL_JSON: ")).map_err(|e| e.to_string())?;
     let next = envelope["arguments"]["content"]
         .as_str()
         .ok_or("Source absente")?;
+    // Run the uncommitted candidate against a disposable database before
+    // touching the workspace. A bootstrap placeholder has no behavior to retain.
+    let after = match run(root, next, brief).await {
+        Ok(result) => result,
+        Err(reason)
+            if [
+                "Formulaire non reconnu",
+                "Champ numérique non identifié",
+                "Commande Ajouter non identifiée",
+            ]
+            .iter()
+            .any(|v| reason.contains(v)) =>
+        {
+            return Ok(Some(reason))
+        }
+        Err(reason) => return Err(reason),
+    };
+    if !old.contains(".listen(") || old.contains("Application en préparation") {
+        let errors = after["errors"].as_array().ok_or("Contrôles manquants")?;
+        if !errors.is_empty() {
+            return Ok(Some(format!(
+                "Contrôles réussis : {}. Brouillon non écrit, échec reproduit : {}.",
+                after["checks"].as_array().map_or(0, Vec::len),
+                after["errors"]
+            )));
+        }
+        return Ok(None);
+    }
     let before = run(root, &old, brief).await?;
-    let after = run(root, next, brief).await?;
+    let ticket = super::studio_list_tickets(root).into_iter().find(|t| {
+        t.related_task_id.as_deref() == Some(task.to_string().as_str())
+            && t.review_outcome.as_deref() == Some("changes_requested")
+    });
+    let steps = ticket
+        .as_ref()
+        .map(|t| t.corrective_steps.as_slice())
+        .unwrap_or_default();
+    if let Some(reason) = changed_amounts(&before, &after, steps) {
+        return Ok(Some(reason));
+    }
     Ok(regression(&before, &after))
+}
+
+// A green browser run does not authorize an unrelated repricing. A model-only
+// correction may change just the rows independently predicted during review.
+fn changed_amounts(before: &Value, after: &Value, steps: &[String]) -> Option<String> {
+    if !before["errors"].as_array()?.is_empty() {
+        return None;
+    }
+    let original = before["rowSamples"].as_array()?;
+    if before["rowSamples"] == after["rowSamples"] {
+        return None;
+    }
+    for row in original {
+        let candidate = after["rowSamples"].as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["name"] == row["name"] && r["qty"] == row["qty"])
+        });
+        if let Some(next) = candidate {
+            if next["cents"] == row["cents"] {
+                continue;
+            }
+            let claim = format!(
+                "[price-check {} {} {} {}]",
+                row["name"].as_str()?,
+                row["qty"],
+                row["cents"],
+                next["cents"]
+            );
+            if steps.contains(&claim) {
+                continue;
+            }
+        }
+        return Some(format!("Montants modifiés sans contre-exemple confirmé. Conserver les lignes vérifiées {}. Nouvelle observation {}.",before["rowSamples"],after["rowSamples"]));
+    }
+    None
+}
+
+#[test]
+fn protects_prices_and_scopes_exceptions_to_each_measured_row() {
+    let snapshot = |a, b| json!({"errors":[],"rowSamples":[{"name":"Orion","qty":2,"cents":a},{"name":"Vega","qty":6,"cents":b}]});
+    let good = snapshot(1100, 2400);
+    let steps = vec!["[price-check Vega 6 2400 2600]".to_string()];
+    assert!(changed_amounts(&good, &good, &[]).is_none());
+    assert!(changed_amounts(&good, &snapshot(1100, 2600), &[]).is_some());
+    assert!(changed_amounts(&good, &snapshot(1100, 2600), &steps).is_none());
+    assert!(changed_amounts(&good, &snapshot(1300, 2600), &steps).is_some());
+    assert!(changed_amounts(&good, &json!({}), &steps).is_some());
 }

@@ -88,11 +88,16 @@ pub async fn handle_deep_research_routes(
         }
     } else if method == "POST" && path_only.starts_with("/api/research/deep/runs/") {
         let rest = path_only.trim_start_matches("/api/research/deep/runs/");
-        if let Some(run_id) = rest.strip_suffix("/authorized-only") {
+        let all = rest.ends_with("/allow-all-sources");
+        if let Some(run_id) = rest.strip_suffix("/authorized-only").or_else(|| rest.strip_suffix("/allow-all-sources")) {
+            if all && parse_json_body(body).and_then(|v| v["confirmed"].as_bool()) != Some(true) {
+                return Some(json_response("400 Bad Request", r#"{"error":"confirmation_required"}"#));
+            }
             let mut changed = false;
             ResearchStore::global().update(run_id, |run| {
                 if run.pending_permission.take().is_some() {
-                    run.authorized_only = true;
+                    run.authorized_only = !all;
+                    run.allow_all_sources = all;
                     changed = true;
                 }
             }).await;

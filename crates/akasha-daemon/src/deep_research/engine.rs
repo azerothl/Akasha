@@ -88,6 +88,7 @@ fn spawn_with_id(ctx:ResearchContext,topic:String,config:EngineConfig,run_id:Str
         search_degraded: false,
         pending_permission: None,
         authorized_only: false,
+        allow_all_sources: false,
         started_at,
         finished_at: None,
     };
@@ -999,17 +1000,29 @@ async fn await_source_permission(run_id: &str, url: &str) -> Result<(), String> 
                 let scope = akasha_core::privacy::current().ok_or(error)?;
                 let parsed = url::Url::parse(url).map_err(|error| error.to_string())?;
                 let permission = super::types::ResearchPermission {
-                    scope: scope.id,
+                    scope: scope.id.clone(),
                     recipient: format!("web:{}", parsed.origin().ascii_serialization()),
                     data_classes: vec!["web_url".into()],
                 };
                 let mut waiting = false;
+                let mut allow = false;
                 store.update(run_id, |run| {
-                    if !run.authorized_only {
-                        run.pending_permission = Some(permission);
+                    if run.allow_all_sources {
+                        allow = true;
+                    } else if !run.authorized_only {
+                        run.pending_permission = Some(permission.clone());
                         waiting = true;
                     }
                 }).await;
+                if allow && matches!(parsed.scheme(), "http" | "https") && parsed.username().is_empty() && parsed.password().is_none() {
+                    let consent = crate::privacy::Consent {
+                        recipient: permission.recipient,
+                        data_classes: permission.data_classes,
+                    };
+                    crate::privacy::grant(&scope.data_dir, &scope.id, &[consent], 1)
+                        .map_err(|error| error.to_string())?;
+                    return akasha_core::privacy::check_url(url, &["web_url"]);
+                }
                 if !waiting {
                     return Err("access_denied".into());
                 }
@@ -1024,7 +1037,12 @@ async fn await_source_permission(run_id: &str, url: &str) -> Result<(), String> 
 async fn fetch_and_extract(
     ctx: &ResearchContext, run_id: &str, url: &str, title: &str, goal: &str, config: &EngineConfig,
 ) -> Result<ResearchFinding, &'static str> {
-    let result = read_source(ctx, run_id, url, title, goal, config).await;
+    // Permission waits belong to the run deadline, not the page budget.
+    let result = match await_source_permission(run_id, url).await {
+        Err(_) => Err("access_denied"),
+        Ok(()) => tokio::time::timeout(std::time::Duration::from_secs(45),
+            read_source(ctx, url, title, goal, config)).await.unwrap_or(Err("fetch_failed")),
+    };
     ResearchStore::global().update(run_id, |run| {
         *run.diagnostics.entry("attempts".into()).or_default() += 1;
         let outcome = result.as_ref().err().copied().unwrap_or("retained");
@@ -1033,15 +1051,26 @@ async fn fetch_and_extract(
     result
 }
 
+fn source_text(url: &str, body: &str) -> String {
+    // Raw READMEs contain Markdown interspersed with HTML. Preserve their
+    // paragraph boundaries before assigning evidence line numbers.
+    if url::Url::parse(url).is_ok_and(|u| u.path().to_ascii_lowercase().ends_with(".md"))
+        && !body.trim_start().to_ascii_lowercase().starts_with("<!doctype html") {
+        let mut html = String::new();
+        let parser = pulldown_cmark::Parser::new_ext(body, pulldown_cmark::Options::ENABLE_TABLES);
+        pulldown_cmark::html::push_html(&mut html, parser);
+        return strip_html(&html);
+    }
+    strip_html(body)
+}
+
 async fn read_source(
     ctx: &ResearchContext,
-    run_id: &str,
     url: &str,
     title: &str,
     goal: &str,
     config: &EngineConfig,
 ) -> Result<ResearchFinding, &'static str> {
-    await_source_permission(run_id,url).await.map_err(|_| "access_denied")?;
     let executor = ctx.executor().await;
     let (body, res) = executor.web_fetch(url).await.map_err(|_| "fetch_failed")?;
     if !res.success {
@@ -1051,7 +1080,7 @@ async fn read_source(
         return Err("unreadable");
     }
     let og_image = extract_og_image_from_html(&body);
-    let plain = strip_html(&body);
+    let plain = source_text(url, &body);
     let content = truncate_content(&plain, config.max_content_chars);
     if content.len() < 50 {
         return Err("unreadable");
@@ -1062,7 +1091,7 @@ async fn read_source(
         .replace("{source_url}", url)
         .replace("{webpage_content}", &numbered_source_content(&content));
 
-    let response = llm_complete(ctx, prompt, None, 1024, 0.2, "utility").await;
+    let response = llm_complete(ctx, prompt, None, 384, 0.2, "utility").await;
     let response = response.as_deref().unwrap_or_default();
     let parsed = serde_json::from_str::<serde_json::Value>(&extract_json_object(response)).ok();
     let summary = parsed.as_ref().and_then(|v| v["summary"].as_str()).unwrap_or("").trim();
@@ -2110,6 +2139,13 @@ mod tests {
         akasha_core::privacy::scoped(scope, async {
             assert!(await_source_permission(&id, "https://source.example/another").await.is_ok());
             assert!(await_source_permission(&id, "https://other.example/").await.is_err());
+            ResearchStore::global().update(&id, |run| {
+                run.authorized_only = false;
+                run.allow_all_sources = true;
+            }).await;
+            assert!(await_source_permission(&id, "https://other.example/").await.is_ok());
+            assert!(await_source_permission(&id, "https://third.example/").await.is_ok());
+            assert!(akasha_core::privacy::check_url("https://third.example/", &["message"]).is_err());
         }).await;
     }
     #[tokio::test]
@@ -2279,6 +2315,8 @@ mod tests {
 
     #[test]
     fn compact_extraction_uses_only_visible_original_lines() {
+        let raw = super::source_text("https://example.org/README.md", "# Project\n\nFirst paragraph.\n\nSecond paragraph.");
+        assert!(raw.lines().any(|line| line == "First paragraph."));
         let line = "This release stabilizes the new edition.";
         let content = format!("{line}\nA passage outside the retry prompt.");
         assert_eq!(super::retry_evidence("[1, 2]", &content, 1).unwrap(), line);

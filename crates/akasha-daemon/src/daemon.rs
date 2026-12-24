@@ -585,19 +585,28 @@ impl Daemon {
             info!(count = tasks.len(), "Restored tasks from persistence");
             let mut ids = Vec::new();
             for t in &tasks {
+                // The in-memory Studio channel does not survive process termination.
+                let orphaned_studio = t.parent_task_id.is_none()
+                    && t.studio_project_id.is_some()
+                    && matches!(t.assigned_agent.as_str(), "studio_fullstack" | "studio_reviewer")
+                    && store.has_event(t.id, "studio_ticket_link").unwrap_or(false)
+                    && matches!(t.status, akasha_store::TaskStatus::Pending | akasha_store::TaskStatus::Queued | akasha_store::TaskStatus::Running);
                 let undispatched_logistics = matches!(
                     t.status, akasha_store::TaskStatus::Pending | akasha_store::TaskStatus::Queued
                 ) && t.parent_task_id.is_none()
                     && t.assigned_agent == "conversation"
                     && store.has_event(t.id, crate::logistics_workflow::REQUEST_EVENT).unwrap_or(false);
                 if matches!(t.status, akasha_store::TaskStatus::Running | akasha_store::TaskStatus::WaitingUserInput)
-                    || undispatched_logistics
+                    || orphaned_studio || undispatched_logistics
                     || t.status == akasha_store::TaskStatus::Queued
                         && crate::studio_recovery::load(&db_path, t.id, false).ok().flatten().is_some()
                 {
                     match store.update_status(t.id, akasha_store::TaskStatus::Interrupted) {
                         Ok(_) => {
                             ids.push(t.id);
+                            if orphaned_studio {
+                                let _ = store.insert_event(t.id, "studio_restart_interrupted", Some(&serde_json::json!({"previous":t.status.as_str()})), &chrono::Utc::now().to_rfc3339());
+                            }
                             if let Err(error)=crate::studio_recovery::mark_interrupted(&db_path,t.id){warn!(task_id=%t.id,%error,"Cannot mark Studio checkpoint interrupted");}
                             info!(task_id = %t.id, "Task marked interrupted (daemon restart); can be resumed");
                         }

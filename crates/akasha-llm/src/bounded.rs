@@ -116,7 +116,7 @@ pub(crate) async fn complete_stream(
         if prepared.tools.as_ref().is_some_and(|tools| !tools.is_empty()) {
             event("qualifying", serde_json::Value::Null);
             let qualification = match prepared.bounded_context() {
-                Ok(_) => health.ensure(entry,model_options,provider.as_ref(),allowance.min(Duration::from_secs(20)),explicit).await,
+                Ok(_) => health.ensure(entry,model_options,provider.as_ref(),allowance,explicit).await,
                 Err(error) => Err(error.to_string()),
             };
             match qualification {
@@ -124,7 +124,7 @@ pub(crate) async fn complete_stream(
                 Err(error) => {
                     event("skipped",serde_json::json!({"error":error,"class":"qualification"}));
                     failures.push(format!("{}/{}: {}",entry.provider,entry.model,error));
-                    if retry_same { break; }
+                    if retry_same && !error.starts_with("studio_qualification_timeout:") { break; }
                     continue;
                 }
             }
@@ -270,7 +270,10 @@ pub(crate) async fn complete_stream(
                 if has_tools && !semantic_protocol_error && !consent_denied {
                     health.quarantine(entry,model_options,format_provider_error(&entry.provider,&error));
                 }
-                if retry_same && !matches!(class, RetryClass::Transient | RetryClass::RateLimited) {
+                // Retry only a rejected generation, never a tool execution.
+                let rejected_call = has_tools && semantic_protocol_error
+                    && error.to_string().contains("no operation executed");
+                if retry_same && !rejected_call && !matches!(class, RetryClass::Transient | RetryClass::RateLimited) {
                     break;
                 }
             }
@@ -352,6 +355,9 @@ mod tests {
             }
             if model == "error" {
                 return Err(ProviderError::Api("invalid credentials".into()));
+            }
+            if model == "rejected" && count == 1 {
+                return Err(ProviderError::Api("tool_protocol_error: no operation executed".into()));
             }
             if model == "semantic" {
                 return Err(ProviderError::Api("tool_protocol_error: unadvertised function in this role".into()));
@@ -525,6 +531,16 @@ mod tests {
                 && error.contains("timeout")
                 && error.contains("checkpoint")
         );
+    }
+    #[tokio::test]
+    async fn rejected_native_call_retries_without_replaying_tools() {
+        let (router, calls, _) = setup("rejected", None, true);
+        let mut req = request();
+        req.tools = Some(vec![serde_json::json!({"type":"function","function":{"name":"read_file"}})]);
+        let (tx, _) = std::sync::mpsc::channel();
+        router.complete_stream_bounded(&req, Some(&route("rejected")), None, tx,
+            Duration::from_secs(2), Arc::new(|_| {})).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec!["probe:rejected", "rejected", "rejected"]);
     }
     #[tokio::test]
     async fn transient_failure_retries_the_same_model_once() {

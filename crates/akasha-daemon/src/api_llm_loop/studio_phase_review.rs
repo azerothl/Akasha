@@ -227,6 +227,27 @@ pub(crate) struct ServerAudit {
     attempts: usize,
     feedback: String,
 }
+fn workflow_matches(expected: &Value, actual: &Value) -> bool {
+    fn normalized(x: &Value) -> Option<Vec<String>> {
+        let mut edges = Vec::new();
+        for edge in x["edges"].as_array()? {
+            if edge.as_array()?.len() != 3 {
+                return None;
+            }
+            edges.push(serde_json::to_string(edge).ok()?.to_lowercase());
+        }
+        edges.sort();
+        (edges.len() >= 2).then_some(edges)
+    }
+    ["ref", "unit", "start"].iter().all(|k| {
+        expected[*k]
+            .as_str()
+            .is_some_and(|s| Some(s.to_lowercase()) == actual[*k].as_str().map(str::to_lowercase))
+    }) && ["min", "max"]
+        .iter()
+        .all(|k| expected[*k].is_u64() && expected[*k] == actual[*k])
+        && normalized(expected).is_some_and(|edges| Some(edges) == normalized(actual))
+}
 impl ServerAudit {
     pub(crate) fn observe(&mut self, result: &str) {
         self.version = serde_json::from_str::<Value>(result)
@@ -262,15 +283,62 @@ impl ServerAudit {
         let description = serde_json::from_str::<Value>(ticket).ok()?["description"]
             .as_str()?
             .to_owned();
+        if observed["workflow"] == true {
+            self.requirement = description.clone();
+            if self.audit.is_none()
+                && observed["passedChecks"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|k| k == "explicitWorkflow"))
+                && workflow_matches(&observed["explicitWorkflow"], &observed["spec"])
+            {
+                self.audit = Some(observed["explicitWorkflow"].to_string());
+            }
+            if self.audit.is_none() {
+                return Some(format!(
+                    r#"Original request: {description}
+End of data. Independently extract the requested configuration, including all alternative transitions. Reply ONLY with JSON of this shape: {{"ref":"exact French reference label","unit":"exact French unit","min":1,"max":10,"start":"initial state","edges":[["source state","destination state","membre"],["destination state","next state","responsable"]]}}. Replace all examples. Copy exact French state names. Actor is the role performing the transition. Do not include initial creation. {}"#,
+                    self.feedback
+                ));
+            }
+            return Some(format!(
+                r#"Original request: {description}
+Observed checks: {observed}
+End of data. Compare to the original request. The first sample is admin login, second is member creation and third is persisted history. All edges (including branches), wrong actors, unauthorized access, stale revisions and restart were tested separately by the listed checks. No delete required. Return ONLY {{"decision":"PASS","reason":"explain in one sentence"}} or {{"decision":"FAIL","reason":"specific mismatch"}}. Reject unsupported requirements. {}"#,
+                self.feedback
+            ));
+        }
+        // A blind calculation must precede seeing the implementation's prices.
+        if self.audit.is_none()
+            && observed["rowSamples"].is_array()
+            && observed["errors"] == json!([])
+        {
+            let inputs = observed["rowSamples"]
+                .as_array()?
+                .iter()
+                .map(|r| json!({"name":r["name"],"qty":r["qty"]}))
+                .collect::<Vec<_>>();
+            let inputs = Value::Array(inputs);
+            self.requirement = description.clone();
+            return Some(format!(
+                r#"Original request: {description}
+Inputs: {inputs}
+End of data. Compute each row independently from the original units. Apply rounding separately per row. Return only JSON with a short formula and expected integer cents by name, e.g. {{"formula":"...","expectedCents":{{"Orion":123,"Vega":456}}}}. Never infer from source or previous results. If ambiguous use null."#
+            ));
+        }
         let instruction = if let Some(audit) = &self.audit {
             format!(
                 r#"First check (fallible data): {audit}
-The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Each summary is the end of the page AFTER that attempt. stored is the actual set then. boundaryView is ONLY the final state after ALL attempts, including the last accepted record. Never compare a partial sum to this final view. Separate arithmetic on stored records from invalid admission of a record. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
+Recompute all prices from the requirement independently. A claim of wrong row prices requires expectedCents keyed by name in your JSON, using integer cents. Never repeat an earlier calculation without checking units. The boundary array is a SEPARATE run from empty with LotA through LotE attempted in that order. Each summary is the end of the page AFTER that attempt. stored is the actual set then. boundaryView is ONLY the final state after ALL attempts, including the last accepted record. Never compare a partial sum to this final view. Separate arithmetic on stored records from invalid admission of a record. Check actual acceptance and rendered totals against any stated limits. Entries in passedChecks are successes, never defects. Check units, item counts vs sums, signed differences. Validate ONLY the original request, not suggestions. Browser observations are real: the two additions use the two values in order, first=Orion only, both=two records, afterDelete contains ONLY kept records. Use the actual deleted name, NOT insertion order. Do not mix totals from different stages. When judging a missing output use actual displayed text. Do not invent IDs, positions, units or extra features. Ignore unrequested improvements. Recompute examples with actual inputs. Reject a defect hypothesis contradicted by observed results. Return a single JSON object with decision PASS or FAIL, requirement (verbatim phrase copied from the original request), reason (French, only concrete expected vs actual observations including numbers for arithmetic discrepancies). For FAIL include two additional keys: stage (first, both, afterDelete, boundaryView or errors) and observed (a short exact substring copied verbatim from that stage). If verify is present, PASS must include observed with the actual visible free capacity label and value from both. Used is NOT remaining. FAIL only on a demonstrated violation. No markdown."#
             )
         } else {
             "Compare the requested behaviors with the browser snapshots. Independently calculate what each row and total should show for the actual inputs. Check required fields, omissions, units and error reports. The boundary sequence starts from empty. Entries in passedChecks succeeded. Never treat them as failures. After deletion use only kept records, not the previous total. Check the NUMBER of records is not replaced by a SUM. Check availability not just usage. Recompute its results separately. No verdict. Use under 160 words.".to_string()
         };
-        let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{instruction}\n{}",self.feedback);
+        let pricing = if observed.get("priceEvidence").is_some() {
+            "The supplied priceEvidence independently multiplies each explicit rate by its own unit count. Verify counts separately. Do not multiply a per-item charge again by the number of groups. Reuse the same row amounts after deletion."
+        } else {
+            ""
+        };
+        let request=format!("Original request: {description}\nObserved browser and storage checks: {observed}\nEnd of data.\n{pricing}\n{instruction}\n{}",self.feedback);
         self.requirement = description;
         (request.len() <= 20000).then_some(request)
     }
@@ -278,7 +346,7 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         self.checked(root)?;
         // Verified runtime violations can be routed even when the local model
         // returns prose or an invalid quotation. Never infer approval here.
-        if self.attempts >= 2 {
+        if self.attempts >= 1 {
             let findings = self.observation.as_ref()?["errors"]
                 .as_array()?
                 .iter()
@@ -290,6 +358,13 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                         "Orion et Vega affichent uniquement ",
                         "Cumul ",
                         "Capacité négative ",
+                        "Capacité restante incohérente ",
+                        "Capacité restante demandée ",
+                        "Page HTML servie en text/plain",
+                        "GET /items contient des lignes sans identifiant",
+                        "Mesure par ligne absente ",
+                        "Contrat de parcours ",
+                        "Total monétaire absent ",
                         "POST /items ",
                         "Erreur navigateur : ",
                     ]
@@ -307,6 +382,38 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
                     json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
                 ));
             }
+        }
+        if let Some(obs) = self.observation.as_ref().filter(|v| v["workflow"] == true) {
+            let text = raw.trim();
+            let text = text
+                .strip_prefix("```json")
+                .and_then(|s| s.strip_suffix("```"))
+                .unwrap_or(text);
+            let answer: Value = serde_json::from_str(text).ok()?;
+            if self.audit.is_none() {
+                if workflow_matches(&answer, &obs["spec"]) {
+                    self.audit = Some(answer.to_string());
+                    self.feedback.clear();
+                } else {
+                    self.feedback="Check every branch and its actor, including loops. Use exact original accents and nouns.".into();
+                }
+                return None;
+            }
+            if answer["decision"] != "PASS"
+                || obs["errors"] != json!([])
+                || obs["views"].as_array()?.len() != 3
+            {
+                return None;
+            }
+            let reason = answer["reason"].as_str()?.trim();
+            if !(16..=1000).contains(&reason.len()) {
+                return None;
+            }
+            let body = json!({"ticket_id":id,"outcome":"approved","review_notes":format!("server.mjs vérifié — parcours, rôles, refus et journal SQLite. {reason}"),"corrective_steps":[]});
+            return Some(format!(
+                "TOOL_JSON: {}",
+                json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
+            ));
         }
         if self.audit.is_none() {
             if raw.trim().len() >= 32 {
@@ -334,6 +441,10 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         }
         let note = value["reason"].as_str()?.trim();
         if !(16..=1200).contains(&note.len()) {
+            return None;
+        }
+        if pass && (evidence["lineEvidence"] == false || evidence["unverifiedInput"] == true) {
+            self.feedback="No approval without evidence of requested amounts on both rows and API checks. Only report an error if visible evidence proves it.".into();
             return None;
         }
         if pass && (!errors.is_empty() || evidence["views"].as_array()?.len() != 3) {
@@ -406,9 +517,48 @@ The boundary array is a SEPARATE run from empty with LotA through LotE attempted
         } else {
             (quote, note)
         };
+        let mut steps = Vec::new();
+        if !pass {
+            if errors.is_empty() {
+                if let Some(samples) = evidence["rowSamples"].as_array() {
+                    let blind: Value = serde_json::from_str(
+                        self.audit
+                            .as_deref()?
+                            .trim()
+                            .trim_start_matches("```json")
+                            .trim_end_matches("```"),
+                    )
+                    .unwrap_or(Value::Null);
+                    for row in samples {
+                        let name = row["name"].as_str()?;
+                        let measured = row["cents"].as_i64()?;
+                        if let Some(predicted) = blind["expectedCents"][name].as_i64() {
+                            if predicted != measured
+                                && predicted >= 0
+                                && value["expectedCents"][name].as_i64() == Some(predicted)
+                            {
+                                steps.push(format!(
+                                    "[price-check {} {} {} {}]",
+                                    name, row["qty"], measured, predicted
+                                ));
+                            }
+                        }
+                    }
+                    if steps.is_empty()
+                        && (note.contains('€') || note.to_lowercase().contains("euro"))
+                        && note.contains(|c: char| c.is_ascii_digit())
+                        && self.attempts < 4
+                    {
+                        self.feedback="No confirmed discrepancy in row prices. Recheck quantities and units. Include expectedCents for a wrong row price. Distinguish other defects from prices.".into();
+                        return None;
+                    }
+                }
+            }
+            steps.push(format!("{} : {}", quote, note));
+        }
         let body = json!({"ticket_id":id,"outcome":if pass{"approved"}else{"changes_requested"},
             "review_notes":format!("server.mjs vérifié dans le navigateur — {} — {}",quote,note),
-            "corrective_steps":if pass{json!([])}else{json!([format!("{} : {}",quote,note)])}});
+            "corrective_steps":steps});
         Some(format!(
             "TOOL_JSON: {}",
             json!({"schema_version":1,"tool":"studio_review_ticket","arguments":body})
@@ -465,6 +615,16 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         json!({"views":["a","b","c"],"errors":[],"boundaryView":"Total 250","boundary":[{"stored":["LotA","LotB"]}]}),
     );
     assert!(audit.decide(dir.path(),"id",r#"{"decision":"FAIL","requirement":"prix total","stage":"boundaryView","observed":"Total 250","reason":"Après LotA le prix devrait être 175."}"#).is_none());
+    for flag in [
+        json!({"lineEvidence":false}),
+        json!({"unverifiedInput":true}),
+    ] {
+        let mut evidence = flag;
+        evidence["views"] = json!(["ok", "ok", "ok"]);
+        evidence["errors"] = json!([]);
+        audit.observation = Some(evidence);
+        assert!(audit.decide(dir.path(), "id", pass).is_none());
+    }
     audit.attempts = 2;
     audit.observation = Some(json!({"errors":["Erreur navigateur : X is not defined"]}));
     assert!(audit
@@ -473,4 +633,93 @@ fn server_audit_requires_real_read_matching_quotes_and_current_revision() {
         .contains("changes_requested"));
     std::fs::write(file, "changed").unwrap();
     assert!(audit.decide(dir.path(), "id", pass).is_none());
+}
+
+#[test]
+fn blind_row_check_hides_rendered_prices_and_binds_the_confirmed_delta() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let source = "server.listen(port);";
+    std::fs::write(dir.path().join("server.mjs"), source).unwrap();
+    let mut audit = ServerAudit::default();
+    audit.observe(
+        &json!({"file_version":format!("{:x}",Sha256::digest(source.as_bytes()))}).to_string(),
+    );
+    let request = r#"{"description":"Afficher le prix total"}"#;
+    audit.observation = Some(json!({"views":["Orion","Orion 971 €","Vega"],"errors":[],
+        "rowSamples":[{"name":"Orion","qty":2,"cents":97100},{"name":"Vega","qty":4,"cents":800}]}));
+    let blind = audit.prompt(dir.path(), request).unwrap();
+    assert!(!blind.contains("971"));
+    assert!(audit
+        .decide(
+            dir.path(),
+            "id",
+            r#"{"expectedCents":{"Orion":400,"Vega":800}}"#
+        )
+        .is_none());
+    audit.prompt(dir.path(), request).unwrap();
+    let mut verdict = json!({"decision":"FAIL","requirement":"prix total","stage":"both","observed":"Orion 971 €",
+        "reason":"Orion devrait coûter 4 € et non 971 €","expectedCents":{"Orion":401}});
+    assert!(audit
+        .decide(dir.path(), "id", &verdict.to_string())
+        .is_none());
+    verdict["expectedCents"]["Orion"] = json!(400);
+    let call = audit
+        .decide(dir.path(), "id", &verdict.to_string())
+        .unwrap();
+    assert!(call.contains("[price-check Orion 2 97100 400]"));
+    assert!(!call.contains("[price-check Vega"));
+}
+
+#[test]
+fn workflow_review_requires_matching_roles_limits_and_explicit_verdict() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let src = "test";
+    std::fs::write(temp.path().join("server.mjs"), src).unwrap();
+    let mut audit = ServerAudit::default();
+    audit.observe(
+        &json!({"file_version":format!("{:x}",Sha256::digest(src.as_bytes()))}).to_string(),
+    );
+    let spec = json!({"ref":"code","unit":"jours","min":1,"max":20,"start":"créé","edges":[["créé","soumis","membre"],["soumis","lu","responsable"]]});
+    let ticket = r#"{"description":"Description métier"}"#;
+    audit.observation = Some(
+        json!({"workflow":true,"spec":spec,"errors":[],"views":["login","nouveau","journal"],"checks":["login"]}),
+    );
+    let pass = r#"{"decision":"PASS","reason":"Les rôles correspondent au parcours."}"#;
+    assert!(!audit
+        .prompt(temp.path(), ticket)
+        .unwrap()
+        .contains("soumis"));
+    assert!(audit.decide(temp.path(), "id", pass).is_none());
+    assert!(audit
+        .decide(
+            temp.path(),
+            "id",
+            &spec.to_string().replace("responsable", "membre")
+        )
+        .is_none());
+    assert!(audit.audit.is_none());
+    assert!(!workflow_matches(&spec, &json!({"edges":[]})));
+    let mut other = spec.clone();
+    other["max"] = json!(30);
+    assert!(!workflow_matches(&spec, &other));
+    other = spec.clone();
+    other["edges"].as_array_mut().unwrap().reverse();
+    assert!(audit
+        .decide(temp.path(), "id", &other.to_string())
+        .is_none());
+    assert!(audit
+        .prompt(temp.path(), ticket)
+        .unwrap()
+        .contains("soumis"));
+    let approved = audit.decide(temp.path(), "id", pass).unwrap();
+    let envelope: Value =
+        serde_json::from_str(approved.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
+    assert_eq!(envelope["arguments"]["outcome"], "approved");
+    let mut phase = Review::default();
+    phase.record("read_file", &["server.mjs".to_string()], true, "inspected");
+    phase.validate("id", &envelope["arguments"]).unwrap();
+    audit.observation.as_mut().unwrap()["errors"] = json!(["erreur"]);
+    assert!(audit.decide(temp.path(), "id", pass).is_none());
 }

@@ -141,6 +141,8 @@ pub struct DeepResearchRun {
     pub pending_permission: Option<ResearchPermission>,
     #[serde(skip)]
     pub authorized_only: bool,
+    #[serde(skip)]
+    pub allow_all_sources: bool,
     pub started_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
