@@ -2191,11 +2191,14 @@ if method == "POST" && path == "/api/message" {
                     .unwrap_or(false)
         })
         .unwrap_or(false);
+    let mixed_sources = body_json.as_ref().is_some_and(|body| {
+        body.get("document_ids").is_some() || body.get("organization_note").is_some()
+    });
     let uploads = body_json.as_mut()
         .and_then(serde_json::Value::as_object_mut)
         .and_then(|body| body.remove("attachments"));
     let attachments = if let Some(uploads) = uploads {
-        match tokio::task::spawn_blocking(move || crate::chat_attachments::parse_for_chat(Some(&uploads), incognito)).await {
+        match tokio::task::spawn_blocking(move || crate::chat_attachments::parse_for_chat(Some(&uploads), incognito, mixed_sources)).await {
             Ok(Ok(attachments)) => attachments,
             Ok(Err(error)) => return Some(chat_attachment_error(error)),
             Err(_) => return Some(json_response("500 Internal Server Error", r#"{"error":"handle_failed"}"#)),

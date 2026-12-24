@@ -78,7 +78,13 @@ fn extension(name: &str) -> String {
 pub(crate) fn parse_for_chat(
     value: Option<&Value>,
     incognito: bool,
+    mixed_sources: bool,
 ) -> Result<ChatAttachments, AttachmentError> {
+    if mixed_sources && value.and_then(Value::as_array).is_some_and(|files| !files.is_empty()) {
+        return Err(error("", "chat_attachment_mixed_sources",
+            "Choisissez soit des pièces jointes au chat, soit le parcours documentaire ou d’organisation, pas les deux.",
+            "Choose chat attachments or the document/organization workflow, not both."));
+    }
     // The current task stream has durable answer/tool events. In private chat
     // we cannot promise that a quote from the document would never reach disk.
     // Refuse the upload before decoding or including its body in a task.
@@ -243,9 +249,11 @@ pub(crate) fn references_upload(request: &str) -> bool {
         "les pièces jointes",
         "cette pièce jointe",
         "le document joint",
+        "ce document joint",
         "du document joint",
         "les documents joints",
         "le fichier joint",
+        "ce fichier joint",
         "les fichiers joints",
         "du fichier joint",
         "the attachment",
@@ -264,28 +272,24 @@ static FILE_NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|
 });
 
 fn refers_to_current(request: &str) -> bool {
-    ["ce document", "ce fichier", "this document", "this file"]
+    ["ce document", "this document"]
         .iter()
         .any(|cue| request.contains(cue))
 }
 
-/// Without previous context, a literal local path or ordinary filename operation
-/// is not enough to presume an upload. Explicit attachment references, a
-/// demonstrative document reference, or a filename by itself warrant reattachment.
+/// Without previous context, only an explicit upload reference warrants
+/// reattachment. A filename or "this file" can refer to an actual local file.
 pub(crate) fn requires_upload(request: &str) -> bool {
-    let request = request.to_lowercase();
-    let bare_name = request
-        .trim()
-        .trim_matches(['"', '\'', '«', '»', '?', '.', ' ']);
-    let exact_filename = FILE_NAME
-        .find(bare_name)
-        .is_some_and(|found| found.as_str() == bare_name);
-    references_upload(&request)
-        || (!request.contains(['/', '\\']) && (refers_to_current(&request) || exact_filename))
+    references_upload(request)
 }
 
 pub(crate) fn relevant(request: &str, documents: &[ChatDocument]) -> Vec<ChatDocument> {
     let request = request.to_lowercase();
+    let explicit_local = ["fichier local", "sur mon disque", "local file", "on my disk"]
+        .iter().any(|cue| request.contains(cue));
+    if explicit_local && !references_upload(&request) {
+        return Vec::new();
+    }
     // Prefer a complete matching label, including names with spaces. If another
     // file is explicitly named, don't fall back to a differently named upload.
     let is_name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
@@ -312,7 +316,8 @@ pub(crate) fn relevant(request: &str, documents: &[ChatDocument]) -> Vec<ChatDoc
     if !matched.is_empty() {
         return matched;
     }
-    if requires_upload(&request) && !FILE_NAME.is_match(&request) {
+    if (requires_upload(&request) || (!request.contains(['/', '\\']) && refers_to_current(&request)))
+        && !FILE_NAME.is_match(&request) {
         documents.to_vec()
     } else {
         Vec::new()
@@ -383,10 +388,7 @@ mod tests {
     #[test]
     fn unavailable_upload_requests_are_explicit_but_local_paths_still_work() {
         for request in [
-            "Quel est le titre de ce document ?",
-            "Summarize this document",
             "résume le document joint inconnu.pdf",
-            "reference.txt",
             "Read the attached file",
         ] {
             assert!(requires_upload(request), "{request}");
@@ -394,6 +396,11 @@ mod tests {
         }
         for request in [
             "Lance le calendrier",
+            "Modifie ce fichier",
+            "Read this file",
+            "Quel est le titre de ce document ?",
+            "Summarize this document",
+            "reference.txt",
             "Lis C:/documents/reference.txt",
             "Read /tmp/reference.txt",
             "Lis rapport.pdf sur mon disque",
@@ -407,19 +414,31 @@ mod tests {
         )])))
         .unwrap();
         assert!(relevant("Lis le fichier C:/documents/reference.txt", &doc.documents).is_empty());
+        assert!(relevant("Lis reference.txt sur mon disque", &doc.documents).is_empty());
+        assert!(relevant("Modifie ce fichier", &doc.documents).is_empty());
+        assert!(context(&relevant("Quel est le titre de ce document ?", &doc.documents)).contains("FICHIER-JOINT-7329"));
     }
 
     #[test]
     fn private_document_is_rejected_before_decode_or_task_creation() {
         let document = json!([{"name":"private.pdf","type":"document","mime_type":"application/pdf","content_base64":"PRIVATE-9753-invalid"}]);
-        let error = parse_for_chat(Some(&document), true).unwrap_err();
+        let error = parse_for_chat(Some(&document), true, false).unwrap_err();
         assert_eq!(error.code, "chat_attachment_incognito_unavailable");
         assert!(!error.detail.contains("PRIVATE-9753"));
         assert_eq!(
-            parse_for_chat(Some(&document), false).unwrap_err().code,
+            parse_for_chat(Some(&document), false, false).unwrap_err().code,
             "invalid_chat_attachment"
         );
-        assert!(parse_for_chat(None, true).unwrap().documents.is_empty());
+        assert!(parse_for_chat(None, true, false).unwrap().documents.is_empty());
+    }
+
+    #[test]
+    fn conflicting_workflow_is_rejected_before_decode() {
+        let uploads = json!([{"name":"never-decode.txt","content_base64":"PRIVATE-SENTINEL-5991"}]);
+        let error = parse_for_chat(Some(&uploads), false, true).unwrap_err();
+        assert_eq!(error.code, "chat_attachment_mixed_sources");
+        assert!(!error.detail.contains("PRIVATE-SENTINEL-5991"));
+        assert!(parse_for_chat(Some(&json!([])), false, true).unwrap().documents.is_empty());
     }
 
     #[test]

@@ -502,7 +502,8 @@ mod tests {
             store.set_chat_documents(&format!("other-{i}"), parsed("AUTRE-DOC-7843")).await;
         }
         assert!(store.chat_documents_for("b", "Que dit ce document ?").await.is_empty());
-        assert!(crate::chat_attachments::requires_upload("Que dit ce document ?"));
+        assert!(!crate::chat_attachments::requires_upload("Que dit ce document ?"));
+        assert!(crate::chat_attachments::requires_upload("Que dit le document joint ?"));
         assert!(!crate::chat_attachments::requires_upload("Quel temps fait-il ?"));
     }
 
