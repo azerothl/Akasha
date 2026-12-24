@@ -20,7 +20,7 @@ pub struct MetricsEvent {
 }
 
 /// Aggregated metrics per provider::model (same shape as akasha_llm::ModelMetrics for API).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct ModelMetricsRow {
     pub total_requests: u64,
     pub successful_requests: u64,
@@ -84,6 +84,16 @@ impl MetricsStore {
 
     /// Aggregate events in the given time range. Key = "provider::model".
     pub fn aggregate(&self, from_ts: Option<DateTime<Utc>>, to_ts: Option<DateTime<Utc>>) -> anyhow::Result<HashMap<String, ModelMetricsRow>> {
+        self.aggregate_observing(from_ts, to_ts, |_, _, _, _| {})
+    }
+
+    /// Collect time buckets in the same pass as model totals.
+    pub fn aggregate_observing(
+        &self,
+        from_ts: Option<DateTime<Utc>>,
+        to_ts: Option<DateTime<Utc>>,
+        mut observe: impl FnMut(&str, DateTime<Utc>, bool, u64),
+    ) -> anyhow::Result<HashMap<String, ModelMetricsRow>> {
         let from_s = from_ts.map(|t| t.to_rfc3339()).unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
         let to_s = to_ts.map(|t| t.to_rfc3339()).unwrap_or_else(|| "9999-12-31T23:59:59Z".to_string());
         let mut stmt = self.conn.prepare(
@@ -113,6 +123,7 @@ impl MetricsStore {
         for row in rows {
             let (at, provider, model, success, latency_ms, tokens, cost_usd, fallback_triggered, fallback_success) = row?;
             let key = format!("{}::{}", provider, model);
+            observe(&key, at, success, tokens);
             let m = out.entry(key).or_default();
             m.total_requests += 1;
             if success {

@@ -245,6 +245,61 @@ if method == "GET" && path.starts_with("/api/router/metrics") {
         .nth(1)
         .and_then(|q| q.split('&').find(|p| p.starts_with("period=")))
         .and_then(|p| p.strip_prefix("period="));
+    if path.split('?').nth(1).is_some_and(|q| q.split('&').any(|v| v == "dashboard=1")) {
+        let now = chrono::Utc::now();
+        let days = match period {
+            Some("day") => Some(1),
+            Some("week") => Some(7),
+            Some("month") => Some(30),
+            Some("year") => Some(365),
+            _ => None,
+        };
+        let start = days.map(|d| now - chrono::Duration::days(d));
+        let step = match days {
+            Some(1) => 3600,
+            Some(7 | 30) => 86400,
+            _ => 86400 * 30,
+        };
+        // Rolling intervals ending at the current instant, newest first.
+        let mut by_model = std::collections::BTreeMap::<String, Vec<[u64; 3]>>::new();
+        let mut history = vec![[0u64; 3]; days.map_or(1, |d| ((d * 86400 + step - 1) / step) as usize)];
+        let result = akasha_store::MetricsStore::open(store_path).and_then(|store| {
+            store.aggregate_observing(start, Some(now), |key, at, success, tokens| {
+                let age = (now - at).num_milliseconds().saturating_sub(1).max(0);
+                let index = (age / (step * 1000)) as usize;
+                if index >= history.len() {
+                    history.resize(index + 1, [0; 3]);
+                }
+                let series = by_model.entry(key.to_owned()).or_default();
+                if index >= series.len() {
+                    series.resize(index + 1, [0; 3]);
+                }
+                for bucket in [&mut history[index], &mut series[index]] {
+                    bucket[0] += 1;
+                    if success {
+                        bucket[1] += 1;
+                        bucket[2] += tokens;
+                    }
+                }
+            })
+        });
+        return Some(match result {
+            Ok(models) => {
+                history.reverse();
+                for series in by_model.values_mut() {
+                    series.resize(history.len(), [0; 3]);
+                    series.reverse();
+                }
+                let body = serde_json::json!({
+                    "models": models, "history": history, "step": step,
+                    "history_by_model": by_model,
+                    "end": now.timestamp(), "start": start.map(|t| t.timestamp())
+                });
+                json_response("200 OK", &body.to_string())
+            }
+            Err(_) => json_response("500 Internal Server Error", r#"{"error":"metrics unavailable"}"#),
+        });
+    }
     let list: std::collections::HashMap<String, akasha_llm::ModelMetrics> =
         if let Some(period) = period {
             let (from_ts, to_ts) = match period {
