@@ -532,8 +532,12 @@ pre,
 }
 .update-banner-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.75rem;
+}
+.desktop-update-filename {
+  overflow-wrap: anywhere;
 }
 .update-banner-download-btn {
   padding: 0.35rem 0.75rem;
