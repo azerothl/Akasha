@@ -33,7 +33,7 @@ PORT="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); p
 cleanup() {
   if [[ -n "${SMOKE_EVIDENCE_DIR:-}" ]]; then
     mkdir -p "$SMOKE_EVIDENCE_DIR"
-    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-status.json" "$WORK/embedded-status-after.json" "$WORK/ui.log" "$WORK/ui.log.wm" "$WORK/xvfb.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
+    for evidence in "$LOG" "$WORK/task.json" "$WORK/doctor.log" "$WORK/embedded-hardware.json" "$WORK/embedded-status.json" "$WORK/embedded-status-after.json" "$WORK/ui.log" "$WORK/ui.log.wm" "$WORK/xvfb.log" "$WORK/ui-screenshot.png" "$WORK/ui-screen.txt" "$HOME/akasha/llm_router.yaml"; do
       [[ ! -f "$evidence" ]] || cp -- "$evidence" "$SMOKE_EVIDENCE_DIR/"
     done
   fi
@@ -85,7 +85,7 @@ chmod +x "$ROOT/akasha" "$ROOT/akasha-daemon" "$ROOT/akasha-tui"
 [[ -d "$ROOT/scripts" ]] && chmod +x "$ROOT/scripts/"*.sh 2>/dev/null || true
 
 export HOME="$FAKE_HOME"
-unset AKASHA_DATA_DIR || true
+unset AKASHA_DATA_DIR AKASHA_SPEC_DIR || true
 export AKASHA_PORT="$PORT"
 export AKASHA_LANG="en"
 export AKASHA_EMBEDDED_BACKEND="candle"
@@ -168,6 +168,13 @@ fi
 
 curl -sf "${BASE}/" | grep -q '"status":"ok"' || { log "::error::GET /"; exit 1; }
 curl -sf "${BASE}/api/status" | grep -q '"status":"ok"' || { log "::error::GET /api/status"; exit 1; }
+
+# Reach the calibration candidate loader before inference. A healthy daemon
+# can still expose zero candidates if its packaged profile is missing.
+curl -sf --max-time 10 "${BASE}/api/router/embedded/hardware" > "$WORK/embedded-hardware.json" \
+  && python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("static_candidates"), "no embedded calibration candidates"' < "$WORK/embedded-hardware.json" \
+  || { log "::error::Embedded calibration profiles did not load from the extracted archive"; exit 1; }
+log "embedded_calibration_profiles=passed"
 
 EMBED_STATUS=$(curl -sf "${BASE}/api/router/embedded-status")
 echo "$EMBED_STATUS" | tee "$WORK/embedded-status.json" | tee -a "$LOG"

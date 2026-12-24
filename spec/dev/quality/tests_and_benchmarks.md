@@ -116,7 +116,7 @@ cargo test -p akasha-llm -F embedded
 | `embedded_llm_default_constructs` / `compiled_backends_lists_features` | Façade + backends compilés selon features | `cargo test -p akasha-embedded-llm --lib` |
 | `backend_choice_parses_aliases` | `AKASHA_EMBEDDED_BACKEND=llama-cpp` | idem |
 | `tier_*` (`hardware.rs`) | Classification tier CPU/GPU | idem |
-| `profiles_json_parses` / `gpu_low_candidates_prefer_cpu_ngl` | Matrice `embedded_profiles.json` | idem (avec `spec/` présent) |
+| `profiles_json_parses_without_checkout` / `gpu_low_candidates_prefer_cpu_ngl` | Matrice `embedded_profiles.json` intégrée au binaire, sans dossier `spec/` externe | idem |
 | `embedded_llm_unload_clears_state` | Après `unload()`, `is_loaded()` false | idem |
 | Build llama-cpp (CI optionnel) | Compile `llama-cpp-sys` sans GGUF e2e | `cargo test -p akasha-embedded-llm --features llama-cpp,download` |
 
