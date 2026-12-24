@@ -136,27 +136,60 @@ fn available_bytes(_: &Path) -> std::io::Result<u64> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 
-async fn verify_existing(path: &Path, offer: &Offer) -> Result<bool, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum CachedArchive {
+    Missing,
+    Verified,
+    Invalid,
+}
+
+async fn inspect_cached_archive(path: &Path, offer: &Offer) -> Result<CachedArchive, String> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() && !has_redirect(&metadata) => {
-            if metadata.len() != offer.size {
-                return Err("The cached Desktop archive has the wrong size; remove it from the download folder before retrying".into());
-            }
+        Ok(metadata) if metadata.is_file() && !has_redirect(&metadata) && metadata.len() == offer.size => {
             let mut file = tokio::fs::File::open(path).await.map_err(describe)?;
             let mut buffer = vec![0_u8; 64 * 1024];
             let mut verifier = PackageVerifier::new(offer);
             loop {
                 let read = file.read(&mut buffer).await.map_err(describe)?;
-                if read == 0 { break; }
-                verifier.add(&buffer[..read])?;
+                if read == 0 {
+                    break;
+                }
+                if verifier.add(&buffer[..read]).is_err() {
+                    return Ok(CachedArchive::Invalid);
+                }
             }
-            verifier.finish()?;
-            Ok(true)
+            Ok(if verifier.finish().is_ok() { CachedArchive::Verified } else { CachedArchive::Invalid })
         }
-        Ok(_) => Err("The cached Desktop archive is not a regular file".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Ok(CachedArchive::Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CachedArchive::Missing),
         Err(error) => Err(describe(error)),
     }
+}
+
+async fn select_cache_slot(directory: &Path, offer: &Offer) -> Result<(PathBuf, String, bool), String> {
+    let identity = format!("v{}-{}", offer.version, &offer.digest[..12]);
+    let mut vacant = None;
+    for attempt in 0..16 {
+        let filename = if attempt == 0 {
+            format!("{identity}-{}", offer.package)
+        } else {
+            format!("{identity}-retry{attempt}-{}", offer.package)
+        };
+        let path = directory.join(&filename);
+        match inspect_cached_archive(&path, offer).await? {
+            CachedArchive::Verified => return Ok((path, filename, true)),
+            CachedArchive::Invalid => {}
+            CachedArchive::Missing if vacant.is_none() => vacant = Some((path, filename, false)),
+            CachedArchive::Missing => {}
+        }
+    }
+    // Never delete or overwrite a damaged cache entry. Try a fresh name even if all the
+    // normal retry slots are occupied; content is verified before it is exposed.
+    if let Some(slot) = vacant {
+        return Ok(slot);
+    }
+    let filename = format!("{identity}-{}-{}", uuid::Uuid::new_v4().simple(), offer.package);
+    Ok((directory.join(&filename), filename, false))
 }
 
 fn require_download_space(available: u64, required: u64) -> Result<(), String> {
@@ -172,9 +205,8 @@ pub async fn ensure_archive(
     progress: impl Fn(Progress),
 ) -> Result<Download, String> {
     let directory = verified_cache(root).await?;
-    let filename = format!("v{}-{}-{}", offer.version, &offer.digest[..12], offer.package);
-    let path = directory.join(&filename);
-    if !verify_existing(&path, offer).await? {
+    let (path, filename, verified) = select_cache_slot(&directory, offer).await?;
+    if !verified {
         let available = available_bytes(&directory).map_err(describe)?;
         require_download_space(available, offer.size)?;
         let response = client(true)?.get(&offer.archive_url).send().await
@@ -221,7 +253,7 @@ async fn stage_archive(
     match part.persist_noclobber(path) {
         Ok(()) => {}
         Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !verify_existing(path, offer).await? {
+            if inspect_cached_archive(path, offer).await? != CachedArchive::Verified {
                 return Err("The Desktop update cache changed during download".into());
             }
         }
@@ -327,14 +359,39 @@ mod tests {
         let response = synthetic_response(b"1\r\na\r\n2\r\nbc\r\n0\r\n\r\n").await;
         stage_archive(response, root.path(), &destination, &offer, |_| {}).await.unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
-        assert!(verify_existing(&destination, &offer).await.unwrap());
+        assert_eq!(inspect_cached_archive(&destination, &offer).await.unwrap(), CachedArchive::Verified);
 
         // An existing archive is revalidated; invalid cached data is never accepted or overwritten.
         std::fs::write(&destination, b"bad").unwrap();
-        assert!(verify_existing(&destination, &offer).await.is_err());
+        assert_eq!(inspect_cached_archive(&destination, &offer).await.unwrap(), CachedArchive::Invalid);
         let response = synthetic_response(b"3\r\nabc\r\n0\r\n\r\n").await;
         assert!(stage_archive(response, root.path(), &destination, &offer, |_| {}).await.is_err());
         assert_eq!(std::fs::read(&destination).unwrap(), b"bad");
     }
 
+
+    #[tokio::test]
+    async fn damaged_cache_uses_a_fresh_slot_without_deleting_old_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let offer = Offer {
+            version: "0.13.2".into(),
+            package: "archive.zip",
+            channel: "stable",
+            size: 3,
+            digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            release_url: String::new(),
+            archive_url: String::new(),
+        };
+        let (original, _, cached) = select_cache_slot(root.path(), &offer).await.unwrap();
+        assert!(!cached);
+        std::fs::write(&original, b"wrong").unwrap();
+        let (retry_path, retry_name, cached) = select_cache_slot(root.path(), &offer).await.unwrap();
+        assert!(!cached);
+        assert!(retry_name.contains("-retry1-"));
+        assert_ne!(original, retry_path);
+        let response = synthetic_response(b"3\r\nabc\r\n0\r\n\r\n").await;
+        stage_archive(response, root.path(), &retry_path, &offer, |_| {}).await.unwrap();
+        assert_eq!(std::fs::read(&original).unwrap(), b"wrong");
+        assert_eq!(select_cache_slot(root.path(), &offer).await.unwrap(), (retry_path, retry_name, true));
+    }
 }

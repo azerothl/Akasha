@@ -139,7 +139,8 @@ téléchargement explicite et l’ouverture du dossier restent disponibles.
   publiée. Le flux Desktop n’accepte pas le paramètre de miroir du moteur CLI.
 - Le téléchargement vérifie l’espace libre du volume du cache, la taille et la
   somme SHA-256 publiées sur GitHub. L’archive reste temporaire jusqu’à la fin des
-  contrôles ; une copie déjà en cache est revérifiée, jamais écrasée. En cas
+  contrôles ; une copie déjà en cache est revérifiée, jamais écrasée. Une copie
+  endommagée ne bloque pas un nouvel essai sous un autre nom dans le cache. En cas
   d’interruption le téléchargement peut être relancé ; il recommence du début.
   Aucun fichier d’installation, modèle ou profil utilisateur n’est modifié.
 - Ce parcours **ne lance pas l’installation**. L’utilisateur peut ouvrir le
