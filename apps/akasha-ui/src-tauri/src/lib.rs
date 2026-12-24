@@ -6,6 +6,9 @@ mod embedded_first_message;
 mod brain_review;
 mod create_image;
 mod create_image_core;
+mod desktop_update;
+mod desktop_update_core;
+mod desktop_update_transfer;
 
 const DAEMON_PORT: u16 = 3876;
 const TASK_POLL_INTERVAL_MS: u64 = 1500;
@@ -2952,6 +2955,8 @@ pub fn run() {
             get_update_status,
             install_runtime_update,
             get_app_version,
+            desktop_update::check_desktop_release,
+            desktop_update::download_desktop_update,
             open_url,
             install_code_studio_module,
             open_path,

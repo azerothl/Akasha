@@ -118,3 +118,40 @@ le passage du téléchargement à l’état prêt avec IPC et daemon simulés.
 Les installations Windows peuvent suspendre les téléchargements automatiques en
 définissant `AKASHA_AUTO_UPDATE=0` pour le daemon ; les commandes explicites
 `akasha update check` et `akasha update install` restent disponibles.
+
+## Archive complète de l’application Desktop
+
+L’application vérifie sa propre version au démarrage puis toutes les six heures
+tant qu’elle est ouverte. Cette vérification peut être désactivée dans
+**Paramètres → Système → Général** ; la vérification manuelle reste disponible.
+La bannière indique la version, le canal, la variante et la taille de l’archive.
+Le téléchargement automatique est séparé et désactivé par défaut ; le
+téléchargement explicite et l’ouverture du dossier restent disponibles.
+
+- Le catalogue public officiel est sur GitHub (`azerothl/Akasha_app`).
+  Une application stable ne sélectionne que les releases stables et une
+  préversion uniquement les préversions `vX.Y.Z-…` publiées. Les tags
+  d’infrastructure `updates-…`, les brouillons et les retours en arrière ne
+  produisent aucune offre.
+- Windows utilise le marqueur de l’installation correspondant au daemon actif ;
+  si la variante CPU/CUDA est inconnue, aucun paquet de substitution n’est
+  téléchargé. Linux et macOS choisissent une archive selon l’architecture
+  publiée. Le flux Desktop n’accepte pas le paramètre de miroir du moteur CLI.
+- Le téléchargement vérifie l’espace libre du volume du cache, la taille et la
+  somme SHA-256 publiées sur GitHub. L’archive reste temporaire jusqu’à la fin des
+  contrôles ; une copie déjà en cache est revérifiée, jamais écrasée. En cas
+  d’interruption le téléchargement peut être relancé ; il recommence du début.
+  Aucun fichier d’installation, modèle ou profil utilisateur n’est modifié.
+- Ce parcours **ne lance pas l’installation**. L’utilisateur peut ouvrir le
+  dossier de l’archive et consulter les instructions de la release. Le SHA-256
+  et le transport HTTPS ne remplacent pas une signature de code. L’étape
+  suivante est un installateur Desktop transactionnel testé avec défaillance
+  puis reprise, espace suffisant séparément pour chaque volume de staging et
+  de sauvegarde (y compris les volumes partagés), et contrôle du redémarrage
+  réel avec les données existantes sur chaque famille de systèmes. Le rollback
+  du moteur Windows décrit plus haut ne couvre pas l’interface MSI/NSIS.
+
+Les tests Rust du crate Tauri couvrent le filtrage des offres, les redirections,
+le contrôle de capacité et la publication d’un transfert via un serveur HTTP
+local temporaire. La configuration Playwright dédiée teste séparément la
+bannière Desktop, son opt-in et l’ancienne mise à jour du moteur (IPC simulé).

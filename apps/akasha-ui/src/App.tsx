@@ -2,6 +2,7 @@ import { RouterDashboard, useRouterFilters, type Timeline } from "./components/R
 import { useState, useEffect, useCallback, useRef, lazy, Suspense, useMemo, type CSSProperties, type MutableRefObject, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
 import { defaultExportBasename, exportChatPlainText, heuristicToolBatchSummary } from "./chatTranscriptExport";
 import { invoke } from "@tauri-apps/api/core";
+import { DesktopUpdateBanner, DesktopUpdateSettings, useDesktopUpdates } from "./components/DesktopUpdates";
 import { E2E_WEB, e2eDaemonGetJson, e2eDaemonHttpUrl } from "./e2eDaemon";
 import { taskTitle, taskStatus } from "./tasks/presentation";
 import { useHumanReply, type PendingQuestion } from "./tasks/useHumanReply";
@@ -2655,12 +2656,11 @@ function App() {
   const [pendingNotifOpen, setPendingNotifOpen] = useState(false);
   const pendingNotifRef = useRef<HTMLDivElement>(null);
   /** Update banner: when set, a new version is available. Null when dismissed or no update. */
+  const desktopUpdate = useDesktopUpdates(DAEMON_PORT, health?.ok === true);
   const [updateBannerInfo, setUpdateBannerInfo] = useState<{
     remote_version: string;
     current_version: string;
-    download_url: string;
-    release_notes_url?: string | null;
-    runtime_state?: string;
+    runtime_state: string;
     runtime_error?: string;
   } | null>(null);
   const [runtimeUpdateBusy, setRuntimeUpdateBusy] = useState(false);
@@ -2831,17 +2831,14 @@ function App() {
     setTipBannerDismissed(false);
   }, [locale]);
 
-  // Check for app update (daemon caches latest.json; compare with app version)
+  // The installed Windows runtime has a separate component updater.
   useEffect(() => {
     let cancelled = false;
     const check = async () => {
       try {
-        const [currentVersion, status] = await Promise.all([
-          invoke<string>("get_app_version"),
-          invoke<{ remote_version?: string; download_url?: string; error?: string | null; runtime_update?: { supported?: boolean; state?: string; remote_version?: string; installed_version?: string; error?: string; recovery_required?: boolean } }>("get_update_status", {
-            port: DAEMON_PORT,
-          }),
-        ]);
+        const status = await invoke<{ runtime_update?: { supported?: boolean; state?: string; remote_version?: string; installed_version?: string; error?: string; recovery_required?: boolean } }>("get_update_status", {
+          port: DAEMON_PORT,
+        });
         if (cancelled) return;
         const runtime = status?.runtime_update;
         if (runtime?.supported && runtime.remote_version && runtime.installed_version &&
@@ -2849,28 +2846,14 @@ function App() {
           if (runtime.state === "failed") setRuntimeUpdateBusy(false);
           if (dismissedUpdateVersion.current !== runtime.remote_version) {
             setUpdateBannerInfo({ remote_version: runtime.remote_version, current_version: runtime.installed_version,
-              download_url: "", runtime_state: runtime.state, runtime_error: runtime.error });
+              runtime_state: runtime.state ?? "checking", runtime_error: runtime.error });
           }
           return;
         }
-        if (runtime?.state === "installed" || runtime?.state === "up_to_date") {
-          setRuntimeUpdateBusy(false);
-          setUpdateBannerInfo(previous => previous?.runtime_state ? null : previous);
-        }
-        if (status?.error || !status?.remote_version) return;
-        const remote = (status.remote_version ?? "0.0.0").trim();
-        const current = (currentVersion ?? "0.0.0").trim();
-        if (versionGt(remote, current) && status.download_url) {
-          if (dismissedUpdateVersion.current === remote) return;
-          setUpdateBannerInfo({
-            remote_version: remote,
-            current_version: current,
-            download_url: status.download_url,
-            release_notes_url: (status as { release_notes_url?: string | null }).release_notes_url,
-          });
-        }
+        setRuntimeUpdateBusy(false);
+        setUpdateBannerInfo(null);
       } catch {
-        /* daemon may be down; skip banner */
+        /* daemon may be down; preserve the last runtime status while it restarts */
       }
     };
     void check();
@@ -6207,27 +6190,24 @@ function App() {
         projectGraphError={projectGraphError}
       />
       <a href="#main-content" className="skip-link">{locale === "en" ? "Skip to main content" : "Aller au contenu principal"}</a>
+      <DesktopUpdateBanner update={desktopUpdate} en={locale === "en"} />
       {updateBannerInfo && (
         <div className="update-banner" role="region" aria-label={t("update.banner_label")}>
           <div className="update-banner-inner">
             <p className="update-banner-text">
-              {t(updateBannerInfo.runtime_state ? "update.runtime_available" : "update.available")} <strong>{updateBannerInfo.remote_version}</strong> ({t("update.you_have")} {updateBannerInfo.current_version}). {t(updateBannerInfo.runtime_state ? `update.runtime_${updateBannerInfo.runtime_state}` : "update.banner_install")}
+              {t("update.runtime_available")} <strong>{updateBannerInfo.remote_version}</strong> ({t("update.you_have")} {updateBannerInfo.current_version}). {t(`update.runtime_${updateBannerInfo.runtime_state}`)}
             </p>
             <div className="update-banner-actions">
               <button
                 type="button"
                 className="update-banner-download-btn"
-                disabled={!!updateBannerInfo.runtime_state && (!["ready", "failed"].includes(updateBannerInfo.runtime_state) || runtimeUpdateBusy)}
+                disabled={!["ready", "failed"].includes(updateBannerInfo.runtime_state) || runtimeUpdateBusy}
                 onClick={async () => {
                   try {
-                    if (updateBannerInfo!.runtime_state) {
-                      if (!window.confirm(t("update.runtime_confirm"))) return;
-                      setRuntimeUpdateBusy(true);
-                      setRuntimeUpdateError("");
-                      await invoke("install_runtime_update", { confirmed: true, port: DAEMON_PORT });
-                      return;
-                    }
-                    await invoke("open_url", { url: updateBannerInfo!.download_url });
+                    if (!window.confirm(t("update.runtime_confirm"))) return;
+                    setRuntimeUpdateBusy(true);
+                    setRuntimeUpdateError("");
+                    await invoke("install_runtime_update", { confirmed: true, port: DAEMON_PORT });
                   } catch (e) {
                     setRuntimeUpdateBusy(false);
                     setRuntimeUpdateError(String(e));
@@ -6235,7 +6215,7 @@ function App() {
                   }
                 }}
               >
-                {t(updateBannerInfo.runtime_state ? "update.runtime_install" : "update.download")}
+                {t("update.runtime_install")}
               </button>
               <button
                 type="button"
@@ -6246,14 +6226,6 @@ function App() {
               </button>
             </div>
             {(runtimeUpdateError || updateBannerInfo.runtime_error) && <p role="alert">{runtimeUpdateError || updateBannerInfo.runtime_error}</p>}
-            {!updateBannerInfo.runtime_state && <details className="update-banner-steps">
-              <summary>{t("update.steps_title")}</summary>
-              <ol>
-                <li>{t("update.step1")}</li>
-                <li>{t("update.step2")}</li>
-                <li>{t("update.step3")}</li>
-              </ol>
-            </details>}
           </div>
         </div>
       )}
@@ -10579,6 +10551,7 @@ function App() {
 
                 {systemSubTab === "general" && (
                   <>
+                    <DesktopUpdateSettings update={desktopUpdate} en={locale === "en"} />
                     <dl className="settings-list">
                       <dt>{t("settings.daemon_port")}</dt>
                       <dd><code>{DAEMON_PORT}</code> ({t("settings.daemon_default")})</dd>
