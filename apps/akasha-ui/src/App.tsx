@@ -706,6 +706,7 @@ type ChatMessageRow = {
   taskId?: string;
   mapVisual?: ChatMapVisual;
   usage?: ModelUsageStats;
+  pendingAttachmentSend?: number;
 };
 
 type ChatHistory = { session_id?: string; turns?: Array<{ role: string; content: string }> };
@@ -2627,6 +2628,9 @@ function App() {
   const [cannotDoDraft, setCannotDoDraft] = useState("");
   /** Attachments for the next message: images (vision) and documents (text appended to message). */
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; typ: "image" | "document"; content_base64: string; mime_type: string }>>([]);
+  const attachmentEpoch = useRef(0);
+  const [attachmentReads, setAttachmentReads] = useState(0);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   // IPC reads cannot be aborted; only the latest requested history may populate the chat.
   const historyVersion = useRef(0);
   // History turns have no stable IDs. Keep the draft editable, but do not
@@ -3159,6 +3163,10 @@ function App() {
     resetView();
     setChatResearchContext(null);
     setChatNoteContext(null);
+    attachmentEpoch.current++;
+    setAttachments([]);
+    setAttachmentReads(0);
+    setAttachmentError(null);
     setOneShotConsents([]);
     movePendingModels(null);
     setNotePickerOpen(false);
@@ -5785,37 +5793,57 @@ function App() {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
-        const dataUrl = reader.result as string;
-        const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-        if (match) {
-          resolve({ content_base64: match[2], mime_type: match[1] });
-        } else {
-          reject(new Error("Invalid data URL"));
-        }
+        const data = typeof reader.result === "string" ? reader.result.split(";base64,", 2)[1] : "";
+        if (data) resolve({ content_base64: data, mime_type: file.type || "application/octet-stream" });
+        else reject(new Error("Empty or invalid data URL"));
       };
-      reader.onerror = () => reject(reader.error);
+      reader.onerror = () => reject(new Error("File could not be read"));
+      reader.onabort = () => reject(new Error("File read was cancelled"));
       reader.readAsDataURL(file);
     });
   };
 
   const onAttachFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files?.length) return;
-    const imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      try {
-        const { content_base64, mime_type } = await readFileAsBase64(file);
-        const typ = imageMimes.includes(mime_type) ? "image" : "document";
-        setAttachments((prev) => [
-          ...prev,
-          { id: `${Date.now()}-${i}-${file.name}`, name: file.name, typ, content_base64, mime_type },
-        ]);
-      } catch (err) {
-        console.error("Failed to read file", file.name, err);
+    const input = e.currentTarget;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (!files.length) return;
+    const epoch = attachmentEpoch.current;
+    setAttachmentError(null);
+    setAttachmentReads((count) => count + 1);
+    const additions: typeof attachments = [];
+    const errors: string[] = [];
+    try {
+      for (const file of files) {
+        const ext = file.name.split(".").pop()?.toLowerCase();
+        const allowed = file.type.startsWith("image/") || file.type.startsWith("text/") ||
+          file.type === "application/pdf" || ["txt", "md", "pdf", "csv"].includes(ext ?? "");
+        const details = file.size === 0
+          ? (locale === "en" ? "File is empty." : "Fichier vide.")
+          : file.size > 24 * 1024 * 1024
+            ? (locale === "en" ? "File exceeds 24 MiB." : "Fichier trop volumineux (24 Mio maximum).")
+            : !allowed
+              ? (locale === "en" ? "Unsupported attachment format." : "Format de pièce jointe non pris en charge.")
+              : null;
+        if (details) {
+          errors.push(`${file.name}: ${details}`);
+          continue;
+        }
+        try {
+          const { content_base64, mime_type } = await readFileAsBase64(file);
+          if (epoch !== attachmentEpoch.current) return;
+          additions.push({ id: crypto.randomUUID(), name: file.name,
+            typ: mime_type.startsWith("image/") ? "image" : "document", content_base64, mime_type });
+        } catch {
+          errors.push(`${file.name}: ${locale === "en" ? "File could not be read." : "Impossible de lire le fichier."}`);
+        }
       }
+      if (epoch !== attachmentEpoch.current) return;
+      setAttachments((prev) => [...prev, ...additions]);
+      setAttachmentError(errors.join("\n") || null);
+    } finally {
+      if (epoch === attachmentEpoch.current) setAttachmentReads((count) => count - 1);
     }
-    e.target.value = "";
   };
 
   const handlePathClick = useCallback((path: string, openFolder?: boolean) => {
@@ -5914,7 +5942,7 @@ function App() {
   const handleSend = async (overrideMessage?: string, playReply?: (reply: string) => void, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
     const content = overrideMessage ?? message;
     const hasContent = content.trim() || attachments.length > 0;
-    if (!hasContent || loading || historyLoading) return;
+    if (!hasContent || loading || historyLoading || attachmentReads > 0) return;
 
     studio.setView("discussion");
     const versionAtSend = ++historyVersion.current;
@@ -5937,7 +5965,7 @@ function App() {
     if (noteCtx) setChatNoteContext(null);
     setMessages((prev) => {
       const cleaned = prev.filter((m) => !(m.role === "assistant" && m.streaming));
-      return [...cleaned, { role: "user", text: userMessage }];
+      return [...cleaned, { role: "user", text: userMessage, pendingAttachmentSend: attachments.length ? versionAtSend : undefined }];
     });
     if (sessionId) {
       setChatThreads((prev) =>
@@ -5980,14 +6008,15 @@ function App() {
     const attachmentsPayload = attachments.length > 0
       ? attachments.map((a) => ({ type: a.typ, name: a.name, content_base64: a.content_base64, mime_type: a.mime_type }))
       : undefined;
+    const sentAttachmentIds = new Set(attachments.map((attachment) => attachment.id));
     const taskConsents = remoteConsents;
     setOneShotConsents([]);
-    setAttachments([]);
+    setAttachmentError(null);
     setLoading(true);
+    // An explicit thread selection after /newsession takes precedence.
+    const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
+    pendingNewSessionAfterSlashRef.current = false;
     try {
-      // An explicit thread selection after /newsession takes precedence.
-      const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
-      pendingNewSessionAfterSlashRef.current = false;
       const sessionAtSend = sessionId;
       const deliveryMode = deliveryOverride ?? chatDeliveryMode;
       const steerTarget =
@@ -6013,6 +6042,7 @@ function App() {
       // Changing conversations before IPC acknowledges must not switch us back
       // or display a reply in the wrong thread. Tracking still uses the original ID.
       const current = versionAtSend === historyVersion.current;
+      if (current) setAttachments(prev => prev.filter(attachment => !sentAttachmentIds.has(attachment.id)));
       if (current && ack?.queued) {
         setMessages((prev) => [
           ...prev,
@@ -6110,7 +6140,16 @@ function App() {
         notify({ level: "error", source: "chat", title: locale === "en" ? "Message failed in another conversation" : "Échec de l’envoi dans une autre discussion" });
         return;
       }
-      setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+      if (attachmentsPayload) {
+        if (useNewSession) pendingNewSessionAfterSlashRef.current = true;
+        // The daemon may reject the entire upload. Keep the files removable
+        // and restore only the original draft, without replacing newer text.
+        if (overrideMessage === undefined) setMessage(prev => prev || content);
+        setMessages(prev => prev.filter(row => row.pendingAttachmentSend !== versionAtSend));
+        setAttachmentError(String(err));
+      } else {
+        setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+      }
     }
     if (versionAtSend === historyVersion.current) chatInputRef.current?.focus();
   };
@@ -7446,6 +7485,11 @@ function App() {
                 )}
               </div>
             ) : null}
+            {attachmentError && (
+              <div role="alert" className="chat-attachment-error" style={{ whiteSpace: "pre-line" }}>
+                {attachmentError}
+              </div>
+            )}
             {attachments.length > 0 && (
               <div className="chat-attachments">
                 {attachments.map((a) => (
@@ -7690,7 +7734,7 @@ function App() {
                       type="button"
                       className="input-group-btn btn-primary"
                       onClick={() => handleSend()}
-                      disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
+                      disabled={loading || historyLoading || attachmentReads > 0 || (!message.trim() && attachments.length === 0)}
                       aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
                       title={en ? "Send message" : "Envoyer le message"}
                     >

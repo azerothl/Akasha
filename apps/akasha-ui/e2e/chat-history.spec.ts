@@ -26,7 +26,7 @@ test.beforeEach(async ({ page }) => {
         close() { window.removeEventListener("test-token", this.progress); }
       },
       __TAURI_INTERNALS__: {
-        invoke: async (command: string, args: { sessionId: string; newSession?: boolean }) => {
+        invoke: async (command: string, args: { sessionId: string; newSession?: boolean; attachments?: unknown[] }) => {
           if (command === "check_health") return { ok: true, port: 3876 };
           if (command === "get_memory_short_term") {
             if (args.sessionId === "two" || sessionStorage.getItem("test-hold-history") === args.sessionId) {
@@ -50,6 +50,10 @@ test.beforeEach(async ({ page }) => {
           if (command === "send_message_ack") {
             const sent = JSON.parse(sessionStorage.getItem("test-sent") ?? "[]");
             sessionStorage.setItem("test-sent", JSON.stringify([...sent, args.newSession ? "new" : args.sessionId]));
+            sessionStorage.setItem("test-last-attachment-payload", JSON.stringify(args.attachments ?? []));
+            if (sessionStorage.getItem("test-reject-attachment") && args.attachments?.length) {
+              throw "scan.pdf: Ce PDF ne contient pas de texte lisible.";
+            }
             if (sessionStorage.getItem("test-hold-ack")) await new Promise(resolve =>
               window.addEventListener("release-ack", resolve, { once: true }));
             const message = sessionStorage.getItem("test-approval")
@@ -466,4 +470,66 @@ test("Fusion keeps Markdown headings intact and follows only the selected sessio
   await page.locator(".fusion-doc-tab").click();
   await expect(page.locator(".fusion-document")).toContainText("Entretien");
   await expect(mission).toBeHidden();
+});
+
+test("uploads send file bytes and a rejected upload preserves a retryable draft", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  const composer = page.locator("#chat-input");
+  const send = page.getByRole("button", { name: "Envoyer le message" });
+  await page.evaluate(() => sessionStorage.setItem("test-reject-attachment", "1"));
+  await file.setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") });
+  await composer.fill("Donne la référence exacte du document joint.");
+  await send.click();
+  await expect(page.getByRole("alert").filter({ hasText: "pas de texte lisible" })).toBeVisible();
+  await expect(composer).toHaveValue("Donne la référence exacte du document joint.");
+  await expect(page.locator(".message").filter({ hasText: "Donne la référence exacte" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Retirer scan.pdf" }).click();
+  const sentinel = "Référence de contrôle : NEIGE-TXT-1829.";
+  await page.evaluate(() => sessionStorage.removeItem("test-reject-attachment"));
+  await file.evaluate((el, text) => {
+    // setInputFiles('*.txt') infers text/plain in Chromium, even with an empty
+    // fixture MIME. Supply an actual untyped File to exercise the fallback.
+    const data = new DataTransfer();
+    data.items.add(new File([text], "preuve.txt"));
+    (el as HTMLInputElement).files = data.files;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }, sentinel);
+  await send.click();
+  await expect(page.locator(".message").last()).toContainText("Accepted");
+  const payload = await page.evaluate(() => JSON.parse(sessionStorage.getItem("test-last-attachment-payload")!));
+  expect(payload).toEqual([{ name: "preuve.txt", type: "document",
+    mime_type: "application/octet-stream", content_base64: Buffer.from(sentinel).toString("base64") }]);
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+});
+
+test("pending and late file reads cannot cross chat threads", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  const picker = page.locator(".chat-thread-picker");
+  const selected = { name: "private.txt", mimeType: "text/plain", buffer: Buffer.from("AMBRE-9012") };
+  await file.setInputFiles(selected);
+  await expect(page.locator(".chat-attachment-chip")).toContainText("private.txt");
+  await page.evaluate(() => {
+    const original = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (blob) {
+      window.addEventListener("release-file", () => original.call(this, blob), { once: true });
+    };
+  });
+  await file.setInputFiles({ ...selected, name: "late.txt" });
+  await picker.selectOption("three");
+  await expect(page.locator(".message strong").last()).toHaveText("three-39");
+  await page.evaluate(() => window.dispatchEvent(new Event("release-file")));
+  const input = page.locator("#chat-input");
+  await input.fill("Message sans pièce jointe");
+  await page.getByRole("button", { name: "Envoyer le message" }).click();
+  await expect(page.locator(".message").last()).toContainText("Accepted");
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("test-last-attachment-payload"))).toBe("[]");
+});
+
+test("unsupported local inputs report an error without uploading bytes", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  await file.setInputFiles({ name: "document.docx", mimeType: "application/octet-stream", buffer: Buffer.from("not uploaded") });
+  await expect(page.getByRole("alert").filter({ hasText: "Format de pièce jointe non pris en charge" })).toBeVisible();
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("test-sent"))).toBeNull();
 });

@@ -220,6 +220,12 @@ use std::path::Path;
 use std::sync::Arc;
 use uuid::Uuid;
 
+fn chat_attachment_error(error: crate::chat_attachments::AttachmentError) -> String {
+    let status = if error.code == "attachment_too_large" { "413 Content Too Large" } else { "400 Bad Request" };
+    json_response(status, &serde_json::json!({ "error": error.code, "detail": error.detail }).to_string())
+}
+
+
 pub struct RouteCtx<'a> {
     pub store_path: &'a Path,
     pub data_dir: &'a Path,
@@ -2163,7 +2169,7 @@ if method == "GET" && path.starts_with("/api/timeline") {
 }
 
 if method == "POST" && path == "/api/message" {
-    let body_json = body
+    let mut body_json = body
         .as_deref()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
     let mut message = body_json
@@ -2174,87 +2180,23 @@ if method == "POST" && path == "/api/message" {
         .and_then(|v| v.get("display_message").and_then(|v| v.as_str()))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&message).to_string();
-    // Parse attachments: images -> data URLs for vision; documents -> append extracted text to message.
-    let image_data_urls: Option<Vec<String>> = {
-        let arr = body_json
-            .as_ref()
-            .and_then(|v| v.get("attachments").and_then(|a| a.as_array()));
-        let mut urls = Vec::new();
-        let mut doc_texts = Vec::new();
-        if let Some(arr) = arr {
-            for att in arr {
-                let typ = att.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                let content_base64 = att
-                    .get("content_base64")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
-                let mime = att
-                    .get("mime_type")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("image/png");
-                let name = att.get("name").and_then(|n| n.as_str()).unwrap_or("file");
-                if content_base64.is_empty() {
-                    continue;
-                }
-                if typ == "image" || mime.starts_with("image/") {
-                    let data_url = format!("data:{};base64,{}", mime, content_base64);
-                    urls.push(data_url);
-                } else if typ == "document"
-                    || mime.starts_with("text/")
-                    || mime == "application/pdf"
-                {
-                    if let Ok(decoded) = base64::Engine::decode(
-                        &base64::engine::general_purpose::STANDARD,
-                        content_base64,
-                    ) {
-                        if mime == "application/pdf" {
-                            match crate::pdf_extract_safe::extract_text_from_mem(&decoded) {
-                                Ok(text) => {
-                                    doc_texts.push(format!(
-                                        "[Document « {} »]\n{}",
-                                        name,
-                                        text.trim()
-                                    ));
-                                }
-                                Err(failure) => {
-                                    doc_texts.push(format!(
-                                        "[Document « {} »]\n{}",
-                                        name,
-                                        crate::pdf_extract_safe::pdf_extract_bracketed_user_message(
-                                            failure
-                                        )
-                                    ));
-                                }
-                            }
-                        } else if let Ok(t) = String::from_utf8(decoded) {
-                            if !t.trim().is_empty() {
-                                doc_texts.push(format!("[Document « {} »]\n{}", name, t.trim()));
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-                }
-            }
+    let uploads = body_json.as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|body| body.remove("attachments"));
+    let attachments = if let Some(uploads) = uploads {
+        match tokio::task::spawn_blocking(move || crate::chat_attachments::parse(Some(&uploads))).await {
+            Ok(Ok(attachments)) => attachments,
+            Ok(Err(error)) => return Some(chat_attachment_error(error)),
+            Err(_) => return Some(json_response("500 Internal Server Error", r#"{"error":"handle_failed"}"#)),
         }
-        if !doc_texts.is_empty() {
-            let user_msg = message.trim_end();
-            let user_msg = if user_msg.is_empty() {
-                "(Pièce(s) jointe(s))"
-            } else {
-                user_msg
-            };
-            message = crate::api_llm_loop::chat_context::with_documents(user_msg, &doc_texts.join("\n\n"));
-        } else if message.trim().is_empty() && !urls.is_empty() {
-            // Pièces jointes images uniquement : éviter message vide pour la tâche.
-            message = "(Pièce(s) jointe(s))".to_string();
-        }
-        if urls.is_empty() {
-            None
-        } else {
-            Some(urls)
-        }
+    } else {
+        crate::chat_attachments::ChatAttachments::default()
     };
+    let crate::chat_attachments::ChatAttachments { images, documents } = attachments;
+    let image_data_urls = (!images.is_empty()).then_some(images);
+    if message.trim().is_empty() && (!documents.is_empty() || image_data_urls.is_some()) {
+        message = "(Pièce(s) jointe(s))".to_owned();
+    }
     // Session: "new_session" => new UUID; else provided non-empty session_id; else day-YYYY-MM-DD (short-term = current day, survives UI restart).
     let mut session_id = {
         let new_session = body_json
@@ -2475,6 +2417,40 @@ if method == "POST" && path == "/api/message" {
             }));
         }
         session_id = fork_session_id;
+    }
+    if queued_delivery && (!documents.is_empty() || image_data_urls.is_some()) {
+        return Some(chat_attachment_error(crate::chat_attachments::AttachmentError::immediate_only()));
+    }
+    let keep_upload = !incognito && !queued_delivery && studio_project_id.is_none()
+        && !body_json.as_ref().is_some_and(|body| {
+            body.get("document_ids").is_some() || body.get("organization_note").is_some()
+        });
+    let attachment_source = if !documents.is_empty() {
+        Some(crate::chat_attachments::context(&documents))
+    } else if keep_upload && image_data_urls.is_none() {
+        let matching = match short_term.as_ref() {
+            Some(store) => store.chat_documents_for(&session_id, &display_request).await,
+            None => Vec::new(),
+        };
+        if !matching.is_empty() {
+            Some(crate::chat_attachments::context(&matching))
+        } else if crate::chat_attachments::references_upload(&display_request)
+            && crate::api_llm_loop::chat_context::split_input(&message, true).source.is_none()
+        {
+            return Some(chat_attachment_error(crate::chat_attachments::AttachmentError::missing()));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(ref source) = attachment_source {
+        // Preserve the existing upload safety check, including recalled content.
+        let framed = crate::api_llm_loop::chat_context::with_documents(message.trim_end(), source);
+        if let Err(e) = akasha_core::check_prompt_injection(&framed) {
+            let body = serde_json::json!({ "error": "prompt_injection_rejected", "detail": e.to_string() });
+            return Some(json_response("400 Bad Request", &body.to_string()));
+        }
     }
     // Resolve queue delivery before Kanban registration. Steering continues the active
     // ticket; an explicit follow-up is separate work and receives its own ticket.
@@ -2971,6 +2947,11 @@ if method == "POST" && path == "/api/message" {
             }
         }
     }
+    if let Some(source) = attachment_source {
+        // Keep the composer header outside the framed request: user_text
+        // unwraps that header before chat_context separates the source.
+        message_for_llm = crate::api_llm_loop::chat_context::with_documents(&message_for_llm, &source);
+    }
     // Composer modes (Ask / Architect / Code) apply to normal chat as well as Code Studio.
     if let Some(ref mode) = composer_mode {
         let prefix = crate::agent_profiles::AgentProfilesStore::new(data_dir)
@@ -3049,6 +3030,11 @@ if method == "POST" && path == "/api/message" {
     if envelope.document_request.is_some() || envelope.organization_request.is_some() {envelope.studio_forced_agent=Some("ask".into());}
     match crate::gateway::handle_envelope(main_agent, store_path, envelope).await {
         Ok(task_id) => {
+            if keep_upload && !documents.is_empty() {
+                if let Some(store) = short_term.as_ref() {
+                    store.set_chat_documents(&session_id, documents).await;
+                }
+            }
             if let (Some(root), Some(ticket_id)) = (studio_disk_root.as_ref(), studio_ticket_id.as_ref()) {
                 let _ = crate::api_studio::studio_attach_task_to_ticket(
                     root,

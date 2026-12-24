@@ -1,7 +1,7 @@
 //! Memory model (spec 06): short-term (session), persisted per session when persistence_dir is set; compaction when over context, optional long-term.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use tokio::sync::RwLock;
 
@@ -101,6 +101,8 @@ pub const MAX_COMPACTIONS_PER_SESSION: u32 = 5;
 pub struct ShortTermStore {
     /// session_id -> list of turns (oldest first)
     sessions: RwLock<HashMap<String, Vec<ConversationTurn>>>,
+    // Process-local only, separate from transcript, memory indexing and session forks.
+    chat_documents: RwLock<VecDeque<(String, Vec<crate::chat_attachments::ChatDocument>)>>,
     /// session_id -> number of compactions already done this session (ceiling to avoid infinite compaction loops).
     compaction_count: RwLock<HashMap<String, u32>>,
     pub max_turns_per_session: usize,
@@ -114,6 +116,7 @@ impl ShortTermStore {
     pub fn new(max_turns_per_session: usize, compaction_trigger_ratio: f64) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            chat_documents: RwLock::new(VecDeque::new()),
             compaction_count: RwLock::new(HashMap::new()),
             max_turns_per_session,
             compaction_trigger_ratio,
@@ -129,10 +132,31 @@ impl ShortTermStore {
     ) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            chat_documents: RwLock::new(VecDeque::new()),
             compaction_count: RwLock::new(HashMap::new()),
             max_turns_per_session,
             compaction_trigger_ratio,
             persistence_dir,
+        }
+    }
+
+    pub(crate) async fn chat_documents_for(
+        &self, session_id: &str, request: &str,
+    ) -> Vec<crate::chat_attachments::ChatDocument> {
+        self.chat_documents.read().await.iter().find(|(id, _)| id == session_id)
+            .map(|(_, documents)| crate::chat_attachments::relevant(request, documents))
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn set_chat_documents(
+        &self, session_id: &str, documents: Vec<crate::chat_attachments::ChatDocument>,
+    ) {
+        if !is_safe_session_id(session_id) { return }
+        let mut entries = self.chat_documents.write().await;
+        entries.retain(|(id, _)| id != session_id);
+        entries.push_back((session_id.to_owned(), documents));
+        if entries.len() > crate::chat_attachments::MAX_CACHED_SESSIONS {
+            entries.pop_front();
         }
     }
 
@@ -430,6 +454,7 @@ impl ShortTermStore {
             let mut g = self.sessions.write().await;
             g.remove(session_id);
         }
+        self.chat_documents.write().await.retain(|(id, _)| id != session_id);
         {
             let mut g = self.compaction_count.write().await;
             g.remove(session_id);
@@ -448,6 +473,31 @@ mod tests {
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
         ConversationTurn { role: role.into(), content: content.into() }
+    }
+
+    #[tokio::test]
+    async fn chat_upload_cache_is_per_session_and_not_transcript_or_disk() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShortTermStore::with_persistence(10, 0.8, Some(dir.path().into()));
+        let parsed = |sentinel| crate::chat_attachments::parse(Some(&serde_json::json!([{
+            "name": "reference.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(sentinel),
+        }]))).unwrap().documents;
+        store.set_chat_documents("a", parsed("AMBRE-5728")).await;
+        store.set_chat_documents("b", parsed("CITRINE-3924")).await;
+        store.append("a", "user", "Lis le document joint.".into()).await;
+        let a = crate::chat_attachments::context(&store.chat_documents_for("a", "Quel est le code du document joint ?").await);
+        assert!(a.contains("AMBRE-5728"));
+        assert!(!a.contains("CITRINE-3924"));
+        assert!(store.chat_documents_for("new-thread", "Quel est le code du document joint ?").await.is_empty());
+        assert!(!std::fs::read_to_string(dir.path().join("a.json")).unwrap().contains("AMBRE-5728"));
+        assert!(ShortTermStore::with_persistence(10, 0.8, Some(dir.path().into()))
+            .chat_documents_for("a", "Quel est le code du document joint ?").await.is_empty());
+        assert!(store.delete_session("a").await);
+        assert!(store.chat_documents_for("a", "Quel est le code du document joint ?").await.is_empty());
+        assert!(!store.chat_documents_for("b", "Quel est le code du document joint ?").await.is_empty());
     }
 
     #[test]
