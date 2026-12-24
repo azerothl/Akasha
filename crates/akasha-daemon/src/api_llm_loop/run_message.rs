@@ -2520,6 +2520,9 @@ pub(crate) async fn run_message_via_llm(
             None => { abort_recovery!("Impossible de rattacher le budget au ticket Kanban"); }
         }
     } else { None };
+    let correction_turn = kanban_budget.is_some() && assigned_agent == "studio_fullstack"
+        && linked_ticket.and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
+            .is_some_and(|t| t.review_outcome.as_deref() == Some("changes_requested"));
     let scheduled_review = linked_ticket
         .filter(|_|code_studio_disk_task && assigned_agent=="studio_reviewer")
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
@@ -2537,6 +2540,11 @@ pub(crate) async fn run_message_via_llm(
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root, id))
         .filter(|t| crate::api_studio::functional::local_product(t))
         .map(|t| super::studio_turn::Review::for_ticket(&t.description));
+    // Bound the untrusted file list. All reads still use the ordinary workspace tool.
+    let reported_files = scheduled_review.as_deref()
+        .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
+        .map(|t| super::studio_turn::phase::source_paths(t.evidence.files))
+        .unwrap_or_default();
     let phase_ticket = scheduled_review.as_deref()
         .filter(|_| local_review.is_none() && kanban_budget.is_some()
             // A restored scheduler review may only have a display label. Its
@@ -2544,7 +2552,7 @@ pub(crate) async fn run_message_via_llm(
             && (restored_ticket.is_some() || clean_message.contains("[Revue automatique Code Studio]")))
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
         .map(|t| serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
-            "criteria":t.acceptance_criteria,"author_report":t.evidence.summary}).to_string());
+            "criteria":t.acceptance_criteria,"author_report":t.evidence.verification_report.or(t.evidence.summary).map(|s|s.chars().take(640).collect::<String>()),"reported_sources":reported_files}).to_string());
     let server_ticket = phase_ticket.as_ref().and(scheduled_review.as_deref())
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
         .is_some_and(|t| t.creation_key.as_deref()==Some("bootstrap:node-sqlite"));
@@ -3206,6 +3214,12 @@ pub(crate) async fn run_message_via_llm(
                         crate::studio_capabilities::select_native_names(names,
                             run_outcome.checks.iter().rev().find(|check|check["kind"]=="native_catalogue_discovery").and_then(|check|check["tool"].as_str()))
                     };
+                    if correction_turn && !literal_only && scope_unchanged {
+                        let discovered = run_outcome.checks.iter().rev()
+                            .find(|c| c["kind"] == "native_catalogue_discovery")
+                            .and_then(|c| c["tool"].as_str());
+                        super::studio_turn::phase::focus_correction(&mut names, discovered);
+                    }
                     if entry_read && names.iter().any(|n| n == "read_file") {
                         names.retain(|n| n == "read_file");
                     } else if initial_write && names.iter().any(|n| n == "write_code") {
@@ -3348,8 +3362,15 @@ pub(crate) async fn run_message_via_llm(
             let phase_manifest = phase_context.is_some() && phase_foundation.is_some() && !scheduled_review_reads.contains("package.json")
                 && turn_tool_names.as_ref().is_some_and(|tools|tools.iter().any(|t|t=="read_file"))
                 && round < max_tool_rounds;
+            let evidence_read = if phase_context.is_some() && !server_review && phase_foundation.is_none()
+                && literal_file_task.is_none() && reconciliation.is_none() && file_json_task.is_none()
+                && tools_executor_snapshot.is_some() && round + 2 < max_tool_rounds
+                && turn_tool_names.as_ref().is_some_and(|tools|tools.iter().any(|t|t=="read_file")) {
+                reported_files.iter().take(5).map(String::as_str)
+                    .find(|path| !scheduled_review_reads.contains(*path))
+            } else { None };
             if let Some(ticket) = phase_context {
-                let prompt = if phase_manifest || server_read {
+                let prompt = if phase_manifest || server_read || evidence_read.is_some() {
                     Some(String::new())
                 } else if let Some((revision,id)) = phase_foundation.as_deref().zip(scheduled_review.as_deref()) {
                     if !foundation_checked {
@@ -3687,7 +3708,7 @@ pub(crate) async fn run_message_via_llm(
             let automatic_read = recovery_call.is_some();
             // Known review inputs need no model round to discover. Dispatch them
             // through the normal permission, execution and observation path.
-            let review_read = local_review.as_ref().and_then(|r| r.next()).filter(|path| {
+            let review_read = local_review.as_ref().and_then(|r| r.next()).or(evidence_read).filter(|path| {
                 scope_unchanged && literal_file_call.is_none() && recovery_call.is_none()
                     && round < max_tool_rounds && tools_executor_snapshot.is_some()
                     && turn_tool_names.as_ref().is_some_and(|tools| tools.iter().any(|t| t == "read_file"))
@@ -3803,11 +3824,14 @@ pub(crate) async fn run_message_via_llm(
                 }
                 request.max_tokens = Some(request.max_tokens.unwrap_or(allowance).min(allowance));
             }
-            let estimated_request_tokens=serde_json::to_vec(&request).map(|bytes|bytes.len() as u64).unwrap_or(request.prompt.len() as u64);
+            // Use the same byte-to-token estimate for reservation and fallback
+            // settlement. Provider receipts remain authoritative.
+            let estimated_request_tokens = crate::studio_ticket_budget::estimate(
+                serde_json::to_vec(&request).map_or(request.prompt.len(), |bytes| bytes.len()));
             let ticket_limit = crate::studio_execution::default_goal_tokens();
             let reservation = if let Some(budget) = &kanban_budget {
                 let output = request.max_tokens.unwrap_or(completion_max_tokens).min(completion_max_tokens);
-                match budget.reserve(&store_path,ticket_limit,estimated_request_tokens.div_ceil(3),output) {
+                match budget.reserve(&store_path,ticket_limit,estimated_request_tokens,output) {
                     Ok(Some(r)) => {
                         request.max_tokens=Some(r.output);
                         Some(r)
@@ -3971,7 +3995,7 @@ pub(crate) async fn run_message_via_llm(
                                 }
                             }
                             if let Some(goal)=goal_tracker.as_mut(){
-                                goal.state.tokens_used=goal.state.tokens_used.saturating_add(reserved_output as u64).saturating_add(estimated_request_tokens.div_ceil(3));
+                                goal.state.tokens_used=goal.state.tokens_used.saturating_add(reserved_output as u64).saturating_add(estimated_request_tokens);
                                 if let Err(error)=goal.save(&store_path,task_id,"active","Répétition détectée. Sortie abandonnée avant écriture."){
                                     run_outcome.termination=TerminationReason::ContextUnavailable;
                                     reply_text=error;
@@ -4080,7 +4104,7 @@ pub(crate) async fn run_message_via_llm(
                         if let (Some(budget),Some(r))=(&kanban_budget,reservation) {
                             let (input,total)=resp.usage.as_ref().filter(|u|u.prompt_tokens>0)
                                 .map(|u|(u.prompt_tokens,u.prompt_tokens.saturating_add(u.completion_tokens)))
-                                .unwrap_or((r.input,r.total.max(r.input.saturating_add(resp.text.len() as u64))));
+                                .unwrap_or((r.input,r.total.max(r.input.saturating_add(crate::studio_ticket_budget::estimate(resp.text.len())))));
                             run_outcome.checks.push(serde_json::json!({"kind":"kanban_usage","input":input,"total":total,"status":"recorded"}));
                             if !matches!(budget.settle(&store_path,r,input,total,ticket_limit),Ok(true)) {
                                 run_outcome.termination=TerminationReason::BudgetExhausted;
@@ -4092,11 +4116,11 @@ pub(crate) async fn run_message_via_llm(
                             let (input, total) = resp.usage.as_ref()
                                 .filter(|u| u.prompt_tokens > 0)
                                 .map(|u| (u.prompt_tokens, u.prompt_tokens.saturating_add(u.completion_tokens)))
-                                .unwrap_or((estimated_request_tokens, estimated_request_tokens.saturating_add(resp.text.len() as u64)));
+                                .unwrap_or((estimated_request_tokens, estimated_request_tokens.saturating_add(crate::studio_ticket_budget::estimate(resp.text.len()))));
                             run_outcome.checks.push(serde_json::json!({"kind":"review_usage","status":"recorded","input":input,"total":total}));
                         }
                         if let Some(goal)=goal_tracker.as_mut() {
-                            let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(resp.text.len() as u64));
+                            let used=resp.usage.as_ref().map(|usage|usage.prompt_tokens.saturating_add(usage.completion_tokens)).filter(|count|*count>0).unwrap_or(estimated_request_tokens.saturating_add(crate::studio_ticket_budget::estimate(resp.text.len())));
                             if let Some(usage) = resp.usage.as_ref().filter(|u| u.prompt_tokens > 0) {
                                 last_prompt_tokens = usage.prompt_tokens;
                             }
@@ -6305,7 +6329,15 @@ pub(crate) async fn run_message_via_llm(
                             if server_review && success && effective_role_tool=="read_file" && tool_args.first().is_some_and(|p| p.trim_start_matches("workspace:/")=="server.mjs"){
                                 server_audit.observe(&res);
                             }
-                            phase_review.record(effective_role_tool, tool_args, success, &res);
+                            let mut observed = tool_args.to_vec();
+                            if effective_role_tool == "read_file" {
+                                if let Some(path) = observed.first_mut() {
+                                    if let Ok(relative) = std::path::Path::new(path.as_str()).strip_prefix(&tool_disk_workspace_root) {
+                                        *path = relative.to_string_lossy().replace('\\', "/");
+                                    }
+                                }
+                            }
+                            phase_review.record(effective_role_tool, &observed, success, &res);
                         }
                         if success {
                             if effective_role_tool == "read_file" && !res.contains("(truncated,") {

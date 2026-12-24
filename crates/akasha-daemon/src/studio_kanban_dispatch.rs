@@ -366,6 +366,8 @@ async fn dispatch_idle_projects(
                 "depends_on_ticket_ids": ticket.depends_on_ticket_ids,
                 "acceptance_criteria": ticket.acceptance_criteria,
                 "description": ticket.description,
+                "reported_files": ticket.evidence.files.iter().take(12).map(|p|p.chars().take(150).collect::<String>()).collect::<Vec<_>>(),
+                "verification_report": ticket.evidence.verification_report.as_deref().or(ticket.evidence.summary.as_deref()).map(|s|s.chars().take(640).collect::<String>()),
                 "review_outcome": ticket.review_outcome,
                 "review_notes": ticket.review_notes,
                 "corrective_steps": ticket.corrective_steps,
