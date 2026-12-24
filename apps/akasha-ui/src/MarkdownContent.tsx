@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { Children, useState, useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { renderToStaticMarkup } from "react-dom/server";
 import { invoke } from "@tauri-apps/api/core";
@@ -199,12 +199,38 @@ function MarkdownDataImage({ src, alt }: { src: string; alt: string }) {
 }
 
 type MarkdownContentProps = {
+  researchDiagrams?: boolean;
   chapterTimes?: boolean;
   allowEmbeddedMedia?: boolean;
   children?: string;
   className?: string;
   onPathClick?: (path: string, openFolder?: boolean) => void;
 };
+
+// Keep links as sanitized React children. Never execute diagram code or
+// download an illustration from a model-supplied address.
+function ResearchParagraph({ children }: { children?: ReactNode }) {
+  const steps: ReactNode[][] = [[]];
+  for (const child of Children.toArray(children)) {
+    if (typeof child !== "string") {
+      steps[steps.length - 1].push(child);
+      continue;
+    }
+    child.split(" → ").forEach((part, i) => {
+      if (i) steps.push([]);
+      if (part) steps[steps.length - 1].push(part);
+    });
+  }
+  if (steps.length < 2 || steps.length > 6 || steps.some(step => !step.length)) return <p>{children}</p>;
+  return <span role="list" aria-label="Étapes" style={{display:"flex",flexWrap:"wrap",alignItems:"center",gap:8,margin:"10px 0",breakInside:"avoid"}}>
+    {steps.map((step, i) => <span role="listitem" key={i} style={{display:"flex",alignItems:"center",gap:8,flex:i ? "2 1 190px" : "1 1 120px",minWidth:0}}>
+      {i > 0 && <svg aria-hidden="true" width="30" height="18" viewBox="0 0 30 18" style={{flexShrink:0}}>
+        <path d="M1 9 H27 M20 2 L27 9 L20 16" stroke="currentColor" fill="none" strokeWidth="2"/>
+      </svg>}
+      <span style={{flex:1,border:"1px solid currentColor",borderRadius:9,padding:"9px 12px",background:i ? "transparent" : "rgba(114,122,230,.16)",overflowWrap:"anywhere"}}>{step}</span>
+    </span>)}
+  </span>;
+}
 
 /** Server-side HTML for research export / preview windows (same pipeline as chat markdown). */
 export function renderMarkdownStaticHtml(children: string): string {
@@ -217,6 +243,7 @@ export function renderMarkdownStaticHtml(children: string): string {
         rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
         urlTransform={markdownUrlTransform}
         components={{
+          p: ResearchParagraph,
           img: ({ src, alt }) => {
             if (!src?.trim()) return null;
             if (src.startsWith("data:") && !SAFE_DATA_IMAGE_RE.test(src)) return null;
@@ -236,7 +263,7 @@ export function renderMarkdownStaticHtml(children: string): string {
 }
 
 /** Lazy-loaded markdown renderer to reduce initial bundle (react-markdown + remark-gfm in separate chunk). */
-export default function MarkdownContent({ children = "", className, onPathClick, allowEmbeddedMedia = true, chapterTimes }: MarkdownContentProps) {
+export default function MarkdownContent({ children = "", className, onPathClick, allowEmbeddedMedia = true, chapterTimes, researchDiagrams }: MarkdownContentProps) {
   const { t } = useI18n();
   const processed = preprocessDataUrlAudio(preprocessDataUrlImages(children));
   const pretty = autoFormatLongUnstructuredPlainText(processed);
@@ -247,6 +274,7 @@ export default function MarkdownContent({ children = "", className, onPathClick,
         rehypePlugins={[rehypeRaw, [rehypeSanitize, sanitizeSchema]]}
         urlTransform={markdownUrlTransform}
         components={{
+          ...(researchDiagrams ? { p: ResearchParagraph } : {}),
           h2: chapterTimes ? ({ children: heading }) => {
             const match = typeof heading === "string" && /^(\d{1,3}:[0-5]\d(?::[0-5]\d)?)\s+[·•—–-]\s+(.+)$/.exec(heading);
             return match

@@ -35,7 +35,7 @@ pub(super) fn structural_heading(block: &str) -> bool {
     })
 }
 
-fn complexity_claim(block: &str) -> bool {
+pub(super) fn complexity_claim(block: &str) -> bool {
     static BIG_O: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let big_o = BIG_O.get_or_init(|| regex::Regex::new(r"(?i)\bo\s*\(").expect("Big-O pattern"));
     let lower = block.to_lowercase();
@@ -43,7 +43,7 @@ fn complexity_claim(block: &str) -> bool {
         .iter().any(|term| lower.contains(term))
 }
 
-fn function_names_supported(block: &str, evidence: &[usize], passages: &[Passage]) -> bool {
+pub(super) fn function_names_supported(block: &str, evidence: &[usize], passages: &[Passage]) -> bool {
     static CALL: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let call = CALL.get_or_init(|| regex::Regex::new(r"\b[A-Za-z_]\w*\(\)").unwrap());
     call.find_iter(block).all(|name| evidence.iter().any(|&id| {

@@ -1,3 +1,8 @@
+import {checkedSimulation} from "../ResearchSimulation";
+import {FocusPicker,publicAxes,LocalPicker, localMatches, type LocalDoc} from "../ResearchLocal";
+import { ResearchReader } from "../ResearchReader";
+import { Evidence, reportSections, type Dossier } from "../ResearchEvidence";
+import { ResearchWatches } from "./ResearchWatches";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ResearchStarViz,
@@ -36,6 +41,8 @@ export type ReportMeta = ResearchReportMeta;
 export type ResearchRun = {
   id: string;
   serverRunId?: string;
+  localDocs?: LocalDoc[];
+  analyzeLocal?: boolean;
   topic: string;
   maxRounds: number;
   createdAt: string;
@@ -44,6 +51,7 @@ export type ResearchRun = {
   branches: ResearchBranchViz[];
   evolvingReport?: string;
   reportMarkdown?: string;
+  dossier?: Dossier;
   reportMeta?: ReportMeta;
   excerpts?: { url: string; text: string }[];
   searchDegraded?: boolean;
@@ -73,6 +81,7 @@ type ServerRun = {
   }[];
   evolving_report: string;
   report_markdown?: string | null;
+  dossier?: Dossier;
   report_meta?: ReportMeta | null;
   findings?: { url: string; evidence?: string }[];
   search_degraded: boolean;
@@ -100,7 +109,13 @@ function loadHistory(): ResearchRun[] {
 }
 
 function saveHistory(runs: ResearchRun[]) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(runs.slice(0, MAX_HISTORY)));
+  const recent = runs.slice(0, MAX_HISTORY);
+  do {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(recent, (k,v)=>k==="localDocs"?undefined:v));
+      return;
+    } catch { recent.pop(); }
+  } while (recent.length);
 }
 
 function newId(): string {
@@ -154,7 +169,12 @@ function serverToRun(server: ServerRun, existing?: ResearchRun): ResearchRun {
     })),
     evolvingReport: server.evolving_report || undefined,
     reportMarkdown: server.report_markdown ?? undefined,
-    reportMeta: server.report_meta ?? undefined,
+    dossier: server.report_meta ? undefined : server.dossier,
+    analyzeLocal: status==="running"?existing?.analyzeLocal:undefined,
+    localDocs: status==="running"?existing?.localDocs:undefined,
+    reportMeta: server.report_meta && existing?.localDocs?.length && server.report_markdown && status==="complete"
+      ? {...server.report_meta,localMatches:localMatches(existing.localDocs,reportSections(server.report_markdown,server.report_meta))}
+      : server.report_meta ?? undefined,
     // Keep a bounded preview of source text, never an unfinished model draft.
     excerpts: status === "error" ? server.findings?.flatMap(({url, evidence}) => {
       if (!evidence?.trim() || url.length > 2048) return [];
@@ -254,6 +274,11 @@ function phaseLabelKey(phase: ResearchPhase): string | null {
 export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Props) {
   const { t } = useI18n();
   const en = locale === "en";
+  const [focus,setFocus]=useState<string[]>([]);
+  const [analyzeLocal,setAnalyzeLocal]=useState(false);
+  const [illustrating,setIllustrating]=useState(false);
+  const [docs,setDocs]=useState<LocalDoc[]>([]);
+  const [reading,setReading]=useState(false);
   const [topic, setTopic] = useState("");
   const [maxRounds, setMaxRounds] = useState(10);
   const [history, setHistory] = useState<ResearchRun[]>(() => loadHistory());
@@ -380,6 +405,33 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
     if (!selectedId && history.length > 0) setSelectedId(history[0].id);
   }, [history, selectedId]);
 
+  const illustrate=useCallback(async(mapped:ResearchRun,serverRunId:string,consent:boolean)=>{
+      if (mapped.status==="complete" && mapped.reportMeta && !mapped.reportMeta.excerpts_only && mapped.reportMeta.sources?.length) {
+        const matches=consent ? mapped.reportMeta.localMatches?.filter(m=>m.section>=0)??[] : [];
+        setIllustrating(true);
+        try {
+          const result=await fetchEndpoint("/api/research/deep/runs/"+encodeURIComponent(serverRunId)+"/illustrate",{
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({notes:matches.map(m=>m.text), local_consent:matches.length>0, topic:mapped.topic,markdown:mapped.reportMarkdown,sources:mapped.reportMeta.sources.map(s=>s.url)})
+          });
+          if(result.ok){
+            const data=JSON.parse(result.text);
+            const known=(url:string)=>/^https?:\/\//i.test(url)&&mapped.reportMeta?.sources.some(s=>s.url===url);
+            if(data.motion && known(data.motion.url))mapped.reportMeta.motion=data.motion;
+            if(Array.isArray(data.scenarios))mapped.reportMeta.scenarios=data.scenarios;
+            const simulation=checkedSimulation(data.simulation);
+            if(simulation&&known(simulation.url))mapped.reportMeta.simulation=simulation;
+            if(Array.isArray(data.edges))mapped.reportMeta.edges=data.edges.filter((e:{url:string})=>known(e.url));
+            if(Array.isArray(data.analyses))for(const item of data.analyses){
+              if(Number.isInteger(item.note)&&matches[item.note]&&known(item.url)){matches[item.note].analysis=item;matches[item.note].unavailable=false;}
+            }
+          }
+        } catch { /* The verified report and original excerpts remain usable. */ }
+        finally {setIllustrating(false)}
+        for(const m of matches)if(!m.analysis)m.unavailable=true;
+      }
+  },[fetchEndpoint]);
+
   const pollRun = useCallback(
     async (serverRunId: string, clientRun: ResearchRun) => {
       const res = await fetchEndpoint(`/api/research/deep/runs/${encodeURIComponent(serverRunId)}`);
@@ -388,11 +440,12 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
       }
       const server = JSON.parse(res.text) as ServerRun;
       const mapped = serverToRun(server, clientRun);
+      await illustrate(mapped,serverRunId,!!clientRun.analyzeLocal);
       upsertRun(mapped);
       setPhase(mapServerPhase(server.phase));
       return server;
     },
-    [fetchEndpoint, upsertRun],
+    [fetchEndpoint, upsertRun, illustrate],
   );
 
   const stopPolling = () => {
@@ -501,6 +554,8 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
     const now = new Date().toISOString();
     let current: ResearchRun = {
       id: runId,
+      localDocs: docs,
+      analyzeLocal,
       topic: trimmed,
       maxRounds,
       createdAt: now,
@@ -519,7 +574,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
       const startRes = await fetchEndpoint("/api/research/deep/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic: trimmed, max_rounds: maxRounds, max_time_secs: 1200, remote_consents: remoteConsents }),
+        body: JSON.stringify({ topic: trimmed, focus:publicAxes(docs,trimmed).map(([id])=>id).filter(id=>focus.includes(id)), max_rounds: maxRounds, max_time_secs: 1200, remote_consents: remoteConsents }),
       });
       if (startRes.status === 404) {
         setApiReady(false);
@@ -529,6 +584,9 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
         throw new Error(`HTTP ${startRes.status}`);
       }
       const { run_id: serverRunId } = JSON.parse(startRes.text) as { run_id: string };
+      setFocus([]);
+      setDocs([]);
+      setAnalyzeLocal(false);
       current = { ...current, serverRunId };
       upsertRun(current);
 
@@ -565,6 +623,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
   };
 
   const report = selected?.reportMarkdown ?? "";
+  const sections = useMemo(() => reportSections(report, selected?.reportMeta), [report, selected?.reportMeta]);
   const quality = researchQuality(report, selected?.reportMeta);
   const evolving = selected?.evolvingReport ?? "";
 
@@ -769,7 +828,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() => onDiscussReport(reportDoc)}
+                      onClick={() => onDiscussReport({...reportDoc,reportMeta:reportDoc.reportMeta && {...reportDoc.reportMeta,localMatches:undefined,edges:undefined}})}
                     >
                       {en ? "Discuss in chat" : "Discuter dans le chat"}
                     </button>
@@ -803,6 +862,12 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
               ) : null}
             </div>
           </header>
+          {selected?.status==="complete" && selected.serverRunId && selected.reportMeta?.localMatches?.some(m=>m.section>=0&&!m.analysis) &&
+            <button type="button" className="btn-secondary" disabled={illustrating||loading} onClick={async()=>{
+              const updated=structuredClone(selected);
+              await illustrate(updated,selected.serverRunId!,true);
+              upsertRun(updated);
+            }}>{illustrating?(en?"Analyzing…":"Analyse en cours…"):(en?"Analyze excerpts with local Ollama":"Analyser les extraits avec Ollama local")}</button>}
           {reportError && <p role="alert" className="research-result-notice">{formatDaemonError(reportError, locale, selected ?? undefined)}</p>}
           {reportError && selected?.excerpts?.length ? <section className="research-report-preview">
             <h3>{en ? "Original excerpts" : "Extraits originaux"}</h3>
@@ -814,23 +879,32 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
               {/^https?:\/\//i.test(url) && <a href={url} target="_blank" rel="noopener noreferrer">{en ? "Open source" : "Consulter la source"}</a>}
             </details>)}
           </section> : null}
-          {reportReady && quality === "limited" && <div role="status" className="research-result-notice">
-            <p>{selected?.reportMeta?.excerpts_only
+          {reportReady && selected?.reportMeta?.report_title && <h1 className="rr-panel-title">{selected.reportMeta.report_title}</h1>}
+          {reportReady && quality === "limited" && <details className="research-result-notice" open={selected?.reportMeta?.excerpts_only || undefined}>
+            <summary>{selected?.reportMeta?.excerpts_only
               ? (en ? "The draft could not be verified. Only original excerpts and their links are shown."
                 : "La synthèse n’a pas pu être vérifiée. Seuls les extraits originaux et leurs liens sont affichés.")
-              : (en ? "Check the coverage of this report." : "Vérifiez la couverture du rapport.")}</p>
+              : (en ? "Check the coverage of this report." : "Vérifiez la couverture du rapport.")}</summary>
             {!selected?.reportMeta?.excerpts_only && !!selected?.reportMeta?.quality_warnings?.length &&
               <ul>{selected.reportMeta.quality_warnings.map((note, i) => <li key={i}>{researchQualityNote(note, en)}</li>)}</ul>}
             <p>{en ? "Sources retained" : "Sources retenues"} : {selected?.reportMeta?.sources?.length ?? 0}</p>
             {selected?.reportMeta?.search_degraded && <p>{selected.reportMeta.sources.length > 0
               ? (en ? "Search providers unavailable: report based on pages read directly." : "Moteurs indisponibles : rapport fondé sur les pages lues directement.")
               : (en ? "Web search unavailable: model knowledge only." : "Recherche Web indisponible : connaissances du modèle uniquement.")}</p>}
-          </div>}
+          </details>}
           {reportReady && <section className="research-report-preview" aria-label={en ? "Research report" : "Rapport de recherche"}>
             <Suspense fallback={<p role="status">{en ? "Loading report…" : "Chargement du rapport…"}</p>}>
-              <LazyMarkdownContent>{report}</LazyMarkdownContent>
+              <ResearchReader topic={selected?.topic??""} sections={sections} meta={selected?.reportMeta} en={en}
+                render={body=><LazyMarkdownContent researchDiagrams>{body}</LazyMarkdownContent>}
+                explore={({title,cited})=>{
+                  const context = selected?.topic.replace(/https?:\/\/\S+/g, "").trim();
+                  startNewResearch();
+                  setTopic([en ? "Explore in depth" : "Approfondir", title, context, ...cited.map(s => s.url)].join("\n"));
+                }}/>
             </Suspense>
           </section>}
+          {!inDraft && <Evidence data={selected?.reportMeta?.dossier ?? selected?.dossier} en={en}/>}
+          <ResearchWatches request={fetchEndpoint} runId={reportReady ? selected?.serverRunId : undefined} en={en}/>
           {!inDraft && selected?.searchDegraded ? (
             <p className="research-degraded-hint muted" role="status">{en ? "Discovery of new pages is unavailable." : "La recherche de nouvelles pages est indisponible."}</p>
           ) : null}
@@ -848,7 +922,7 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
               {t("research.topic_label")}
               <InfoTip label={t("research.topic_label")} content={t("research.hero")} />
             </span>
-            <textarea value={topic} onChange={(e) => setTopic(e.target.value)} rows={3} disabled={loading} />
+            <textarea aria-label={en?"Research topic":"Sujet de recherche"} value={topic} onChange={(e) => {setFocus([]);setTopic(e.target.value)}} rows={3} disabled={loading} />
           </label>
           {loading && activeRun?.pendingPermission ? <section className="remote-privacy" aria-label={en ? "Source permission" : "Autorisation de la source"}>
             <p role="status">{en ? "Research is waiting for permission to open this source." : "La recherche attend votre accord pour consulter cette source."}</p>
@@ -863,19 +937,32 @@ export function DeepResearchPanel({ fetchEndpoint, locale, onDiscussReport }: Pr
             }}>{en ? "Allow this source for this research" : "Autoriser cette source pour cette recherche"}</button>
             <button type="button" className="btn-secondary" disabled={permissionBusy} onClick={() => {
               setPermissionBusy(true);
+              void fetchEndpoint(`/api/research/deep/runs/${activeRun.serverRunId}/allow-all-sources`, {
+                method: "POST", body: JSON.stringify({ confirmed: true }),
+              })
+                .then(result => { if (!result.ok) throw new Error("permission failed"); })
+                .catch(() => setErr(en ? "Could not allow all sources." : "Impossible d’autoriser toutes les sources."))
+                .finally(() => setPermissionBusy(false));
+            }}>{en ? "Allow all sources for this research only" : "Autoriser toutes les sources pour cette recherche"}</button>
+            <p>{en ? "Includes sites discovered later. Only page addresses are authorized." : "Inclut les sites découverts ensuite. Seules les adresses des pages sont autorisées."}</p>
+            <button type="button" className="btn-secondary" disabled={permissionBusy} onClick={() => {
+              setPermissionBusy(true);
               void fetchEndpoint(`/api/research/deep/runs/${activeRun.serverRunId}/authorized-only`, { method: "POST" })
                 .then(result => { if (!result.ok) throw new Error("permission failed"); })
                 .catch(() => setErr(en ? "Could not limit this research to authorized sites." : "Impossible de limiter cette recherche aux sites autorisés."))
                 .finally(() => setPermissionBusy(false));
             }}>{en ? "Continue with authorized sites only" : "Continuer avec les sites déjà autorisés"}</button>
           </section> : null}
+          {illustrating && <p role="status">{en?"Drawing the diagram and cross-checking selected evidence…":"Création du schéma et rapprochement des sources sélectionnées…"}</p>}
+          <LocalPicker analyze={analyzeLocal} setAnalyze={setAnalyzeLocal} fetchEndpoint={fetchEndpoint} en={en} docs={docs} disabled={loading||reading} change={next=>{setFocus([]);setDocs(next);if(!next.length)setAnalyzeLocal(false)}} busy={setReading}/>
+          <FocusPicker docs={docs} topic={topic} disabled={loading||reading} selected={focus} change={setFocus} en={en}/>
           <RemoteConsentPicker fetchEndpoint={fetchEndpoint} value={remoteConsents} onChange={setRemoteConsents} disabled={loading} locale={locale} />
           <div className="research-actions">
             <button
               type="button"
               className="btn-primary"
               onClick={() => void run()}
-              disabled={loading || !topic.trim() || apiReady === false}
+              disabled={reading || loading || !topic.trim() || apiReady === false}
             >
               {loading
                 ? phaseLabel ?? (en ? "Researching…" : "Recherche…")

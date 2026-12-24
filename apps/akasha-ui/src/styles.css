@@ -9580,6 +9580,25 @@ textarea.input-group-field { min-height: 70px; max-height: 200px; resize: none; 
 .chat-dual-pane-toolbar .btn-tiny[aria-pressed="true"] { color: var(--akasha-on-accent); background: var(--akasha-btn-primary-bg); }
 .research-result-notice { padding: 12px; border: 1px solid var(--akasha-accent); color: var(--akasha-text); overflow-wrap: anywhere; }
 .research-report-preview { min-width: 0; overflow-wrap: anywhere; margin-top: 24px; }
+.research-report-preview table {
+  width: 100%;
+  border-collapse: collapse;
+  line-height: 1.5;
+  font-size: .94rem;
+  margin: 1rem 0 1.5rem;
+}
+.research-report-preview :is(th, td) {
+  padding: .8rem 1rem;
+  text-align: left;
+  vertical-align: top;
+  border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+}
+.research-report-preview th { background: rgba(114,122,230,.16); }
+.research-report-preview tbody tr:nth-child(even) { background: rgba(114,122,230,.06); }
+.research-report-preview :is(td, th):first-child { width: 23%; }
+@media (max-width: 760px) {
+  .research-report-preview :is(th, td) { padding: .45rem; }
+}
 .sidebar-nav-collapsed .sidebar-nav-more summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .panel-load-state { padding: 16px; color: var(--akasha-text-muted); }
 .research-advanced { margin: 12px 0; }
@@ -9745,3 +9764,14 @@ input, textarea { caret-color: var(--akasha-accent); }
 @media (max-width: 370px) {
   .chat-composition-bar .chat-composer-modes { flex-basis: 100%; }
 }
+
+.research-content:has(.rr-reader) { max-width:76rem; margin-inline:auto; }
+.rr-panel-title { font:700 clamp(1.7rem,3vw,2.4rem)/1.2 Georgia,serif; max-width:38ch; letter-spacing:-.02em; text-wrap:balance; margin:1.75rem 0 1rem; }
+.research-content details.research-result-notice { padding:.65rem .9rem; font-size:.9rem; }
+.research-result-notice summary { cursor:pointer; }
+.research-report-preview .rr-part .markdown-rendered p>a { color:var(--akasha-accent-text,#afadff); }
+.research-report-preview .rr-part .markdown-rendered p>a:focus-visible { outline:2px solid currentColor; }
+
+.research-focus {border:1px solid var(--border);border-radius:10px;margin-block:12px;padding:12px;min-width:0}
+.research-focus label {display:flex;align-items:center;gap:8px;margin-block:6px}
+.research-focus input[type=checkbox] {width:auto;flex:none}
