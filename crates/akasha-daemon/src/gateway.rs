@@ -158,12 +158,15 @@ pub async fn handle_envelope(
     envelope: MessageEnvelope,
 ) -> anyhow::Result<Uuid> {
     if let Some(data_dir) = store_path.parent() {
+        let preview = crate::api_llm_loop::chat_context::observable_request(
+            &envelope.raw_message, envelope.display_request.as_deref(), envelope.incognito,
+        ).unwrap_or("");
         let hook_payload = serde_json::json!({
             "channel_type": envelope.channel_type.as_str(),
             "channel_id": envelope.channel_id,
             "session_id": envelope.session_id,
             "user_id": envelope.user_id,
-            "message_preview": envelope.raw_message.chars().take(800).collect::<String>(),
+            "message_preview": preview.chars().take(800).collect::<String>(),
         });
         let data_dir = data_dir.to_path_buf();
         let payload = hook_payload.to_string();

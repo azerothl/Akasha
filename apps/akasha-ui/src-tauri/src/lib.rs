@@ -214,7 +214,18 @@ async fn send_message_ack(
         .await
         .map_err(|e| format!("Daemon unreachable: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("Daemon returned {}", resp.status()));
+        let status = resp.status();
+        if matches!(status.as_u16(), 400 | 413) {
+            if let Ok(error) = resp.json::<serde_json::Value>().await {
+                let code = error.get("error").and_then(serde_json::Value::as_str);
+                let detail = error.get("detail").and_then(serde_json::Value::as_str);
+                if matches!(code, Some("invalid_chat_attachment" | "attachment_too_large" |
+                    "missing_chat_attachment" | "chat_attachment_immediate_only" | "chat_attachment_incognito_unavailable" | "chat_attachment_mixed_sources")) {
+                    if let Some(detail) = detail { return Err(detail.to_owned()); }
+                }
+            }
+        }
+        return Err(format!("Daemon returned {status}"));
     }
     let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let task_id = json.get("task_id").and_then(|v| v.as_str()).unwrap_or("").to_string();

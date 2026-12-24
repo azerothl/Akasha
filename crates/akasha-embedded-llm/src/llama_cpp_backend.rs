@@ -83,7 +83,7 @@ pub fn complete_with_metrics(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
 ) -> Result<crate::EmbeddedCompletion> {
-    complete_with_reasoning(gguf_path, prompt, max_tokens, temperature, true)
+    complete_with_reasoning(gguf_path, prompt, max_tokens, temperature, true, false)
 }
 
 pub fn complete_with_reasoning(
@@ -92,6 +92,7 @@ pub fn complete_with_reasoning(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     thinking_enabled: bool,
+    require_full_prompt: bool,
 ) -> Result<crate::EmbeddedCompletion> {
     with_lock(|| {
         run_generation(
@@ -100,6 +101,7 @@ pub fn complete_with_reasoning(
             max_tokens,
             temperature,
             thinking_enabled,
+            require_full_prompt,
             |_| {},
         )
     })
@@ -128,7 +130,7 @@ pub fn complete_stream_with_metrics<F>(
 where
     F: FnMut(&str),
 {
-    complete_stream_with_reasoning(gguf_path, prompt, max_tokens, temperature, true, on_chunk)
+    complete_stream_with_reasoning(gguf_path, prompt, max_tokens, temperature, true, false, on_chunk)
 }
 
 pub fn complete_stream_with_reasoning<F>(
@@ -137,6 +139,7 @@ pub fn complete_stream_with_reasoning<F>(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     thinking_enabled: bool,
+    require_full_prompt: bool,
     on_chunk: F,
 ) -> Result<crate::EmbeddedCompletion>
 where
@@ -149,6 +152,7 @@ where
             max_tokens,
             temperature,
             thinking_enabled,
+            require_full_prompt,
             on_chunk,
         )
     })
@@ -251,12 +255,55 @@ fn get_or_load(gguf_path: &Path) -> Result<Option<u64>> {
     Ok(Some(load_started.elapsed().as_nanos() as u64))
 }
 
+fn fit_prompt_tokens<T>(
+    mut tokens: Vec<T>,
+    configured: Option<&str>,
+    require_full_prompt: bool,
+) -> Result<Vec<T>> {
+    let configured = configured.and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 256).unwrap_or(DEFAULT_N_CTX as usize - 512);
+    // Leave room for at least one generation token even if the configured
+    // limit exceeds the physical context. Preserve legacy non-source behavior.
+    let limit = if require_full_prompt { configured.min(DEFAULT_N_CTX as usize - 1) } else { configured };
+    if tokens.len() > limit {
+        if require_full_prompt {
+            return Err(EmbeddedLlmError::Inference(format!(
+                "context_window_preflight_rejected: supplied attachment needs {} tokens but the embedded GGUF prompt limit is {limit}; choose a larger context or smaller document",
+                tokens.len()
+            )));
+        }
+        let drop_count = tokens.len() - limit;
+        drop(tokens.drain(..drop_count));
+    }
+    Ok(tokens)
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_token_budget_keeps_head_and_tail_or_refuses_before_decode() {
+    // Abstract tokens with distinct sentinels. The production call receives
+    // the actual output of model.str_to_token, not a byte or word estimate.
+    let mut tokens = vec![42; 256];
+    tokens[0] = 123;
+    tokens[255] = 456;
+    let fitting = fit_prompt_tokens(tokens.clone(), Some("256"), true).unwrap();
+    assert_eq!(fitting, tokens);
+    tokens.insert(128, 99);
+    assert!(fit_prompt_tokens(tokens.clone(), Some("256"), true).unwrap_err().to_string()
+        .contains("context_window_preflight_rejected"));
+    assert_eq!(fit_prompt_tokens(tokens.clone(), Some("256"), false).unwrap(), tokens[1..]);
+    assert!(fit_prompt_tokens(vec![1; DEFAULT_N_CTX as usize], Some("999999"), true).is_err());
+    assert!(fit_prompt_tokens(vec![1; DEFAULT_N_CTX as usize - 512], None, true).is_ok());
+    assert!(fit_prompt_tokens(vec![1; DEFAULT_N_CTX as usize - 511], Some("invalid"), true).is_err());
+}
+
 fn run_generation<F>(
     gguf_path: &Path,
     prompt: &str,
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     thinking_enabled: bool,
+    require_full_prompt: bool,
     mut on_piece: F,
 ) -> Result<crate::EmbeddedCompletion>
 where
@@ -307,19 +354,16 @@ where
         .meta_val_str("general.architecture", 256)
         .unwrap_or_default();
     let effective_prompt = reasoning_prefix(effective_prompt, &architecture, thinking_enabled)?;
-    let mut prompt_tokens = pipeline
+    let prompt_tokens = pipeline
         .model
         .str_to_token(&effective_prompt, add_bos)
         .map_err(|e| EmbeddedLlmError::Inference(format!("tokenize: {e}")))?;
 
-    let max_prompt_tokens = std::env::var("AKASHA_EMBEDDED_MAX_PROMPT_TOKENS")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n >= 256)
-        .unwrap_or(DEFAULT_N_CTX as usize - 512);
-    if prompt_tokens.len() > max_prompt_tokens {
-        prompt_tokens = prompt_tokens[prompt_tokens.len() - max_prompt_tokens..].to_vec();
-    }
+    // The limit applies to the actual model tokens, after the chat template,
+    // BOS and reasoning prefix. A source-bearing request must never silently
+    // lose its opening document content here.
+    let configured_limit = std::env::var("AKASHA_EMBEDDED_MAX_PROMPT_TOKENS").ok();
+    let prompt_tokens = fit_prompt_tokens(prompt_tokens, configured_limit.as_deref(), require_full_prompt)?;
 
     if prompt_tokens.is_empty() {
         return Ok(crate::EmbeddedCompletion {
