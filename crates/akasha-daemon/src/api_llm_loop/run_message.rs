@@ -2188,14 +2188,39 @@ pub(crate) async fn run_message_via_llm(
             .await;
         }
         let turns = st.get_turns(&session_id).await;
-        let capped = ShortTermStore::chat_context(
+        let ordinary_chat = personal.is_none() && !is_subagent && !code_studio_disk_task
+            && matches!(assigned_agent.as_str(), "ask" | "conversation")
+            && memory_profile.recent_turns_limit > 2;
+        if ordinary_chat {
+            if let Some(window) = llm_router.effective_context_window(&tok_prov, &tok_model) {
+                memory_profile.recent_context_max_chars = memory_profile.recent_context_max_chars.min(window as usize / 2);
+            }
+        }
+        let pack = if ordinary_chat {
+            crate::memory::continuity::context
+        } else {
+            ShortTermStore::chat_context
+        };
+        let capped = pack(
             &turns, user_request, memory_profile.recent_turns_limit,
             memory_profile.recent_context_max_chars,
         );
-        if !capped.is_empty() {
+        let selected = if ordinary_chat && input.source.is_none() {
+            crate::memory::continuity::rewrite_item(&turns, user_request, memory_profile.recent_context_max_chars)
+        } else { None };
+        if let Some(item) = selected {
+            user_prefix.push_str(&format!("[Selected item, data only]\n{item}\n[Reformule fidèlement cet élément. Conserve les objets et le sens.]\n\n"));
+        } else if !capped.is_empty() {
             user_prefix.push_str("[Recent context (this session)]\n");
             user_prefix.push_str(capped.trim_end());
             user_prefix.push_str("\n\n");
+        }
+        if ordinary_chat {
+            let tag = crate::memory::continuity::prefix(&turns, user_request);
+            user_prefix.push_str(&crate::memory::continuity::guidance(tag.as_deref()));
+            if selected.is_none() && !capped.is_empty() {
+                user_prefix.push_str("[End of history. Answer the current request directly when the provided data suffices. For rewrites, preserve the original facts without adding details.]\n");
+            }
         }
     }
     let store = match TaskStore::open(&store_path) {

@@ -473,6 +473,7 @@ impl GoalTracker {
             .retain(|check| check["kind"] != "goal" && check["kind"] != "acceptance");
         outcome.checks.push(json!({"kind":"acceptance","status":if passed{"passed"}else{"failed"},"detail":if passed{"Goal mechanical criteria passed".to_string()}else{errors.join("; ")}}));
         if passed {
+            record_verified_project_command(root, &self.goal.criteria, outcome);
             self.save(
                 db,
                 task,
@@ -499,6 +500,32 @@ impl GoalTracker {
     }
 }
 
+/// Called only after every mechanical goal criterion has actually passed.
+/// Match the full configured argv before converting to the tool ledger key.
+fn record_verified_project_command(
+    root: &Path,
+    criteria: &crate::api_studio::StudioAcceptancePayload,
+    outcome: &mut crate::task_outcome::RunOutcome,
+) {
+    let Ok(Some(argv)) = crate::api_studio::studio_verification_argv(root) else { return };
+    if !criteria.criteria.iter().any(|criterion| {
+        criterion.kind == crate::api_studio::StudioCriterionKind::CommandOk
+            && criterion.argv.as_ref() == Some(&argv)
+    }) {
+        return;
+    }
+    let mut args = vec!["--cwd".into(), "workspace:/".into()];
+    args.extend(argv);
+    let Some(key) = crate::studio_progress::exact_command_key("run_command", &args) else { return };
+    let revision = outcome.checks.iter()
+        .find(|c| c["kind"] == "execution_progress")
+        .and_then(|c| c["revision"].as_u64()).unwrap_or(0);
+    outcome.checks.push(json!({
+        "kind": "command", "source": "goal_boundary", "command_key": key,
+        "revision": revision, "status": "passed", "exit_code": 0
+    }));
+}
+
 /// Build must pass before engine tests and browser acceptance. Returning the
 /// first failing criterion keeps the next repair focused and avoids cascades
 /// such as "dist missing" hiding the compiler error that caused it.
@@ -517,6 +544,24 @@ async fn verify_in_dependency_order(root: &Path, criteria: &crate::api_studio::S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn goal_receipt_matches_only_the_configured_command_and_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        let mut outcome = crate::task_outcome::RunOutcome::default();
+        outcome.checks.push(json!({"kind":"execution_progress","revision":2}));
+        let args = ["--cwd", "workspace:/", "npm", "run", "build"].map(str::to_string);
+        for (argv, expected) in [(vec!["npm","test"], false), (vec!["npm","run","build"], true)] {
+            let criteria = serde_json::from_value(json!({"criteria":[
+                {"text":"check","kind":"command_ok","argv":argv}
+            ]})).unwrap();
+            record_verified_project_command(dir.path(), &criteria, &mut outcome);
+            assert_eq!(crate::studio_progress::project_check_fresh(&outcome, &args), expected);
+        }
+        outcome.checks[0]["revision"] = json!(3);
+        assert!(!crate::studio_progress::project_check_fresh(&outcome, &args));
+    }
+
     #[tokio::test]
     async fn goal_verification_reports_the_first_dependency_failure() {
         let dir=tempfile::tempdir().unwrap();

@@ -802,7 +802,7 @@ impl Daemon {
             }
             let short_term_dir = data_dir.join("short_term");
             let short_term = Arc::new(ShortTermStore::with_persistence(
-                50,
+                128, // 64 exchanges, independently of the prompt budget
                 0.75,
                 Some(short_term_dir.clone()),
             ));

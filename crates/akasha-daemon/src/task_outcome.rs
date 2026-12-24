@@ -46,9 +46,31 @@ impl RunOutcome {
             "verification": self.checks,
             // A normal model termination is never itself evidence of acceptance.
             "acceptance_verified": !self.failed() && !self.checks.is_empty()
-                && self.checks.iter().all(|c| c["status"] == "passed")
+                // A protocol retry is diagnostic, not a failed acceptance check.
+                // Keep its trace, and require a successful tool run.
+                && self.checks.iter().all(|c| c["status"] == "passed"
+                    || (c["kind"] == "tool_protocol_retry" && c["status"] == "retried"
+                        && self.successful_tool_calls > 0 && self.failed_tool_calls == 0))
                 && self.checks.iter().any(|c| c["kind"] == "acceptance"),
             "reason": reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn recovered_protocol_retry_requires_real_acceptance_and_no_failed_check() {
+        let mut outcome = RunOutcome::default();
+        outcome.checks.push(json!({"kind":"tool_protocol_retry","status":"retried"}));
+        outcome.successful_tool_calls = 1;
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
+        outcome.checks.push(json!({"kind":"acceptance","status":"passed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], true);
+        outcome.checks.push(json!({"kind":"project_build","status":"failed"}));
+        assert_eq!(outcome.json(None)["acceptance_verified"], false);
     }
 }

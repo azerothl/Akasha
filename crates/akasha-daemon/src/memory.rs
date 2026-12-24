@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use tokio::sync::RwLock;
 
 mod history;
+pub(crate) mod continuity;
 
 /// Validate that `session_id` is safe to use as a filename component.
 /// Allows only alphanumeric characters, `-` and `_` to prevent path traversal.
