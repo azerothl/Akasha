@@ -1,4 +1,4 @@
-use crate::desktop_update_core::{package_for, Offer};
+use crate::desktop_update_core::{package_for, CheckedRelease};
 use crate::desktop_update_transfer::{self, Download, Progress};
 use semver::Version;
 #[cfg(windows)]
@@ -36,18 +36,19 @@ async fn installed_windows_target(port: Option<u16>) -> Result<String, String> {
     marker["target"].as_str().map(str::to_owned).ok_or("Missing Windows package variant".into())
 }
 
-async fn inspect_release(port: Option<u16>) -> Result<Option<Offer>, String> {
+async fn inspect_release(port: Option<u16>) -> Result<Option<CheckedRelease>, String> {
     let current = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string())?;
     #[cfg(windows)]
-    let target = Some(installed_windows_target(port).await?);
+    let target = tokio::time::timeout(std::time::Duration::from_secs(2), installed_windows_target(port))
+        .await.ok().and_then(Result::ok);
     #[cfg(not(windows))]
     let target: Option<String> = { let _ = port; None };
-    let package = package_for(std::env::consts::OS, std::env::consts::ARCH, target.as_deref())?;
+    let package = package_for(std::env::consts::OS, std::env::consts::ARCH, target.as_deref()).ok();
     desktop_update_transfer::inspect_release(&current, package).await
 }
 
 #[tauri::command]
-pub async fn check_desktop_release(port: Option<u16>) -> Result<Option<Offer>, String> {
+pub async fn check_desktop_release(port: Option<u16>) -> Result<Option<CheckedRelease>, String> {
     inspect_release(port).await
 }
 
@@ -63,9 +64,10 @@ pub async fn download_desktop_update<R: Runtime>(
     }
     let _guard = DownloadGuard;
     // Re-fetch trusted metadata. Never accept a URL, digest or destination from the UI.
-    let offer = inspect_release(port).await?
-        .filter(|offer| offer.version == version)
-        .ok_or("The proposed Desktop release has changed. Check for updates again.")?;
+    let offer = match inspect_release(port).await? {
+        Some(CheckedRelease::Download(offer)) if offer.version == version => offer,
+        _ => return Err("The offered version or compatible Desktop package has changed. Check for updates again.".into()),
+    };
     let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
     desktop_update_transfer::ensure_archive(&cache, &offer, move |progress| {
         let _ = on_progress.send(progress);

@@ -1,4 +1,4 @@
-use crate::desktop_update_core::{select_offer, Channel, Offer, PackageVerifier, Release};
+use crate::desktop_update_core::{check_release, Channel, CheckedRelease, Offer, PackageVerifier, Release};
 use semver::Version;
 use serde::Serialize;
 use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
@@ -52,7 +52,10 @@ fn client(archive: bool) -> Result<reqwest::Client, String> {
         .build().map_err(describe)
 }
 
-pub async fn inspect_release(current: &Version, package: &'static str) -> Result<Option<Offer>, String> {
+pub async fn inspect_release(
+    current: &Version,
+    package: Option<&'static str>,
+) -> Result<Option<CheckedRelease>, String> {
     let channel = Channel::from_version(&current);
     let endpoint = match channel {
         Channel::Stable => format!("{API}/latest"),
@@ -75,7 +78,7 @@ pub async fn inspect_release(current: &Version, package: &'static str) -> Result
         Channel::Stable => vec![serde_json::from_slice(&metadata).map_err(describe)?],
         Channel::Preview => serde_json::from_slice(&metadata).map_err(describe)?,
     };
-    select_offer(current, package, &releases).map_err(describe)
+    check_release(current, package, &releases).map_err(describe)
 }
 
 async fn verified_cache(root: &Path) -> Result<PathBuf, String> {

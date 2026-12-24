@@ -134,9 +134,13 @@ téléchargement explicite et l’ouverture du dossier restent disponibles.
   d’infrastructure `updates-…`, les brouillons et les retours en arrière ne
   produisent aucune offre.
 - Windows utilise le marqueur de l’installation correspondant au daemon actif ;
-  si la variante CPU/CUDA est inconnue, aucun paquet de substitution n’est
-  téléchargé. Linux et macOS choisissent une archive selon l’architecture
+  si le daemon ou le marqueur manque, l’interface annonce quand même la
+  version et propose la page officielle, sans choisir ni télécharger de
+  paquet de substitution. Linux et macOS choisissent une archive selon l’architecture
   publiée. Le flux Desktop n’accepte pas le paramètre de miroir du moteur CLI.
+  Le choix explicite du canal (dont préversion → stable) et l’alignement de
+  la date d’annonce avec le catalogue du site consulté par la CLI restent
+  à traiter : ce flux ne change jamais le canal de la version installée.
 - Le téléchargement vérifie l’espace libre du volume du cache, la taille et la
   somme SHA-256 publiées sur GitHub. L’archive reste temporaire jusqu’à la fin des
   contrôles ; une copie déjà en cache est revérifiée, jamais écrasée. Une copie

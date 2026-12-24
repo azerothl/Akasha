@@ -1,6 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
-type DesktopMode = "off" | "manual" | "automatic";
+type DesktopMode = "off" | "manual" | "automatic" | "notice";
 
 async function setup(page: Page, initialState = "ready", desktop: DesktopMode = "off") {
   await page.addInitScript(({ state, desktop }) => {
@@ -8,13 +8,15 @@ async function setup(page: Page, initialState = "ready", desktop: DesktopMode = 
     localStorage.setItem("akasha_onboarding_dismissed", "1");
     localStorage.setItem("akasha_locale", "fr");
     const fixture = { state, installCalls: 0, checks: 0, downloads: 0, opens: 0 };
-    if (desktop === "automatic") {
+    if (desktop === "automatic" || desktop === "notice") {
       localStorage.setItem("akasha_desktop_update_preferences", JSON.stringify({ check: true, download: true }));
     }
-    const desktopOffer = desktop === "off" ? null : {
-      version: "1.2.0", package: "akasha-full-windows-x86_64-cuda.zip", channel: "stable",
-      size: 12_345_678, releaseUrl: "https://github.com/azerothl/Akasha_app/releases/tag/v1.2.0",
+    const release = {
+      version: "1.2.0", channel: "stable", releaseUrl: "https://github.com/azerothl/Akasha_app/releases/tag/v1.2.0",
     };
+    const desktopOffer = desktop === "off" ? null : desktop === "notice"
+      ? { ...release, kind: "notice" }
+      : { ...release, kind: "download", package: "akasha-full-windows-x86_64-cuda.zip", size: 12_345_678 };
     Object.assign(window, {
       __runtimeUpdateFixture: fixture,
       __TAURI_INTERNALS__: {
@@ -118,4 +120,14 @@ test("opt-in Desktop download never installs, and disabling startup check leaves
   await settings.getByRole("button", { name: "Rechercher des mises à jour" }).click();
   await expect.poll(async () => (await updateCounts(page)).checks).toBe(before + 1);
   expect(await updateCounts(page)).toMatchObject({ downloads: 1, installCalls: 0 });
+});
+
+test("an unknown Desktop edition still announces the release and never downloads", async ({ page }) => {
+  await setup(page, "up_to_date", "notice");
+  const banner = page.getByRole("region", { name: "Mise à jour Akasha disponible" });
+  await expect(banner.getByText("1.2.0", { exact: true })).toBeVisible();
+  await expect(banner.getByText(/n’a pas pu vérifier le paquet compatible/)).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Version et instructions d’installation" })).toBeVisible();
+  await expect(banner.getByRole("button", { name: "Télécharger la mise à jour" })).toHaveCount(0);
+  expect(await updateCounts(page)).toMatchObject({ downloads: 0, installCalls: 0 });
 });

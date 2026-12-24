@@ -1,13 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Offer = {
+type ReleaseInfo = {
   version: string;
-  package: string;
   channel: "stable" | "preview";
-  size: number;
   releaseUrl: string;
 };
+type Offer = ReleaseInfo & { kind: "download"; package: string; size: number };
+type FoundRelease = Offer | (ReleaseInfo & { kind: "notice" });
 type Progress = { downloaded: number; total: number };
 type Download = { directory: string; filename: string };
 type Preferences = { check: boolean; download: boolean };
@@ -25,7 +25,7 @@ function readPreferences(): Preferences {
 
 export function useDesktopUpdates(port: number, daemonReady: boolean) {
   const [preferences, setPreferences] = useState(readPreferences);
-  const [offer, setOffer] = useState<Offer | null>(null);
+  const [offer, setOffer] = useState<FoundRelease | null>(null);
   const [reviewed, setReviewed] = useState(false);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState("");
@@ -36,6 +36,7 @@ export function useDesktopUpdates(port: number, daemonReady: boolean) {
   const [dismissed, setDismissed] = useState("");
   const [automaticAttempt, setAutomaticAttempt] = useState("");
   const checkRunning = useRef(false);
+  const checkPending = useRef(false);
   const downloadRunning = useRef(false);
 
   const updatePreference = (key: keyof Preferences, value: boolean) => {
@@ -44,13 +45,16 @@ export function useDesktopUpdates(port: number, daemonReady: boolean) {
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(next)); } catch { /* session only */ }
   };
 
-  const check = useCallback(async () => {
-    if (checkRunning.current) return;
+  const check = useCallback(async function checkRelease() {
+    if (checkRunning.current) {
+      checkPending.current = true;
+      return;
+    }
     checkRunning.current = true;
     setChecking(true);
     setCheckError("");
     try {
-      const result = await invoke<Offer | null>("check_desktop_release", { port });
+      const result = await invoke<FoundRelease | null>("check_desktop_release", { port });
       setOffer(result);
       setReviewed(true);
     } catch (error) {
@@ -60,6 +64,10 @@ export function useDesktopUpdates(port: number, daemonReady: boolean) {
     } finally {
       checkRunning.current = false;
       setChecking(false);
+      if (checkPending.current) {
+        checkPending.current = false;
+        void checkRelease();
+      }
     }
   }, [port]);
 
@@ -94,14 +102,14 @@ export function useDesktopUpdates(port: number, daemonReady: boolean) {
   }, [check, daemonReady, preferences.check]);
 
   useEffect(() => {
-    if (!preferences.download || !offer || download?.version === offer.version
+    if (!preferences.download || offer?.kind !== "download" || download?.version === offer.version
       || automaticAttempt === offer.version || busy) return;
     setAutomaticAttempt(offer.version);
     void startDownload(offer);
   }, [automaticAttempt, busy, download, offer, preferences.download, startDownload]);
 
   const openFolder = async () => {
-    if (!download || download.version !== offer?.version) return;
+    if (!download || offer?.kind !== "download" || download.version !== offer.version) return;
     try {
       await invoke("open_path_in_explorer", { path: download.directory });
     } catch (error) {
@@ -120,7 +128,7 @@ export function useDesktopUpdates(port: number, daemonReady: boolean) {
 
   return {
     preferences, updatePreference, check, checking, checkError, reviewed, offer,
-    downloadError, busy, progress, readyDownload: download?.version === offer?.version ? download : null,
+    downloadError, busy, progress, readyDownload: offer?.kind === "download" && download?.version === offer.version ? download : null,
     startDownload, dismissed, dismiss: () => setDismissed(offer?.version ?? ""),
     openFolder, openRelease,
   };
@@ -132,15 +140,21 @@ function UpdateOffer({ update, en }: { update: Controller; en: boolean }) {
   const { offer, readyDownload, progress, busy } = update;
   if (!offer) return null;
   const number = new Intl.NumberFormat(en ? "en" : "fr", { maximumFractionDigits: 1 });
-  const size = number.format(offer.size / 1024 / 1024);
+  const size = offer.kind === "download" ? number.format(offer.size / 1024 / 1024) : null;
   return (
     <>
       <p className="update-banner-text">
         {en ? "Akasha Desktop" : "Akasha pour ordinateur"} <strong>{offer.version}</strong>
         {" · "}{offer.channel === "stable" ? "Stable" : en ? "Preview" : "Préversion"}
-        {" · "}{size} MiB
+        {size && ` · ${size} MiB`}
       </p>
-      <p className="desktop-update-filename"><code>{offer.package}</code></p>
+      {offer.kind === "download" ? (
+        <p className="desktop-update-filename"><code>{offer.package}</code></p>
+      ) : (
+        <p>{en
+          ? "Akasha could not verify a compatible package. No automatic download is available."
+          : "Akasha n’a pas pu vérifier le paquet compatible. Aucun téléchargement automatique n’est proposé."}</p>
+      )}
       {busy && progress && (
         <p role="status">
           <label>
@@ -164,11 +178,11 @@ function UpdateOffer({ update, en }: { update: Controller; en: boolean }) {
           <button type="button" className="update-banner-download-btn" onClick={() => void update.openFolder()}>
             {en ? "Show verified archive" : "Afficher l’archive vérifiée"}
           </button>
-        ) : (
+        ) : offer.kind === "download" ? (
           <button type="button" className="update-banner-download-btn" disabled={busy} onClick={() => void update.startDownload(offer)}>
             {en ? "Download update" : "Télécharger la mise à jour"}
           </button>
-        )}
+        ) : null}
         <button type="button" className="update-banner-dismiss-btn" onClick={() => void update.openRelease()}>
           {en ? "Release and installation notes" : "Version et instructions d’installation"}
         </button>
