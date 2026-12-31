@@ -1,7 +1,7 @@
 {
   "meta": {
     "product": "Akasha",
-    "version": "0.13.2",
+    "version": "0.13.3",
     "description": "Akasha local-first : contrôles de tâches et approbations, validation des résultats intermédiaires, intégration locale optionnelle avec Akasha Brain, documents sourcés, OCR et sauvegardes chiffrées.",
     "defaultPort": 3876,
     "dataDir": "~/akasha (or AKASHA_DATA_DIR)",
@@ -45,7 +45,12 @@
       "crates/akasha-store/src/memory_protection.rs",
       "crates/akasha-daemon/src/api_llm_loop/run_message.rs",
       "scripts/install.ps1",
-      "scripts/setup.ps1"
+      "scripts/setup.ps1",
+      "crates/akasha-daemon/src/memory/continuity.rs",
+      "crates/akasha-daemon/src/runtime_update.rs",
+      "apps/akasha-ui/src-tauri/src/desktop_update.rs",
+      "scripts/update.ps1",
+      "spec/dev/releases/incremental_updates.md"
     ]
   },
   "nodes": [
@@ -83,7 +88,9 @@
       "apis": [
         "akasha start",
         "akasha doctor",
-        "akasha init"
+        "akasha init",
+        "akasha update check",
+        "akasha update install"
       ]
     },
     {
@@ -195,7 +202,7 @@
       "label": "Conversation Worker",
       "layer": "agents",
       "crate": "akasha-daemon/agents",
-      "description": "Direct-mode worker: LLM chat loop with tool calls (TOOL: lines), memory recall, final reply. Implementation: run_message_via_llm in api_llm_loop + api_tool_dispatch."
+      "description": "Direct-mode worker: LLM chat loop with tool calls (TOOL: lines), memory recall, final reply. Implementation: run_message_via_llm in api_llm_loop + api_tool_dispatch. Session continuity retains confirmed revisions and formatting constraints across digressions."
     },
     {
       "id": "specialists",
@@ -538,6 +545,18 @@
       "description": "User-scoped daemon inventory and identity-checked termination; excludes zombies and protects host details against foreign web origins.",
       "apis": [
         "GET /api/status"
+      ]
+    },
+    {
+      "id": "desktop-updates",
+      "label": "Desktop updates",
+      "layer": "ops",
+      "crate": "akasha-daemon / akasha-ui / scripts/update.ps1",
+      "description": "The daemon checks for updates. Windows CPU and CUDA clients share a channel and preferences with the CLI. The updater verifies files, waits for idle, safeguards the profile and checks both processes after restart.",
+      "apis": [
+        "GET /api/update/status",
+        "POST /api/update/check (portable)",
+        "POST /api/update/preferences (portable)"
       ]
     }
   ],
@@ -1033,6 +1052,36 @@
       "from": "local-processes",
       "to": "http-api",
       "label": "status"
+    },
+    {
+      "id": "update-0",
+      "from": "http-api",
+      "to": "desktop-updates",
+      "label": "update status"
+    },
+    {
+      "id": "update-1",
+      "from": "ui-tauri",
+      "to": "desktop-updates",
+      "label": "consent"
+    },
+    {
+      "id": "update-2",
+      "from": "ui-cli",
+      "to": "desktop-updates",
+      "label": "check or install"
+    },
+    {
+      "id": "update-3",
+      "from": "desktop-updates",
+      "to": "local-processes",
+      "label": "restart and validate"
+    },
+    {
+      "id": "update-4",
+      "from": "desktop-updates",
+      "to": "ui-tauri",
+      "label": "reopen"
     }
   ],
   "flows": [
@@ -1387,6 +1436,20 @@
         "vault",
         "account-operation",
         "task-store",
+        "ui-tauri"
+      ]
+    },
+    {
+      "id": "flow-desktop-update",
+      "name": "Desktop update and recovery",
+      "description": "Check the configured feed and prepare verified files. On consent at an idle start, update the Windows client and daemon together. Restore the previous version if either fails verification.",
+      "steps": [
+        "ui-tauri",
+        "http-api",
+        "desktop-updates",
+        "local-processes",
+        "http-api",
+        "desktop-updates",
         "ui-tauri"
       ]
     }
