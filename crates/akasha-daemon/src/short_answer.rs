@@ -679,7 +679,7 @@ pub(crate) async fn run(
         let safe_question = privacy.redact(question);
         let bundle = review.filter(|_| buffer && prefix.is_none())
             .and_then(|reply| crate::inline_reply::bundle::Bundle::for_request(reply, &safe_question, &request));
-        let facts_request = bundle.as_ref().map(|plan| plan.facts(&request));
+        let bundle_request = bundle.as_ref().map(|plan| plan.first_request(&request));
         model_turns = 1;
         let Some(mut response) = generate(
             bus,
@@ -689,7 +689,7 @@ pub(crate) async fn run(
             session_id,
             usage_store,
             &plan,
-            facts_request.as_ref().or(checked_input.as_ref()).unwrap_or(&request),
+            bundle_request.as_ref().or(checked_input.as_ref()).unwrap_or(&request),
             prefix.as_deref(),
             buffer,
             review.is_some(),
@@ -707,12 +707,17 @@ pub(crate) async fn run(
         }
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
-        let candidate = response.as_ref().ok().filter(|answer| {
-            bundle.is_some() || review.is_some_and(|reply| {
-                !privacy.contains(answer) && reply.needs_review(question, answer)
-            })
+        let assembled = response.as_ref().ok().and_then(|draft| {
+            bundle.as_ref()?.complete(draft, &privacy)
         });
-        if let Some(draft) = candidate {
+        let candidate = response.as_ref().ok().filter(|answer| {
+            assembled.is_none() && (bundle.is_some() || review.is_some_and(|reply| {
+                !privacy.contains(answer) && reply.needs_review(question, answer)
+            }))
+        });
+        if let Some(text) = assembled {
+            response = Ok(text);
+        } else if let Some(draft) = candidate {
             let budget = match usage_store {
                 Some(store) => store.session_budget_error(session_id).await,
                 None => None,
@@ -725,9 +730,9 @@ pub(crate) async fn run(
                 if !crate::document_import::active(path, task_id) {
                     return;
                 }
-                let check = match bundle.as_ref() {
-                    Some(plan) => plan.write(&request, draft, &privacy),
-                    None => crate::inline_reply::review::check_request(&request, draft, &privacy),
+                let (check, prepared) = match bundle.as_ref() {
+                    Some(plan) => plan.writer(&request, draft, &privacy),
+                    None => (crate::inline_reply::review::check_request(&request, draft, &privacy), None),
                 };
                 model_turns += 1;
                 let Some(checked) = generate(
@@ -748,7 +753,13 @@ pub(crate) async fn run(
                 else {
                     return;
                 };
-                response = checked;
+                response = match (bundle.as_ref(), prepared) {
+                    (Some(job), Some(data)) => checked.and_then(|text| {
+                        job.assemble(&text, data).ok_or_else(||
+                            "Les blocs générés sont incomplets ou incompatibles.".to_owned())
+                    }),
+                    _ => checked,
+                };
             }
         }
         match response {

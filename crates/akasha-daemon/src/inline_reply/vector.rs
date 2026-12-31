@@ -117,6 +117,24 @@ fn text(out: &mut String, mut row: &str) -> Option<()> {
     Some(())
 }
 
+// Inside a requested SVG fence the language marker is sometimes
+// consumed by the fence itself. Two explicit dimensions followed by
+// drawing primitives are still unambiguous. Never infer a dimension.
+pub(super) fn is_compact(body: &str) -> bool {
+    let mut fields = body.split_whitespace();
+    match fields.next() {
+        Some("svg") => true,
+        Some(w) if w.parse::<f64>().is_ok() => {
+            fields.next().is_some_and(|h| h.parse::<f64>().is_ok())
+                && matches!(
+                    fields.next(),
+                    Some("rect" | "line" | "ellipse" | "circle" | "text")
+                )
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn expand(body: &str) -> Option<String> {
     if body.len() > MAX_BYTES {
         return None;
@@ -126,8 +144,11 @@ pub(super) fn expand(body: &str) -> Option<String> {
         .map(|s| s.trim_start_matches([' ', '\t']))
         .filter(|s| !s.is_empty());
     let mut header = rows.next()?;
-    if field(&mut header)? != "svg" {
+    if !is_compact(body) {
         return None;
+    }
+    if header.split_whitespace().next() == Some("svg") {
+        field(&mut header)?;
     }
     let w = number(&mut header, "width", f64::MIN_POSITIVE, 4096.)?;
     let h = number(&mut header, "height", f64::MIN_POSITIVE, 4096.)?;
@@ -234,6 +255,18 @@ mod tests {
         ] {
             assert!(expand(&format!("svg 32 64\n{row}")).is_none(), "{row}");
         }
+    }
+
+    #[test]
+    fn svg_language_in_fence_does_not_require_a_duplicate_marker() {
+        let bare = "92 64\nrect 0 0 10 5 blue";
+        assert_eq!(
+            expand(bare).unwrap(),
+            expand(&format!("svg {bare}")).unwrap()
+        );
+        assert!(!is_compact("92 64\nnot an image"));
+        assert!(!is_compact("<svg height=\"10\"></svg>"));
+        assert!(expand("92\nrect 0 0 10 5 blue").is_none());
     }
 
     #[test]
