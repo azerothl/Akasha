@@ -423,7 +423,7 @@ async fn generate(
     request: &CompletionRequest,
     prefix: Option<&str>,
     buffer: bool,
-    draft: bool,
+    reviewable: bool,
     round: u32,
 ) -> Option<Result<String, String>> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -513,12 +513,16 @@ async fn generate(
         })), &Utc::now().to_rfc3339());
     }
     Some(match response {
-        // Truncated drafts are not answers. Use an absent candidate so the
+        // Truncated candidates are not answers. Use an absent candidate so the
         // final pass can still run on the original, already-redacted request.
-        Ok(Ok((response, _))) if draft && response.done_reason.as_deref() == Some("length") => {
+        Ok(Ok((response, _)))
+            if reviewable && response.done_reason.as_deref() == Some("length") =>
+        {
             Ok(String::new())
         }
-        Ok(Err(error)) if draft && crate::inline_reply::review::incomplete_text(request, &error) => {
+        Ok(Err(error))
+            if reviewable && crate::inline_reply::review::incomplete_text(request, &error) =>
+        {
             Ok(String::new())
         }
         Ok(Ok((response, _))) => {
@@ -665,8 +669,7 @@ pub(crate) async fn run(
         let buffer = inline_contract || privacy.active();
         let review = inline
             .as_ref()
-            .filter(|reply| local_route && reply.needs_review(question));
-        let first = review.map(|reply| reply.draft(&request));
+            .filter(|reply| local_route && reply.reviewable());
         model_turns = 1;
         let Some(mut response) = generate(
             bus,
@@ -676,23 +679,30 @@ pub(crate) async fn run(
             session_id,
             usage_store,
             &plan,
-            first.as_ref().unwrap_or(&request),
+            &request,
             prefix.as_deref(),
             buffer,
-            first.is_some(),
+            review.is_some(),
             model_turns,
         )
         .await
         else {
             return;
         };
-        if let (Some(_), Ok(draft)) = (review, &response) {
+        // Inspect only a complete, buffered candidate. The original, masked
+        // request is authoritative, and every review is budgeted separately.
+        let candidate = response.as_ref().ok().filter(|answer| {
+            review.is_some_and(|reply| {
+                !privacy.contains(answer) && reply.needs_review(question, answer)
+            })
+        });
+        if let Some(draft) = candidate {
             let budget = match usage_store {
                 Some(store) => store.session_budget_error(session_id).await,
                 None => None,
             };
             if let Some(reason) = budget {
-                // In particular a compact data-only draft must never be shown.
+                // Do not release an unchecked candidate on budget exhaustion.
                 budget_error = Some(reason);
                 response = Err(reason.to_owned());
             } else {
@@ -723,7 +733,11 @@ pub(crate) async fn run(
             }
         }
         match response {
-            Ok(answer) if crate::inline_reply::review::usable(&answer) => {
+            Ok(answer)
+                if crate::inline_reply::review::usable(&answer)
+                    && (!inline_contract
+                        || !crate::chat_contract::unfinished_action_promise(question, &answer)) =>
+            {
                 let rendered = inline.as_ref().map(|plan| plan.finish(question, &answer));
                 let answer = crate::memory::continuity::render_prefix(
                     prefix.as_deref(),

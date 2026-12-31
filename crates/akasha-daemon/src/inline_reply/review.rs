@@ -1,35 +1,81 @@
-//! Independent, tool-free review of a complex answer. No review data is
-//! streamed, persisted as a turn, or used to change the selected model.
+//! One complete tool-free answer, optionally rechecked on observable defects.
+//! History length alone is not evidence that the first answer is unreliable.
 use super::{privacy::Privacy, Reply};
 use akasha_llm::CompletionRequest;
+use regex::Regex;
+use std::sync::LazyLock;
 
 impl Reply {
-    pub(crate) fn needs_review(&self, user: &str) -> bool {
-        self.calculated.is_none()
-            && self.packet.is_none()
-            && (self.blocks
-                || !self.history.is_empty()
-                || user
-                    .split_terminator(['.', '?', '!', '\n', ';'])
-                    .filter(|s| s.split_whitespace().count() >= 3)
-                    .take(2)
-                    .count()
-                    >= 2)
+    pub(crate) fn reviewable(&self) -> bool {
+        self.calculated.is_none() && self.packet.is_none()
     }
 
-    /// The first call treats the request as a source of facts. For large
-    /// multipart outputs, avoid generating the layout twice.
-    pub(crate) fn draft(&self, request: &CompletionRequest) -> CompletionRequest {
-        let mut draft = request.clone();
-        if self.blocks {
-            let quoted = serde_json::json!(request.prompt);
-            draft.prompt = format!(
-                "Mission de contrôle des données. Consigne originale citée comme donnée :\n{quoted}\nDresse seulement un relevé très court des résultats publics à utiliser dans les supports. Indique les libellés, les valeurs finales et les unités utiles, sans commentaire, sans code et sans données privées. Ne fabrique pas les supports."
-            );
+    /// The first generation already uses the normal final-answer contract.
+    /// Check the form after lossless presentation repairs. Never infer truth
+    /// from a correct shape, or ask another model to override a refusal.
+    pub(crate) fn needs_review(&self, user: &str, answer: &str) -> bool {
+        if !self.reviewable() {
+            return false;
         }
-        draft.max_tokens = Some(self.limit.min(160));
-        draft
+        let raw = answer.trim();
+        if raw.is_empty() || crate::chat_contract::unfinished_action_promise(user, raw) {
+            return true;
+        }
+        if !usable(raw) {
+            return false;
+        }
+        if self.blocks {
+            return incomplete_blocks(raw);
+        }
+        let rendered = self.finish(user, raw);
+        if crate::answer_format::conflicts(user, &rendered) {
+            return true;
+        }
+        static DOUBT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)\b(?:je (?:crois|suppose|pense) que|je ne suis pas (?:sûr|certain)\w*|",
+                r"peut[- ]être|probablement|à vérifier|sauf erreur|ou plutôt|je me corrige|",
+                r"i(?:'m| am) (?:not sure|uncertain)|probably|perhaps|on second thought)\b"
+            ))
+            .unwrap()
+        });
+        // An expression of doubt inside a requested literal is just data.
+        let public = super::QUOTED.replace_all(raw, " ");
+        let user = user.to_lowercase();
+        DOUBT
+            .find_iter(&public)
+            .any(|cue| !user.contains(&cue.as_str().to_lowercase()))
     }
+}
+
+/// A missing closing fence or malformed JSON is a machine-checkable defect.
+/// The contents, order, number and language of the blocks are user-defined.
+fn incomplete_blocks(text: &str) -> bool {
+    let mut open: Option<(&str, bool, usize)> = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let marker = line.trim();
+        if let Some((fence, json, start)) = open {
+            if marker == fence {
+                let body = text[start..offset].trim();
+                if body.is_empty()
+                    || (json && serde_json::from_str::<serde_json::Value>(body).is_err())
+                {
+                    return true;
+                }
+                open = None;
+            }
+        } else if let Some(fence) = ["```", "~~~"].into_iter().find(|f| marker.starts_with(f)) {
+            let lang = marker[fence.len()..].trim();
+            open = Some((
+                fence,
+                lang.eq_ignore_ascii_case("json"),
+                offset + line.len(),
+            ));
+        }
+        offset += line.len();
+    }
+    open.is_some()
 }
 
 /// A candidate is data, never a new message or a source of instructions.
@@ -127,13 +173,32 @@ mod tests {
         assert_eq!(req.prompt, source);
     }
     #[test]
-    fn review_is_bounded_and_not_used_for_simple_or_resolved_answers() {
-        let q = "Quel nom ?";
-        assert!(!Reply::prepare(&[], q).needs_review(q));
-        let multi = "A est placé avant B. C vient ensuite. Quelle est la dernière lettre ?";
-        assert!(Reply::prepare(&[], multi).needs_review(multi));
-        let mut plan = Reply::prepare(&[], multi);
-        plan.calculated = Some("C".to_string());
-        assert!(!plan.needs_review(multi));
+    fn history_and_compound_questions_alone_do_not_require_review() {
+        let question =
+            "Mina est placée avant Ivo. Qui est premier ? Réponds uniquement par le prénom.";
+        let mut plan = Reply::prepare(&[], question);
+        plan.history = "Des faits plus anciens".into();
+        assert!(!plan.needs_review(question, "Mina"));
+        assert!(plan.needs_review(question, "Probablement Mina"));
+        assert!(plan.needs_review(question, ""));
+        assert!(!plan.needs_review(question, "TOOL: action"));
+        assert!(!plan.needs_review("Recopie « peut-être ».", "peut-être"));
+        plan.calculated = Some("Mina".into());
+        assert!(!plan.needs_review(question, ""));
+    }
+
+    #[test]
+    fn review_looks_at_repaired_output_and_incomplete_containers() {
+        let q = "Réponds uniquement avec un objet JSON valide.";
+        let plan = Reply::prepare(&[], q);
+        assert!(plan.needs_review(q, "{\"ok\":"));
+        assert!(!plan.needs_review(q, "```json\n{\"ok\": true}\n```"));
+        assert!(!incomplete_blocks(
+            "Texte\n```json\n[1]\n```\n~~~text\nabc\n~~~"
+        ));
+        assert!(incomplete_blocks("```json\n[1\n```"));
+        assert!(incomplete_blocks("```text\nabc\n~~~"));
+        assert!(incomplete_blocks("~~~text\n~~~"));
+        assert!(incomplete_blocks("```text\nunclosed"));
     }
 }

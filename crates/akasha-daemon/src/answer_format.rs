@@ -238,6 +238,39 @@ fn columns(q: &str, text: &str) -> Option<String> {
     Some(fields.join(sep))
 }
 
+/// Only explicit, mechanically checkable contradictions justify another
+/// generation. A lack of a repair, or a negative answer, is not a defect.
+pub(crate) fn conflicts(request: &str, answer: &str) -> bool {
+    let Some(q) = instruction(request) else {
+        return false;
+    };
+    let value = answer.trim();
+    if q.contains("json") && value.starts_with(['[', '{']) {
+        return serde_json::from_str::<serde_json::Value>(value).is_err();
+    }
+    if ABSTAIN.is_match(value) {
+        return false;
+    }
+    if q.contains("json") {
+        return serde_json::from_str::<serde_json::Value>(value).is_err();
+    }
+    if q.contains("sans espace") && value.contains(char::is_whitespace) {
+        return true;
+    }
+    if (q.contains("un seul mot") || q.contains("mot seul")) && value.split_whitespace().count() > 1
+    {
+        return true;
+    }
+    if q.contains("un seul entier") || q.contains("entier seul") {
+        let digits = value.strip_prefix(['+', '-', '−']).unwrap_or(value);
+        return digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    if (q.contains("une seule ligne") || q.contains("une ligne")) && value.lines().count() > 1 {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
     if reply.len() > 8192 {
         return None;
@@ -280,6 +313,17 @@ pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn review_checks_declared_shape_and_respects_abstention() {
+        let q = "Réponds uniquement par un seul entier.";
+        assert!(!conflicts(q, "−13"));
+        assert!(conflicts(q, "13 ou 14"));
+        assert!(!conflicts(q, "Données insuffisantes."));
+        assert!(!conflicts("Explique avec un seul entier.", "Il y en a 13."));
+        assert!(conflicts("Donne un seul mot.", "Deux mots"));
+        assert!(!conflicts("Donne un seul mot.", "Non"));
+    }
+
     #[test]
     fn unquotes_valid_json_without_rewriting_string_or_number() {
         let q = "Restitue un tableau JSON sans autre texte.";
