@@ -116,7 +116,11 @@ fn value<'a>(row: &mut &'a str, attr: &str) -> Option<&'a str> {
         name == attr
             || matches!(
                 (name, attr),
-                ("w", "width") | ("h", "height") | ("anchor" | "ancrage", "text-anchor")
+                ("w" | "largeur", "width")
+                    | ("h" | "hauteur", "height")
+                    | ("rayon", "r")
+                    | ("couleur", "fill" | "stroke")
+                    | ("anchor" | "ancrage", "text-anchor")
             )
     };
     if named(token) {
@@ -483,6 +487,22 @@ mod tests {
         .unwrap();
         assert!(svg.contains(r#"dx="-"#));
     }
+    #[test]
+    fn labelled_fields_accept_the_same_names_as_the_generation_guide() {
+        let french = "rect x=1 y=2 largeur=55 hauteur=4 couleur=#456789\ncircle cx=4 cy=9 rayon=2 couleur=green\nline 4 9 10 5 couleur=red\ntext x=7 y=18 ancrage=start largeur=5";
+        let expected = "svg 95 25\nrect 1 2 55 4 #456789\ncircle 4 9 2 green\nline 4 9 10 5 red\ntext 7 18 start largeur=5";
+        let spec = r#"3. Bloc svg — width="95" height="25"."#;
+        let restored = restore_canvas(spec, french).unwrap();
+        assert_eq!(expand(&restored).unwrap(), expand(expected).unwrap());
+        for invalid in [
+            french.replace("largeur=55", "hauteur=55"),
+            french.replace("rayon=2", "rayon=-2"),
+            french.replace("couleur=green", "couleur=url(#a)"),
+        ] {
+            assert!(restore_canvas(spec, &invalid).is_none());
+        }
+    }
+
     #[test]
     fn accepts_named_anchors_but_not_invented_coordinates() {
         let expected = expand("svg 320 88\ntext 26 45 start Test").unwrap();
