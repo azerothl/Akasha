@@ -3,22 +3,14 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-fn instruction(request: &str) -> Option<String> {
+fn unquoted_instruction(request: &str) -> Option<String> {
     static QUOTES: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"«[^«»]*»|“[^“”]*”|"[^"]*"|\x60[^\x60]*\x60"#).unwrap());
-    static HINT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-        r"(?i)\b(?:uniquement|seulement|exactement|sans (?:texte|commentaire|explication|markdown|libellé|espace|unité)|",
-        r"au format|format (?:strict|exact|attendu)|sous la forme|une (?:seule )?ligne|",
-        r"(?:mot|entier|nombre|prénom|code|json) seul|un seul (?:mot|entier|nombre)|",
-        r"(?:objet|tableau) json|séparés? par|séparées? par|rien d.autre)\b"
-    )).unwrap()
-    });
     if request.len() > 4096 {
         return None;
     }
     let text = QUOTES.replace_all(request, " ");
-    if text.contains(['«', '»', '“', '”', '"', '\x60']) || !HINT.is_match(&text) {
+    if text.contains(['«', '»', '“', '”', '"', '\x60']) {
         return None;
     }
     let q = text.to_lowercase();
@@ -40,6 +32,22 @@ fn instruction(request: &str) -> Option<String> {
         return None;
     }
     Some(q)
+}
+
+fn instruction(request: &str) -> Option<String> {
+    static HINT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+        r"(?i)\b(?:uniquement|seulement|exactement|sans (?:texte|commentaire|explication|markdown|libellé|espaces?|unité)|",
+        r"au format|format (?:strict|exact|attendu)|sous la forme|une (?:seule )?ligne|",
+        r"(?:mot|entier|nombre|prénom|code|json) seul|un seul (?:mot|entier|nombre)|",
+        r"(?:objet|tableau) json|séparés? par|séparées? par|rien d.autre)\b"
+    )).unwrap()
+    });
+    unquoted_instruction(request).filter(|s| HINT.is_match(s))
+}
+
+pub(crate) fn allow_concise(request: &str) -> bool {
+    unquoted_instruction(request).is_some()
 }
 
 pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.";
@@ -185,11 +193,39 @@ fn clock(text: &str, sep: char) -> Option<String> {
     Some(format!("{h:02}{sep}{}", &c[2]))
 }
 
+// Preserve the literal delimiter. Only remove whitespace when the
+// request explicitly forbids it and all fields are already single atoms.
+fn compact_fields(q: &str, text: &str) -> Option<String> {
+    if !q.contains("sans espace") || q.contains("csv") || text.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut delimiters = q.split_whitespace().filter(|s| {
+        s.chars().count() == 1
+            && s.chars()
+                .all(|ch| !ch.is_alphanumeric() && !".!?:".contains(ch))
+            && text.contains(*s)
+    });
+    let sep = delimiters.next()?;
+    if delimiters.any(|d| d != sep) {
+        return None;
+    }
+    let fields = text.split(sep).map(str::trim).collect::<Vec<_>>();
+    if fields.iter().any(|s| {
+        s.is_empty()
+            || !s
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || "_-'’".contains(ch))
+    }) {
+        return None;
+    }
+    Some(fields.join(sep))
+}
+
 fn columns(q: &str, text: &str) -> Option<String> {
-    let (delimiter, sep) = if q.contains(" | ") {
-        ('|', " | ")
-    } else if q.contains('|') && q.contains("sans espace") {
+    let (delimiter, sep) = if q.contains('|') && q.contains("sans espace") {
         ('|', "|")
+    } else if q.contains(" | ") {
+        ('|', " | ")
     } else if q.contains("point-virgule et une espace") {
         (';', "; ")
     } else if q.contains("virgule") && q.contains("sans espace") && !q.contains("décimale") {
@@ -291,7 +327,9 @@ pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
         return None;
     }
     let text = candidate(raw)?;
-    let result = if q.contains("hh:mm") {
+    let result = if let Some(fields) = compact_fields(&q, text) {
+        Some(fields)
+    } else if q.contains("hh:mm") {
         clock(text, ':').or_else(|| columns(&q, text))
     } else if q.contains("hhhmm") {
         clock(text, 'h')
@@ -307,7 +345,13 @@ pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
         number(&q, text)
     } else {
         let plain = unmark(raw);
-        (!plain.is_empty() && !plain.contains('\n')).then(|| plain.to_owned())
+        // Keep punctuation in quoted/verbatim content. Remove a heading
+        // only if candidate found a unique, explicit final answer.
+        if !raw.ends_with('.') && text != plain && !text.is_empty() && !text.contains('\n') {
+            Some(text.to_owned())
+        } else {
+            (!plain.is_empty() && !plain.contains('\n')).then(|| plain.to_owned())
+        }
     }?;
     (result != raw && !result.is_empty()).then_some(result)
 }
@@ -366,6 +410,26 @@ mod tests {
     }
     #[test]
     fn clocks_and_requested_spacing() {
+        assert_eq!(
+            render("Deux mots séparés par | sans espaces.", "ici | là").as_deref(),
+            Some("ici|là")
+        );
+        assert_eq!(
+            render("Deux mots reliés par • sans espaces.", "un • deux").as_deref(),
+            Some("un•deux")
+        );
+        assert_eq!(
+            render("Deux mots reliés par • sans espaces.", "un mot • deux"),
+            None
+        );
+        assert_eq!(
+            render("Un seul mot.", "Réponse : **cèdre**").as_deref(),
+            Some("cèdre")
+        );
+        assert_eq!(
+            render("Un seul mot.", "Inconnu.\nRéponse finale : cèdre"),
+            None
+        );
         let q = "Donne le début au format HH:MM.";
         assert_eq!(render(q, "7 h 04").as_deref(), Some("07:04"));
         assert_eq!(render(q, "26 h 04"), None);

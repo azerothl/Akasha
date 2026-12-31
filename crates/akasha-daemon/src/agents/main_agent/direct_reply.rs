@@ -4,18 +4,29 @@ use crate::{inline_reply, memory::ShortTermStore};
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
 
+// Check every independent request, including commands after a text operation.
+static CLAUSE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[.!?;\n]|\b(?:puis|ensuite|et|and|then)\b").unwrap());
+
+static OPERAND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:cette liste|ces données|ce texte|ci-dessus|ci-dessous|",
+        r"(?:les données|la liste|le texte) (?:fourni\w*|précédent\w*))\b"
+    ))
+    .unwrap()
+});
+
 pub(super) async fn eligible(
     message: &str,
     session_id: &str,
     memory: Option<&ShortTermStore>,
 ) -> bool {
-    if inline_reply::inline_only(message) {
-        return true;
-    }
-    if message.len() > 4096 || message.contains(['\0', '\x60']) {
+    let inline = inline_reply::inline_only(message);
+    if !inline && (message.len() > 4096 || message.contains(['\0', '\x60'])) {
         return false;
     }
-    let unquoted = inline_reply::QUOTED.replace_all(message, " ");
+    // Keep a position for each quoted operand without inspecting its verbs.
+    let unquoted = inline_reply::QUOTED.replace_all(message, " \u{fffc} ");
     let plain = reply_wording(&unquoted);
     // A strict output format also occurs on tool and programming requests.
     // Keep these checks ahead of both the standalone and follow-up shortcuts.
@@ -49,33 +60,58 @@ pub(super) async fn eligible(
     let subject = REFLEXIVE.replace_all(&plain, " ");
     let active = ACTIVITY.replace_all(&subject, " ");
     let flags = crate::api::compute_message_intent_flags(&active);
-    if flags.code_generation
-        || flags.image_generation
-        || flags.save_file
-        || flags.camera_or_mic
+    // The camera detector is anchored to the beginning of a request.
+    // A reply format never suppresses a separate capture or account request.
+    if flags.camera_or_mic
         || flags.social_feed_fetch
         || flags.github_with_vault
-        || EXECUTION.is_match(&unquoted)
+        || CLAUSE
+            .split(&unquoted)
+            .flat_map(|s| s.split(','))
+            .skip(1)
+            .any(|s| {
+                s.len() >= 12 && crate::api::compute_message_intent_flags(s.trim()).camera_or_mic
+            })
     {
         return false;
     }
-    if inline_reply::constrained(message, false) {
-        return true;
+    if !inline
+        && (flags.code_generation
+            || flags.image_generation
+            || flags.save_file
+            || EXECUTION.is_match(&unquoted))
+    {
+        return false;
     }
-    match evidence(message, &active, &flags) {
+    let decision = evidence(message, &active, &flags, inline, &EXECUTION);
+    match decision {
         Evidence::Supplied => return true,
-        Evidence::FollowUp => {}
+        Evidence::FollowUp | Evidence::Collection | Evidence::Contextual(_) => {}
         Evidence::Unknown if memory.is_some() && inline_reply::constrained(message, true) => {}
         Evidence::Unknown | Evidence::Blocked => return false,
     }
     let Some(memory) = memory else { return false };
     let turns = memory.get_turns(session_id).await;
+    if let Evidence::Contextual(topic) = decision {
+        return inline_reply::anchored(&turns, message, &topic);
+    }
+    if matches!(decision, Evidence::Collection) {
+        // A bare reference can only bind to the last user-supplied collection.
+        // Never skip an intervening user turn, a reset or a gap in history.
+        let h = inline_reply::history(&turns, message);
+        return h.last().is_some_and(|s| {
+            let fact = inline_reply::declaration(s);
+            collection(&fact) && inline_reply::retained(&h, message, &fact)
+        });
+    }
     inline_reply::related(&turns, message)
 }
 
 enum Evidence {
     Supplied,
     FollowUp,
+    Collection,
+    Contextual(String),
     Unknown,
     // A prior message cannot make an action or a lookup into a text reply.
     Blocked,
@@ -100,14 +136,77 @@ fn reply_wording(plain: &str) -> Cow<'_, str> {
     WORDING.replace_all(plain, "réponds")
 }
 
-fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) -> Evidence {
-    if plain.contains(['«', '»', '“', '”', '"'])
-        || inline_reply::needs_lookup(plain)
-        || inline_reply::EXTERNAL.is_match(message)
-        || super::is_external_info_request(plain)
-        || crate::api_llm_loop::chat_context::web_read_intent(plain).0
-        || crate::consumer_workflow::runtime_version_request(message)
-        || crate::consumer_workflow::recipe_prompt(message).is_some()
+// A format, a number in a question or an arbitrary old fact is insufficient.
+// Use the same user declarations as the actual history sent to the model.
+fn collection(text: &str) -> bool {
+    let sequence = |s: &str| {
+        s.split([',', ';', '|', '\n'])
+            .filter(|item| item.chars().any(char::is_alphanumeric))
+            .nth(1)
+            .is_some()
+    };
+    let mut rows = 0;
+    let mut lists = 0;
+    for s in text.split(['.', '!', '?', '\n']) {
+        let pair = s.split_once([':', '=']).filter(|(k, v)| {
+            k.chars().any(char::is_alphabetic) && v.chars().any(char::is_alphanumeric)
+        });
+        if pair.is_some_and(|(_, values)| sequence(values))
+            || inline_reply::QUOTED
+                .find_iter(s)
+                .any(|q| sequence(q.as_str()))
+        {
+            lists += 1;
+        } else if pair.is_some() {
+            rows += 1;
+        }
+    }
+    lists == 1 || (lists == 0 && rows > 1)
+}
+
+// Inspect the whole matched action, not just its first word. The shared
+// detector matches an explicit operation on a resource as a single phrase.
+fn local_edit(clause: &str, action: regex::Match<'_>, inline: bool) -> bool {
+    if !matches!(
+        action.as_str().to_lowercase().as_str(),
+        "supprime" | "efface" | "renomme" | "modifie" | "copie" | "déplace" | "ajoute"
+    ) {
+        return false;
+    }
+    // The collection must be the scope of the operation, not its target
+    // ("de cette liste" versus a request to delete the list itself).
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(&format!(
+            r"(?i)\b(?:dans|de|à|sur) (?:(?:ta|cette|la) réponse\b|(?:le |ce )?chat\b|{})",
+            OPERAND.as_str()
+        ))
+        .unwrap()
+    });
+    static DESTINATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:mon|ma|mes|nos|notre|vers|chez|dans|sur|à|au|aux)\b").unwrap()
+    });
+    let object = &clause[action.end()..];
+    let scope = SCOPE.replace_all(clause, " ");
+    let destination = SCOPE.replace_all(object, " ");
+    (inline || matches!(scope, Cow::Owned(_)) || object.contains('\u{fffc}') || collection(object))
+        && !DESTINATION.is_match(&destination)
+}
+
+fn evidence(
+    message: &str,
+    plain: &str,
+    flags: &crate::api::MessageIntentFlags,
+    inline: bool,
+    execution: &Regex,
+) -> Evidence {
+    if !inline
+        && (plain.contains(['«', '»', '“', '”', '"'])
+            || inline_reply::needs_lookup(plain)
+            || inline_reply::EXTERNAL.is_match(message)
+            || super::is_external_info_request(plain)
+            || crate::api_llm_loop::chat_context::web_read_intent(plain).0
+            || crate::consumer_workflow::runtime_version_request(message)
+            || crate::consumer_workflow::recipe_prompt(message).is_some())
     {
         return Evidence::Blocked;
     }
@@ -121,7 +220,7 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
             r"(?:le|la|un|une|du|de|au|cette|chaque|son|sa) ",
             r"(?:poste|commande|réserve|programme|sauvegarde|recherche|copie|partage)|",
             r"n['’]ajoute (?:rien|pas de (?:texte|commentaire|titre|ponctuation|précision)|aucun (?:mot|commentaire|titre))|",
-            r"ne (?:publie|partage) (?:pas|jamais|rien)|sans (?:publier|partager))\b"
+            r"ne (?:(?:l['’]|les? |la ))?(?:envoie|publie|partage) (?:pas|jamais|rien)|sans (?:envoyer|publier|partager))\b"
         ))
         .unwrap()
     });
@@ -148,11 +247,73 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
         .unwrap()
     });
     let actions = NON_ACTION.replace_all(plain, " ");
-    if RESOURCE.is_match(plain)
-        || inline_reply::OPERATE.is_match(&actions)
-        || OPERATION.is_match(&actions)
-    {
+    // Negative persistence instructions are part of the chat-only contract.
+    // Exempt only that phrase. A separate send, lookup or write remains visible.
+    static NO_WRITE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:ne (?:crée|enregistre|mets|sauvegarde|écris) (?:rien|aucun fichier|pas de fichier)|sans (?:rien )?(?:créer|écrire|enregistrer|sauvegarder))\b").unwrap()
+    });
+    let actions = if inline {
+        NO_WRITE.replace_all(&actions, " ")
+    } else {
+        Cow::Borrowed(actions.as_ref())
+    };
+    let mut edit = false;
+    let mut premise = None;
+    for clause in CLAUSE.split(&actions) {
+        // A chat-only contract already fixes the destination. It can ask for
+        // several blocks and contain drafting imperatives or output filenames.
+        // Keep the shared checks for independent requests to read/write/send.
+        for action in
+            inline_reply::OPERATE
+                .find_iter(clause)
+                .chain(OPERATION.find_iter(clause).filter(|m| {
+                    !inline || {
+                        let object = &clause[m.end()..];
+                        execution.is_match(object)
+                            || (RESOURCE.is_match(object) && !local_edit(clause, *m, true))
+                    }
+                }))
+        {
+            if !local_edit(clause, action, inline) {
+                // A transformation in the premise of a question needs both
+                // evidence for its operands and a separate output clause.
+                // Inspect the destination after the verb, not a preamble.
+                let object = &clause[action.end()..];
+                if !inline
+                    && premise.is_none()
+                    && local_edit(clause, action, true)
+                    && plain.split_once('?').is_some_and(|(lead, tail)| {
+                        lead.contains(clause) && !tail.trim().is_empty()
+                    })
+                {
+                    premise = Some(object.to_owned());
+                    continue;
+                }
+                return Evidence::Blocked;
+            }
+            edit = true;
+        }
+    }
+    if inline {
+        return Evidence::Supplied;
+    }
+    if RESOURCE.is_match(plain) {
         return Evidence::Blocked;
+    }
+    if let Some(topic) = premise {
+        return if !edit
+            && !flags.transport
+            && !flags.geolocation_distance
+            && !flags.external_info
+            && !message.contains("://")
+        {
+            Evidence::Contextual(topic)
+        } else {
+            Evidence::Blocked
+        };
+    }
+    if !edit && inline_reply::constrained(message, false) {
+        return Evidence::Supplied;
     }
     // The global classifier matches substrings such as "cours " in "parcours ".
     // Recheck only that flag, retaining the whole wording for all other checks.
@@ -168,6 +329,9 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
         // A broad topic flag in the premise is weaker than a request for
         // live input. Only allow the follow-up with evidence in this session,
         // after checking actions and live input across the entire message.
+        if edit {
+            return Evidence::Blocked;
+        }
         if let Some((_, tail)) = plain.split_once(',') {
             let query = tail.trim_start();
             let intent = crate::api::compute_message_intent_flags(query);
@@ -180,12 +344,39 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
                 return Evidence::FollowUp;
             }
         }
+        if !flags.transport
+            && !flags.geolocation_distance
+            && inline_reply::constrained(message, true)
+        {
+            if let Some((premise, _)) = plain
+                .trim_end_matches(['.', '!', '?'])
+                .rsplit_once(['.', '!', '?'])
+            {
+                return Evidence::Contextual(premise.to_owned());
+            }
+        }
         return Evidence::Blocked;
+    }
+    if edit {
+        return if collection(&inline_reply::declaration(message)) {
+            Evidence::Supplied
+        } else {
+            Evidence::Collection
+        };
     }
     if inline_reply::privacy::Privacy::from_sources([message]).active() {
         return Evidence::Supplied;
     }
-    reply_evidence(plain, inline_reply::QUOTED.is_match(message))
+    let evidence = reply_evidence(plain, inline_reply::QUOTED.is_match(message));
+    if matches!(evidence, Evidence::Unknown | Evidence::FollowUp) && OPERAND.is_match(plain) {
+        if collection(&inline_reply::declaration(message)) {
+            return Evidence::Supplied;
+        }
+        if matches!(evidence, Evidence::Unknown) {
+            return Evidence::Collection;
+        }
+    }
+    evidence
 }
 
 fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
@@ -291,6 +482,117 @@ fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_chat_outputs_can_have_multiple_blocks_and_editing_steps() {
+        for text in [
+            "Prépare deux blocs uniquement dans le chat. Ajoute un titre. Génère ensuite un tableau.",
+            "Valeurs : B, A, B. Supprime les répétitions uniquement dans le chat.",
+            "Valeurs : B, A, B. Supprime les répétitions. Rends deux blocs nommés liste.txt et bilan.json. Ne crée aucun fichier.",
+            "Rends le texte et les données sans rien enregistrer sur le disque.",
+        ] {
+            assert!(eligible(text, "thread", None).await, "{text}");
+        }
+        for text in [
+            "Prépare deux blocs uniquement dans le chat. Puis envoie le second à Luc.",
+            "Copie ces données. Sans créer de fichier, prends une photo.",
+            "Ne crée aucun fichier. Ouvre le rapport et réponds dans le chat.",
+            "Ne crée aucun fichier. Copie ces valeurs dans le document existant.",
+        ] {
+            assert!(!eligible(text, "thread", None).await, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proposed_edits_need_evidence_for_the_operands() {
+        let store = ShortTermStore::new(8, 0.8);
+        store
+            .append("notes", "user", "Le rectangle précède le triangle.".into())
+            .await;
+        let msg =
+            "Déplace le triangle avant le rectangle. Quelle figure vient en tête ? Un seul mot.";
+        assert!(eligible(msg, "notes", Some(&store)).await);
+        assert!(!eligible(msg, "blank", Some(&store)).await);
+        for other in [
+            "Déplace le triangle sur mon ordinateur. Quel rectangle reste ? Un seul mot.",
+            "Déplace le triangle avant le rectangle. Envoie le résultat. Quel ordre ? Un seul mot.",
+            "Déplace le triangle avant le cercle. Quelle figure vient en tête ? Un seul mot.",
+            "Déplace le triangle avant le rectangle dans le document. Quelle figure reste ? Donne son nom.",
+        ] {
+            assert!(!eligible(other, "notes", Some(&store)).await, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_edit_needs_a_bound_collection_and_no_other_action() {
+        for text in [
+            "Couleurs : bleu, vert, bleu. Supprime les répétitions de cette liste.",
+            "Valeurs : 9, 4, 9. Dans ta réponse, déplace le dernier élément en tête.",
+            "Supprime les répétitions de « bleu, vert, bleu ».",
+            "Série : C, A, B. Ordonne ces données.",
+            "A=rouge\nB=vert\nDans ta réponse, renomme A en C.",
+            "A=rouge\nB=vert\nRenomme A en C dans ta réponse.",
+            "Réécris ce texte uniquement dans le chat. Ne l’envoie pas.",
+        ] {
+            assert!(eligible(text, "thread", None).await, "{text}");
+        }
+        let local = "Couleurs : bleu, vert, bleu. Supprime les répétitions de cette liste";
+        for suffix in [
+            " dans mon fichier.",
+            " sur le site.",
+            " puis envoie le résultat à Luc.",
+            " et prends une photo.",
+            ". Consulte la source officielle.",
+            ". Publie le résultat uniquement dans le chat.",
+            ". Ouvre le rapport et réponds en une ligne.",
+            ". Utilise notes_read.",
+            ". Quel est le prix actuel du cuivre ?",
+        ] {
+            let text = format!("{local}{suffix}");
+            assert!(!eligible(&text, "thread", None).await, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_edit_does_not_bind_to_an_unrelated_or_discarded_turn() {
+        let memory = ShortTermStore::new(8, 0.8);
+        let text = "Supprime les répétitions de cette liste. Réponds sur une seule ligne.";
+        for (session, role, source, expected) in [
+            ("a", "assistant", "Série : A, B, A.", false),
+            ("a", "user", "Le temps de pause est de 12 minutes.", false),
+            ("a", "user", "Format : nom, prénom.", false),
+            (
+                "a",
+                "user",
+                "Série : A, B, A. Autre série : X, Y, Z.",
+                false,
+            ),
+            ("a", "user", "Série : A, B, A.", true),
+            ("b", "user", "Mon nom est Alice.", false),
+        ] {
+            memory.append(session, role, source.into()).await;
+            assert_eq!(
+                eligible(text, session, Some(&memory)).await,
+                expected,
+                "{source}"
+            );
+        }
+        for action in [
+            "Supprime cette liste.",
+            "Supprime mon compte. Réponds sur une seule ligne.",
+            "Copie ces données vers mon ordinateur.",
+            "Supprime les répétitions de cette liste et publie le résultat.",
+        ] {
+            assert!(!eligible(action, "a", Some(&memory)).await, "{action}");
+        }
+        let large = format!("Série : {}, fin.", "item, ".repeat(600));
+        memory.append("large", "user", large).await;
+        assert!(!eligible(text, "large", Some(&memory)).await);
+        memory
+            .append("a", "user", "Repartons de zéro.".into())
+            .await;
+        assert!(!eligible(text, "a", Some(&memory)).await);
+    }
 
     #[tokio::test]
     async fn explicit_data_can_precede_or_follow_a_request() {

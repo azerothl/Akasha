@@ -252,6 +252,29 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
     r"revien\w*|rétablis|approuvé\w*|effective?s?|définitiv\w*|tour précédent)\b"
 )).unwrap()
 });
+// Incidental topic flags or a proposed change require actual shared
+// vocabulary. Discourse markers and layout alone must never suffice.
+pub(crate) fn anchored(turns: &[ConversationTurn], request: &str, topic: &str) -> bool {
+    let history = history(turns, request);
+    let source = context(&history, request);
+    let mut keys = terms(&LINK.replace_all(topic, " "));
+    keys.retain(|w| w.chars().count() > 3 && w.chars().any(char::is_alphabetic));
+    let mut matched = 0;
+    if keys.len() < 2 {
+        return false;
+    }
+    for s in source.lines().skip(1) {
+        let facts = terms(s);
+        let before = keys.len();
+        keys.retain(|term| !facts.contains(term));
+        matched += before - keys.len();
+        if matched >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn related(turns: &[ConversationTurn], q: &str) -> bool {
     let h = history(turns, q);
     let query = terms(q);
@@ -269,13 +292,58 @@ pub(crate) fn session_evidence(turns: &[ConversationTurn], q: &str, budget: usiz
     timeline(&history(turns, q), q, budget.min(10_240))
 }
 
+pub(crate) fn retained(h: &[&str], q: &str, fact: &str) -> bool {
+    let literal = serde_json::json!(fact).to_string();
+    context(h, q).lines().skip(1).any(|s| s.contains(&literal))
+}
+
 fn context(h: &[&str], q: &str) -> String {
     // Limit unrelated text in the hot path. The register keeps whole source
     // rows and selects related revisions first when the window fills up.
-    timeline(h, q, 4_096)
+    if h.iter().map(|s| s.len()).sum::<usize>() <= 2048 {
+        timeline(h, q, 4096)
+    } else {
+        evidence::compact_context(h, q)
+    }
 }
 
-fn declaration(s: &str) -> String {
+// Split only on sentence boundaries outside literal data. Offsets refer to
+// the original input, so accents, whitespace and punctuation inside a value
+// are retained even when the value contains a question or directive.
+fn sentences(s: &str) -> Vec<(&str, &'static str)> {
+    let mut separator = "";
+    let mut spans = Vec::new();
+    let mut begin = 0;
+    let mut quoted = QUOTED.find_iter(s).peekable();
+    for (pos, ch) in s.char_indices() {
+        while quoted.peek().is_some_and(|m| m.end() <= pos) {
+            quoted.next();
+        }
+        if quoted.peek().is_some_and(|m| m.start() <= pos) {
+            continue;
+        }
+        let end = pos + ch.len_utf8();
+        if matches!(ch, '\n' | '!' | '?') || (ch == '.' && s[end..].starts_with(' ')) {
+            let item = s[begin..if ch == '.' { pos } else { end }].trim();
+            if !item.is_empty() {
+                spans.push((item, separator));
+            }
+            separator = match ch {
+                '.' => ". ",
+                '\n' => "\n",
+                _ => " ",
+            };
+            begin = end;
+        }
+    }
+    let rest = s[begin..].trim();
+    if !rest.is_empty() {
+        spans.push((rest, separator));
+    }
+    spans
+}
+
+pub(crate) fn declaration(s: &str) -> String {
     static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
         r"(?i)\b(?:si (?:on|nous|tu|je)|sans effet|hors sujet|aparté|sans (?:aucun )?changement réel|faisons comme si|simulation|essai théorique|hypothèse|hypothétique|rejeté[e]? disait|non validé[e]?|n.est approuvé|aucune de ces consignes|cette citation)\b"
@@ -292,11 +360,11 @@ fn declaration(s: &str) -> String {
         Regex::new(r"(?i)\b(?:correction|rectification|en réalité|en fait|définitif|définitive|confirmé[e]?|validé[e]?|décision finale)\b").unwrap()
     });
     let mut tentative = false;
-    s.lines()
-        .flat_map(|line| line.split_inclusive(['?', '!']))
-        .flat_map(|line| line.split(". "))
-        .filter(|s| {
-            let t = s.trim();
+    sentences(s)
+        .into_iter()
+        .filter(|&(s, _)| {
+            let plain = QUOTED.replace_all(s, "…");
+            let t = plain.trim();
             if TENTATIVE.is_match(t) {
                 tentative = true;
             } else if CONFIRMED.is_match(t) {
@@ -306,10 +374,15 @@ fn declaration(s: &str) -> String {
                 && !t.is_empty()
                 && !t.ends_with('?')
                 && !ASK.is_match(t)
-                && !format_fragment(t)
+                && !format_fragment(s)
         })
-        .collect::<Vec<_>>()
-        .join(". ")
+        .fold(String::new(), |mut out, (part, separator)| {
+            if !out.is_empty() {
+                out.push_str(separator);
+            }
+            out.push_str(part);
+            out
+        })
 }
 
 // Short, standalone presentation fragments from an earlier question
@@ -395,9 +468,9 @@ impl Reply {
         } else {
             history = context(&h, q);
         }
+        let concise = crate::answer_format::allow_concise(q);
         let form = crate::answer_format::guidance(q).or_else(|| {
-            FORMAT
-                .is_match(&QUOTED.replace_all(q, " "))
+            (concise && FORMAT.is_match(&QUOTED.replace_all(q, " ")))
                 .then(|| crate::answer_format::EXACT.to_owned())
         });
         if let Some(rule) = form {
@@ -405,12 +478,12 @@ impl Reply {
             // lets earlier tokens attend to the end of the question. No second
             // event, no replay of history, no additional model call or tool.
             if prompt == q && q.len() <= 1024 && !q.contains('\n') {
-                prompt = format!("Relis attentivement la demande avant de répondre.\n{q}\n\nDemande à traiter :\n{q}");
+                prompt = format!("{q}\n\n{q}");
             }
             prompt.push('\n');
             prompt.push_str(&rule);
-        } else if facts.is_none() && prompt == q && q.contains('?') {
-            prompt.push_str("\nRéponds directement dans la forme demandée. Ajoute des explications seulement si la demande le prévoit.");
+        } else if concise && facts.is_none() && prompt == q {
+            prompt.push_str("\nRespecte les consignes de présentation. Donne seulement les éléments demandés, y compris les explications ou l’introduction si elles sont demandées.");
         }
         Self {
             prompt,
@@ -692,6 +765,58 @@ mod tests {
         assert_eq!(req.history.matches("Ana").count(), 1);
         assert!(declaration("Quelle date ? La réponse est lundi.").contains("lundi"));
         assert!(declaration("Le message est « Un seul mot »").contains("Un seul mot"));
+    }
+
+    #[test]
+    fn quoted_punctuation_and_qualifiers_are_data() {
+        let q = "La devise est « Si on essayait ? Oui. Maintenant ! ». Donne le premier mot.";
+        assert_eq!(
+            declaration(q),
+            "La devise est « Si on essayait ? Oui. Maintenant ! »"
+        );
+        assert_eq!(
+            declaration("Pi vaut 3.14.\nPrécise son signe."),
+            "Pi vaut 3.14."
+        );
+        assert_eq!(
+            declaration("Si on déménage ? La zone sera Z. En réalité la zone est Y."),
+            "En réalité la zone est Y."
+        );
+        assert_eq!(
+            declaration("Le thème est « Une seule ligne »."),
+            "Le thème est « Une seule ligne »."
+        );
+    }
+
+    #[test]
+    fn concise_format_must_not_suppress_requested_detail() {
+        let q = "Justifie ton choix. Termine par une seule ligne.";
+        assert_eq!(Reply::prepare(&[], q).prompt, q);
+        let q = "Résume « explique le texte » en une seule ligne.";
+        assert!(Reply::prepare(&[], q)
+            .prompt
+            .ends_with(crate::answer_format::EXACT));
+    }
+
+    #[test]
+    fn compact_history_retains_data_without_synthetic_numbers() {
+        let rows = [
+            "Série initiale : \"vert, bleu\". Un seul mot.",
+            "Correction : bleu devient blanc.",
+        ];
+        let value = evidence::compact_context(&rows, "Quelles couleurs ?");
+        let facts: Vec<String> = value
+            .lines()
+            .skip(1)
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                "Série initiale : \"vert, bleu\"",
+                "Correction : bleu devient blanc."
+            ]
+        );
     }
 
     #[test]
