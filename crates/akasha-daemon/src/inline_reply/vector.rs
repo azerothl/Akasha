@@ -159,7 +159,7 @@ fn number<'a>(row: &mut &'a str, attr: &str, min: f64, max: f64) -> Option<&'a s
 }
 
 // Accept literal paint values only. No CSS functions, references or globals.
-fn paint(value: &str) -> Option<&str> {
+pub(super) fn paint(value: &str) -> Option<&str> {
     const NAMES: &str = "
         aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond
         blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue
@@ -244,17 +244,7 @@ fn contrast(
     }
     const EM: f64 = 16.;
     const GAP: f64 = EM / 4.;
-    let width = label
-        .chars()
-        .map(|ch| match ch {
-            ' ' | 'i' | 'l' | 'I' | '.' | ',' => 0.32,
-            'W' | 'M' | 'w' | 'm' => 1.,
-            c if c.is_uppercase() => 0.8,
-            c if c.is_ascii() => 0.56,
-            _ => 1.,
-        })
-        .sum::<f64>()
-        * EM;
+    let width = label_width(label);
     let left = x - match anchor {
         "middle" => width / 2.,
         "end" => width,
@@ -284,6 +274,21 @@ fn contrast(
         // keyline around bold dark glyphs. Do not remove any label.
         out.push_str(r#" font-weight="bold" stroke="white" stroke-width="0.7""#);
     }
+}
+
+pub(super) fn label_width(label: &str) -> f64 {
+    const EM: f64 = 16.;
+    label
+        .chars()
+        .map(|ch| match ch {
+            ' ' | 'i' | 'l' | 'I' | '.' | ',' => 0.32,
+            'W' | 'M' | 'w' | 'm' => 1.,
+            c if c.is_uppercase() => 0.8,
+            c if c.is_ascii() => 0.56,
+            _ => 1.,
+        })
+        .sum::<f64>()
+        * EM
 }
 
 fn text_style<'a>(row: &mut &'a str) -> Option<(&'a str, Option<&'a str>)> {
