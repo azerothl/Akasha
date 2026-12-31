@@ -673,6 +673,13 @@ pub(crate) async fn run(
         let checked_input = review
             .filter(|_| !privacy.active() && buffer && prefix.is_none())
             .and_then(|reply| reply.checked_input(question, &request));
+        // Only a local, buffered bundle may use the two existing calls to
+        // compute common facts and then write the deliverables. The second
+        // call has its own budget check. Neither call sees unmasked data.
+        let safe_question = privacy.redact(question);
+        let bundle = review.filter(|_| buffer && prefix.is_none())
+            .and_then(|reply| crate::inline_reply::bundle::Bundle::for_request(reply, &safe_question, &request));
+        let facts_request = bundle.as_ref().map(|plan| plan.facts(&request));
         model_turns = 1;
         let Some(mut response) = generate(
             bus,
@@ -682,7 +689,7 @@ pub(crate) async fn run(
             session_id,
             usage_store,
             &plan,
-            checked_input.as_ref().unwrap_or(&request),
+            facts_request.as_ref().or(checked_input.as_ref()).unwrap_or(&request),
             prefix.as_deref(),
             buffer,
             review.is_some(),
@@ -701,7 +708,7 @@ pub(crate) async fn run(
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
         let candidate = response.as_ref().ok().filter(|answer| {
-            review.is_some_and(|reply| {
+            bundle.is_some() || review.is_some_and(|reply| {
                 !privacy.contains(answer) && reply.needs_review(question, answer)
             })
         });
@@ -718,7 +725,10 @@ pub(crate) async fn run(
                 if !crate::document_import::active(path, task_id) {
                     return;
                 }
-                let check = crate::inline_reply::review::check_request(&request, draft, &privacy);
+                let check = match bundle.as_ref() {
+                    Some(plan) => plan.write(&request, draft, &privacy),
+                    None => crate::inline_reply::review::check_request(&request, draft, &privacy),
+                };
                 model_turns += 1;
                 let Some(checked) = generate(
                     bus,

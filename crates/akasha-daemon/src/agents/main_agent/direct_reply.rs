@@ -57,7 +57,8 @@ pub(super) async fn eligible(
     // leaving coordinated operations and their objects visible.
     static REFLEXIVE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\b(?:s['’]|se )\p{L}+\b").unwrap());
-    let subject = REFLEXIVE.replace_all(&plain, " ");
+    let routed = inline_reply::action_view(&plain);
+    let subject = REFLEXIVE.replace_all(&routed, " ");
     let active = ACTIVITY.replace_all(&subject, " ");
     let flags = crate::api::compute_message_intent_flags(&active);
     // The camera detector is anchored to the beginning of a request.
@@ -91,7 +92,17 @@ pub(super) async fn eligible(
     {
         return true;
     }
-    let decision = evidence(message, &active, &flags, inline, &EXECUTION);
+    // Opening a delimited section of the response does not request
+    // opening a resource. Keep any independent operation visible.
+    static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\bouvre (?:un|le|chaque) bloc (?:avec|par) (?:trois |des |les )?(?:accents|délimiteurs|balises)\b").unwrap()
+    });
+    let actions = if inline {
+        MARKUP.replace_all(&active, " ")
+    } else {
+        Cow::Borrowed(active.as_ref())
+    };
+    let decision = evidence(message, &actions, &flags, inline, &EXECUTION);
     match decision {
         Evidence::Supplied => return true,
         Evidence::FollowUp | Evidence::Collection | Evidence::Contextual(_) => {}
@@ -753,6 +764,26 @@ mod tests {
             "Je crée une image par jour. Peux-tu créer une image pour le projet et indiquer son titre ?",
         ] {
             assert!(!eligible(text, "thread", None).await, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn narrative_verbs_do_not_grant_tool_access_or_hide_other_requests() {
+        for q in [
+            "Un capteur enregistre 50 lectures en 5 secondes. Combien par seconde ? Entier seul.",
+            "La troupe lance 7 balles. Elle en perd 2. Combien en reste-t-il ? Un seul chiffre.",
+            "Si Q ouvre une porte, 4 portes restent fermées. Quel est le total ? Réponds uniquement en chiffres.",
+            "Relis le texte précédent. Ne crée aucun fichier. Ouvre chaque bloc avec trois accents graves. Donne le texte dans le chat.",
+        ] {
+            assert!(eligible(q,"a",None).await,"{q}");
+        }
+        for q in [
+            "Une radio enregistre 40 secondes. Enregistre le reste et donne un entier seul.",
+            "Si Q lance 6 dés, lance l’application et donne uniquement le total.",
+            "Ne crée aucun fichier. Ouvre un bloc avec trois accents graves, puis ouvre mon agenda.",
+            "Un appareil ouvre 4 portes puis envoie le résultat à Mia. Donne seulement le total.",
+        ] {
+            assert!(!eligible(q,"a",None).await,"{q}");
         }
     }
 

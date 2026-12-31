@@ -1,5 +1,6 @@
 //! Single-turn text contracts. No tool transport or execution in this route.
 //! Keep the model, usage limits and profile of the ordinary conversation.
+pub(crate) mod bundle;
 mod evidence;
 pub(crate) mod privacy;
 pub(crate) mod review;
@@ -87,6 +88,35 @@ pub(crate) fn explicit_output(message: &str) -> bool {
     FORMAT.is_match(&plain) || crate::answer_format::guidance(message).is_some()
 }
 
+// Distinguish an actor in a factual or conditional clause from an
+// imperative. Remove only the governing verb from the routing view. Never
+// suppress another verb, its object, or anything in the model's actual input.
+pub(crate) fn action_view(plain: &str) -> std::borrow::Cow<'_, str> {
+    static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?:^|[.!?;\n,])\s*(?i:(?:si|quand|lorsque)\s+)?",
+            r"(?:(?i:(?:une?|le|la|les|chaque|cette|ce)\s+|l['’])[\p{L}-]+|",
+            r"(?i:il|elle|on)|\p{Lu})\s+$"
+        ))
+        .unwrap()
+    });
+    let mut result = String::new();
+    let mut start = 0;
+    for verb in OPERATE.find_iter(plain) {
+        if verb.as_str().contains(' ') || !SUBJECT.is_match(&plain[..verb.start()]) {
+            continue;
+        }
+        result.push_str(&plain[start..verb.start()]);
+        result.push('…');
+        start = verb.end();
+    }
+    if start == 0 {
+        return std::borrow::Cow::Borrowed(plain);
+    }
+    result.push_str(&plain[start..]);
+    std::borrow::Cow::Owned(result)
+}
+
 pub(crate) fn constrained(message: &str, followup: bool) -> bool {
     if message.len() < 24 || message.len() > 4096 || message.contains(['\0', '\x60']) {
         return false;
@@ -115,7 +145,8 @@ pub(crate) fn constrained(message: &str, followup: bool) -> bool {
         r"[\p{L}-]+ (?:achète|commande|réserve|ouvre|récupère))\b|\b(?:ne|sans|aucune?) (?:publie|réserve|modifie|ajoute|envoyer|publication) (?:rien|aucune?|\bpas)\b"
     )).unwrap()
     });
-    let actions = NARRATIVE.replace_all(&plain, " ");
+    let acts = action_view(&plain);
+    let actions = NARRATIVE.replace_all(&acts, " ");
     if OPERATE.is_match(&actions) {
         return false;
     }
@@ -473,7 +504,7 @@ impl Reply {
         let mut prompt = q.to_owned();
         if blocks {
             prompt.push_str("\nRéponds ici en respectant les blocs demandés, sans action ni fichier. Dérive tous les supports des mêmes données. Vérifie totaux, libellés, ordre et confidentialité.");
-            let history = context(&h, q);
+            let history = bundle::context_for(&h, q);
             return Self {
                 prompt,
                 history,
@@ -566,7 +597,7 @@ impl Reply {
             }
         }
         if self.blocks {
-            return answer.to_owned();
+            return bundle::finish(question, answer).unwrap_or_else(|| answer.to_owned());
         }
         let rendered =
             crate::answer_format::render(question, answer).unwrap_or_else(|| answer.to_owned());
