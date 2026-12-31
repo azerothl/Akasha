@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 // For a long self-contained input, the local backend may check a
 // candidate in a single buffered generation. Keep the public contract
 // unchanged for the fallback, the user-visible stream and persisted history.
-const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé. Limite la première à 8 mots.";
+const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
 
 impl Reply {
     pub(crate) fn checked_input(
