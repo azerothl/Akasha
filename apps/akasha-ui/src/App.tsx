@@ -15,6 +15,7 @@ import {
 } from "./taskEvents";
 import { getCached, setCached } from "./useTabCache";
 import { useI18n } from "./useI18n";
+import { useDesktopUpdates } from "./components/useDesktopUpdates";
 
 
 import { AppNavigation, SidebarToggle } from "./components/AppNavigation";
@@ -1391,20 +1392,6 @@ function formatDurationSec(sec: number): string {
   return s > 0 ? `${m} min ${s} s` : `${m} min`;
 }
 
-/** Compare version strings "X.Y.Z"; returns true if remote > current. */
-function versionGt(remote: string, current: string): boolean {
-  const parse = (s: string) => {
-    const t = s.replace(/^v/, "").trim();
-    const parts = t.split(".").map((p) => parseInt(p, 10) || 0);
-    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0] as const;
-  };
-  const [r0, r1, r2] = parse(remote);
-  const [c0, c1, c2] = parse(current);
-  if (r0 !== c0) return r0 > c0;
-  if (r1 !== c1) return r1 > c1;
-  return r2 > c2;
-}
-
 /** Parse "TOOL: ask_user" + JSON from assistant message text. Returns null if not present or invalid. */
 function parseAskUserMessage(
   text: string
@@ -2654,19 +2641,6 @@ function App() {
   /** Whether the "pending actions" notification dropdown is open. */
   const [pendingNotifOpen, setPendingNotifOpen] = useState(false);
   const pendingNotifRef = useRef<HTMLDivElement>(null);
-  /** Update banner: when set, a new version is available. Null when dismissed or no update. */
-  const [updateBannerInfo, setUpdateBannerInfo] = useState<{
-    remote_version: string;
-    current_version: string;
-    download_url: string;
-    release_notes_url?: string | null;
-    runtime_state?: string;
-    runtime_error?: string;
-  } | null>(null);
-  const [runtimeUpdateBusy, setRuntimeUpdateBusy] = useState(false);
-  const [runtimeUpdateError, setRuntimeUpdateError] = useState("");
-  const dismissedUpdateVersion = useRef("");
-
   const [chatTipsEnabled, setChatTipsEnabled] = useState(() => {
     try {
       return localStorage.getItem(CHAT_TIPS_STORAGE_KEY) !== "0";
@@ -2830,56 +2804,6 @@ function App() {
   useEffect(() => {
     setTipBannerDismissed(false);
   }, [locale]);
-
-  // Check for app update (daemon caches latest.json; compare with app version)
-  useEffect(() => {
-    let cancelled = false;
-    const check = async () => {
-      try {
-        const [currentVersion, status] = await Promise.all([
-          invoke<string>("get_app_version"),
-          invoke<{ remote_version?: string; download_url?: string; error?: string | null; runtime_update?: { supported?: boolean; state?: string; remote_version?: string; installed_version?: string; error?: string; recovery_required?: boolean } }>("get_update_status", {
-            port: DAEMON_PORT,
-          }),
-        ]);
-        if (cancelled) return;
-        const runtime = status?.runtime_update;
-        if (runtime?.supported && runtime.remote_version && runtime.installed_version &&
-            (versionGt(runtime.remote_version, runtime.installed_version) || runtime.state === "applying" || runtime.recovery_required)) {
-          if (runtime.state === "failed") setRuntimeUpdateBusy(false);
-          if (dismissedUpdateVersion.current !== runtime.remote_version) {
-            setUpdateBannerInfo({ remote_version: runtime.remote_version, current_version: runtime.installed_version,
-              download_url: "", runtime_state: runtime.state, runtime_error: runtime.error });
-          }
-          return;
-        }
-        if (runtime?.state === "installed" || runtime?.state === "up_to_date") {
-          setRuntimeUpdateBusy(false);
-          setUpdateBannerInfo(previous => previous?.runtime_state ? null : previous);
-        }
-        if (status?.error || !status?.remote_version) return;
-        const remote = (status.remote_version ?? "0.0.0").trim();
-        const current = (currentVersion ?? "0.0.0").trim();
-        if (versionGt(remote, current) && status.download_url) {
-          if (dismissedUpdateVersion.current === remote) return;
-          setUpdateBannerInfo({
-            remote_version: remote,
-            current_version: current,
-            download_url: status.download_url,
-            release_notes_url: (status as { release_notes_url?: string | null }).release_notes_url,
-          });
-        }
-      } catch {
-        /* daemon may be down; skip banner */
-      }
-    };
-    void check();
-    const timer = window.setInterval(() => void check(), 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, []);
 
   // Voice (TTS/STT): fetch status when daemon is up so we can show "message vocal" button when STT is configured.
   useEffect(() => {
@@ -6130,6 +6054,14 @@ function App() {
   });
   const voiceRecording = voice.phase === "recording";
   const voiceBusy = voice.phase === "requesting" || voice.phase === "transcribing";
+  const updates = useDesktopUpdates({
+    busy: loading || !!runningCount || tasksList.some(task => isTaskActiveStatus(task.status))
+      || !!pendingHumanInputKeys.length || !!devicePendingRequest || voiceRecording || voiceBusy
+      || missionSaving || agentProfileSaving || userProfileSaving || memoryAdvancedSaving || !!savingDraft,
+    unsaved: !!message || !!attachments.length || missionDirty || studio.hasDocuments || !!studio.proposal
+      || (tab !== "chat" && !(tab === "settings" && settingsSection === "system" && systemSubTab === "general")),
+    launching: !!health?.ok && !showOnboarding && tab === "chat",
+  });
   const lightTheme = theme === "light" || theme === "light_latte";
   // Remember the user's preferred variant on each side of the quick switch.
   const quickThemes = useRef<{ light: ThemeId; dark: ThemeId }>({ light: "light", dark: "dark_akasha" });
@@ -6207,56 +6139,7 @@ function App() {
         projectGraphError={projectGraphError}
       />
       <a href="#main-content" className="skip-link">{locale === "en" ? "Skip to main content" : "Aller au contenu principal"}</a>
-      {updateBannerInfo && (
-        <div className="update-banner" role="region" aria-label={t("update.banner_label")}>
-          <div className="update-banner-inner">
-            <p className="update-banner-text">
-              {t(updateBannerInfo.runtime_state ? "update.runtime_available" : "update.available")} <strong>{updateBannerInfo.remote_version}</strong> ({t("update.you_have")} {updateBannerInfo.current_version}). {t(updateBannerInfo.runtime_state ? `update.runtime_${updateBannerInfo.runtime_state}` : "update.banner_install")}
-            </p>
-            <div className="update-banner-actions">
-              <button
-                type="button"
-                className="update-banner-download-btn"
-                disabled={!!updateBannerInfo.runtime_state && (!["ready", "failed"].includes(updateBannerInfo.runtime_state) || runtimeUpdateBusy)}
-                onClick={async () => {
-                  try {
-                    if (updateBannerInfo!.runtime_state) {
-                      if (!window.confirm(t("update.runtime_confirm"))) return;
-                      setRuntimeUpdateBusy(true);
-                      setRuntimeUpdateError("");
-                      await invoke("install_runtime_update", { confirmed: true, port: DAEMON_PORT });
-                      return;
-                    }
-                    await invoke("open_url", { url: updateBannerInfo!.download_url });
-                  } catch (e) {
-                    setRuntimeUpdateBusy(false);
-                    setRuntimeUpdateError(String(e));
-                    console.error(e);
-                  }
-                }}
-              >
-                {t(updateBannerInfo.runtime_state ? "update.runtime_install" : "update.download")}
-              </button>
-              <button
-                type="button"
-                className="update-banner-dismiss-btn"
-                onClick={() => { dismissedUpdateVersion.current = updateBannerInfo.remote_version; setUpdateBannerInfo(null); }}
-              >
-                {t("update.later")}
-              </button>
-            </div>
-            {(runtimeUpdateError || updateBannerInfo.runtime_error) && <p role="alert">{runtimeUpdateError || updateBannerInfo.runtime_error}</p>}
-            {!updateBannerInfo.runtime_state && <details className="update-banner-steps">
-              <summary>{t("update.steps_title")}</summary>
-              <ol>
-                <li>{t("update.step1")}</li>
-                <li>{t("update.step2")}</li>
-                <li>{t("update.step3")}</li>
-              </ol>
-            </details>}
-          </div>
-        </div>
-      )}
+      {updates.banner}
       <div className="app-body">
         {mobileSidebarOpen ? (
           <button
@@ -10579,6 +10462,7 @@ function App() {
 
                 {systemSubTab === "general" && (
                   <>
+                    {updates.settings}
                     <dl className="settings-list">
                       <dt>{t("settings.daemon_port")}</dt>
                       <dd><code>{DAEMON_PORT}</code> ({t("settings.daemon_default")})</dd>

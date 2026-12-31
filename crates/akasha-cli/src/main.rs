@@ -2272,7 +2272,11 @@ fn cmd_update(sub: UpdateSub) -> anyhow::Result<()> {
         UpdateSub::Check { api_url } => {
             #[cfg(windows)]
             if std::env::current_exe()?.parent().unwrap().join("akasha-install.json").is_file() {
-                return windows_runtime_update("Prepare", api_url, false);
+                let directory = std::env::current_exe()?.parent().unwrap().to_owned();
+                let cache = akasha_core::updates::cache_dir(&directory)?;
+                let preferences = akasha_core::updates::Preferences::read(&cache);
+                let mode = if preferences.auto_download { "Prepare" } else { "Check" };
+                return windows_runtime_update(mode, api_url, false);
             }
             cmd_update_check(update_api_base(api_url))
         }
@@ -2302,9 +2306,12 @@ fn windows_runtime_update(mode: &str, api_url: Option<String>, yes: bool) -> any
     }
     if yes { command.arg("-ConfirmInstall"); }
     anyhow::ensure!(command.status()?.success(), "Update failed; the installed files were retained. See the update status for details.");
-    if mode == "Prepare" {
+    if matches!(mode, "Prepare" | "Check") {
         let status: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join(".akasha-update/status.json"))?)?;
-        println!("Update: {} ({})", status["state"].as_str().unwrap_or("unknown"), status["remote_version"].as_str().unwrap_or(""));
+        println!("Update: {} ({} -> {}, {})", status["state"].as_str().unwrap_or("unknown"),
+            status["installed_version"].as_str().unwrap_or(""), status["remote_version"].as_str().unwrap_or(""),
+            status["channel"].as_str().unwrap_or("stable"));
+        if let Some(notes) = status["notes"].as_str().filter(|s| !s.is_empty()) { println!("{notes}"); }
         if status["state"] == "ready" { println!("Run akasha update install to confirm installation and restart."); }
     }
     Ok(())
@@ -2696,22 +2703,15 @@ fn cmd_update_check(base: String) -> anyhow::Result<()> {
         .get("version")
         .and_then(|v| v.as_str())
         .unwrap_or("0.0.0");
-    let download_url = data
-        .get("download_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let download_url = akasha_core::updates::release_page(remote_version)
+        .ok_or_else(|| anyhow::anyhow!("Invalid stable release version"))?;
     let current = env!("CARGO_PKG_VERSION");
     if version_gt(remote_version, current) {
         println!(
             "A new version is available: {} (you have {}).",
             remote_version, current
         );
-        if !download_url.is_empty() {
-            println!("Download: {}", download_url);
-        }
-        if let Some(notes) = data.get("release_notes_url").and_then(|v| v.as_str()) {
-            println!("Release notes: {}", notes);
-        }
+        println!("Download: {}", download_url);
     } else {
         println!("You are up to date ({}).", current);
     }
@@ -2730,21 +2730,12 @@ fn cmd_update_install(base: String) -> anyhow::Result<()> {
         anyhow::bail!("Failed to fetch latest version: HTTP {}", resp.status());
     }
     let data: serde_json::Value = resp.json()?;
-    let fallback = format!("{}/releases.html", base);
-    let download_url = data
-        .get("download_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&fallback);
-    let open_url = if download_url.starts_with("http") {
-        download_url.to_string()
-    } else {
-        format!("{}/{}", base, download_url.trim_start_matches('/'))
-    };
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", &open_url])
-            .spawn()?;
+    let version = data["version"].as_str().unwrap_or_default();
+    let open_url = akasha_core::updates::release_page(version)
+        .ok_or_else(|| anyhow::anyhow!("Invalid stable release version"))?;
+    if !version_gt(version, env!("CARGO_PKG_VERSION")) {
+        println!("You are up to date ({}).", env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
     #[cfg(target_os = "macos")]
     {

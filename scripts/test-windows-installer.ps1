@@ -24,6 +24,7 @@ function Start-Process($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThr
         return @{ExitCode=0}
     }
     if ($FilePath -eq (Join-Path $env:SystemRoot 'System32/msiexec.exe') -and $Wait) {
+        if ($env:CASE -eq 'portable') { throw 'A managed installation must not run a separate MSI' }
         if ($ArgumentList -notlike ('/i "' + $msiFile + '" /quiet /norestart /L*v "*"' )) { throw "Bad MSI arguments: $ArgumentList" }
         if ($env:CASE -eq 'msiFail') { return @{ExitCode=1603} }
         if ($env:CASE -eq 'msiRestart') { return @{ExitCode=3010} }
@@ -86,6 +87,7 @@ $cases = [ordered]@{
     reused='No matching'; wrongPath='No matching'; absent='No matching'; wrongPid='No matching'; wrongVersion='No matching'
     wrongPort='No matching'; wrongService='No matching'; unhealthy='No matching'; degraded='No matching'
     unreachable='No matching'; delayed='success'; healthy='success'; noUi='success'
+    portable='success'; incompletePortable='Missing akasha-ui.exe'; emptyPortable='Invalid portable'
 }
 try {
     New-Item (Split-Path $runtimeFile) -ItemType Directory -Force | Out-Null
@@ -102,6 +104,11 @@ try {
         New-Item "$src/akasha-tui.exe", "$src/akasha-daemon.exe", $redistFile -ItemType File | Out-Null
         if ($case -ne 'missingUi') { New-Item $msiFile -ItemType File | Out-Null }
         '{"version":"0.13.0"}' | Set-Content "$src/akasha-install.json"
+        if ($case -in 'portable', 'noUi', 'emptyPortable', 'incompletePortable') {
+            '{"version":"0.13.0","desktop_manifest_url":"https://example.test/desktop.json"}' | Set-Content "$src/akasha-install.json"
+            if ($case -eq 'emptyPortable') { New-Item "$src/akasha-ui.exe" -ItemType File | Out-Null }
+            if ($case -in 'portable', 'noUi') { 'portable UI' | Set-Content "$src/akasha-ui.exe" }
+        }
         @'
 #!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -126,12 +133,14 @@ exit 9
         if (-not $result.Contains($cases[$case]) -or $env:AKASHA_SUPERVISOR -ne 'original') {
             throw "$case expected $($cases[$case]), got $result. $log"
         }
-        if ($case -in 'missing','invalid','foreign','vcFail','vcMissing','vcRestart','mismatch','versionFail','missingUi' -and (Test-Path $dest)) {
+        if ($case -in 'missing','invalid','foreign','vcFail','vcMissing','vcRestart','mismatch','versionFail','missingUi','emptyPortable','incompletePortable' -and (Test-Path $dest)) {
             throw "Modified install path on preflight failure: $case"
         }
         if ($result -eq 'success') {
             if ($log -notcontains 'Setup complete.' -or $log -notcontains 'Daemon ready: 0.13.0 (PID 123, port 4256).') { throw "No positive proof: $case" }
             if (($case -ne 'noUi') -ne ($log -contains 'Desktop app installed.')) { throw "Desktop mismatch: $case" }
+            if ($case -eq 'portable' -and (Get-Content "$dest/akasha-ui.exe") -ne 'portable UI') { throw 'Missing integrated UI' }
+            if ($case -eq 'noUi' -and (Test-Path "$dest/akasha-ui.exe")) { throw 'Installed unwanted UI' }
         } elseif (($log -match 'Setup complete|Installation complete|Daemon ready') -or
                   ($case -like 'msi*' -and $log -contains 'Desktop app installed.')) {
             throw "False success: $case"

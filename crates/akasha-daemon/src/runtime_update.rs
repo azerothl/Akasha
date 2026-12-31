@@ -1,17 +1,31 @@
-//! File updates are staged by the installed Windows helper; application is explicit.
-use std::path::Path;
+//! The daemon never applies an update. Only the local client can authorize a restart.
+use akasha_core::updates::{cache_dir, portable_cache, Preferences};
+use std::path::{Path, PathBuf};
+
+fn installation() -> Option<PathBuf> {
+    if !cfg!(windows) || cfg!(feature = "consumer-beta") {
+        return None;
+    }
+    let directory = std::env::current_exe().ok()?.parent()?.to_owned();
+    (directory.join("scripts/update.ps1").is_file()
+        && directory.join("akasha-install.json").is_file())
+    .then_some(directory)
+}
+
+pub fn use_site_feed() -> bool {
+    installation().is_none()
+        && portable_cache().is_ok_and(|cache| Preferences::read(&cache).auto_check)
+}
 
 pub fn status() -> serde_json::Value {
-    let directory = match std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    {
-        Some(path) => path,
-        None => return serde_json::json!({"supported": false}),
+    let Some(directory) = installation() else {
+        let preferences = portable_cache().ok().map(|path| Preferences::read(&path));
+        return serde_json::json!({"supported": false,"preferences":preferences});
     };
-    if !cfg!(windows) || !directory.join("scripts/update.ps1").is_file() {
-        return serde_json::json!({"supported": false});
-    }
+    let Ok(cache) = cache_dir(&directory) else {
+        return serde_json::json!({"supported": false, "error":"Invalid updater cache"});
+    };
+    let preferences = Preferences::read(&cache);
     let marker: serde_json::Value = match std::fs::read(directory.join("akasha-install.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -19,11 +33,16 @@ pub fn status() -> serde_json::Value {
         Some(value) => value,
         None => return serde_json::json!({"supported": false}),
     };
-    let mut state: serde_json::Value = std::fs::read(directory.join(".akasha-update/status.json"))
+    let mut state: serde_json::Value = std::fs::read(cache.join("status.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|value: &serde_json::Value| value.is_object())
-        .unwrap_or_else(|| serde_json::json!({"state": "checking"}));
+        .filter(|value: &serde_json::Value| value.is_object()
+            && (value["channel"] == serde_json::json!(preferences.channel)
+                || value["recovery_required"] == true))
+        .unwrap_or_else(|| serde_json::json!({"state": if preferences.auto_check {"checking"} else {"disabled"}}));
+    state["channel"] = serde_json::json!(preferences.channel);
+    state["preferences"] = serde_json::json!(preferences);
+    state["desktop"] = serde_json::json!(directory.join("akasha-ui.exe").is_file());
     state["supported"] = serde_json::json!(true);
     state["installed_version"] = marker["version"].clone();
     state["install_dir"] = serde_json::json!(directory);
@@ -34,40 +53,22 @@ pub fn status() -> serde_json::Value {
 pub async fn prepare(data_dir: &Path) {
     #[cfg(windows)]
     {
-        if std::env::var("AKASHA_AUTO_UPDATE").as_deref() == Ok("0") {
-            return;
-        }
-        let Some(directory) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        else {
+        let Some(directory) = installation() else {
             return;
         };
         let script = directory.join("scripts/update.ps1");
-        if !script.is_file() || !directory.join("akasha-install.json").is_file() {
+        let Ok(cache) = cache_dir(&directory) else {
+            return;
+        };
+        let preferences = Preferences::read(&cache);
+        if !preferences.auto_check && !cache.join("transaction.json").exists() {
             return;
         }
-        let cache = directory.join(".akasha-update");
-        {
-            use std::os::windows::fs::MetadataExt;
-            if std::fs::symlink_metadata(&cache)
-                .is_ok_and(|metadata| metadata.file_attributes() & 0x400 != 0)
-            {
-                return;
-            }
-        }
-        let last = cache.join("last-check");
-        if std::fs::metadata(&last)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age.as_secs() < 86_400)
-        {
-            return;
-        }
-        if std::fs::create_dir_all(&cache).is_err() || std::fs::write(&last, b"").is_err() {
-            return;
-        }
+        let mode = if preferences.auto_download {
+            "Prepare"
+        } else {
+            "Check"
+        };
         let mut command = tokio::process::Command::new("powershell.exe");
         command.creation_flags(0x08000000);
         command
@@ -79,7 +80,7 @@ pub async fn prepare(data_dir: &Path) {
                 "-File",
             ])
             .arg(script)
-            .args(["-Mode", "Prepare", "-InstallDir"])
+            .args(["-Mode", mode, "-InstallDir"])
             .arg(&directory)
             .arg("-DataDir")
             .arg(data_dir)

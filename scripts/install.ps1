@@ -39,9 +39,16 @@ foreach ($exe in @("akasha.exe", "akasha-daemon.exe", "akasha-tui.exe")) {
 
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit PowerShell with this x64 package.' }
 
-# Validate the selected desktop payload before copying anything. Do not execute
-# arbitrary installers found below docs, browser dependencies or unrelated subfolders.
-if ($InstallUi) {
+# New full archives install the same executable that the desktop feed updates.
+# Keep the MSI/NSIS path for older archives without a portable executable.
+$portableUi = Join-Path $BinDir 'akasha-ui.exe'
+$installPortableUi = $InstallUi -and (Test-Path -LiteralPath $portableUi -PathType Leaf)
+if ($installPortableUi) {
+    $item = Get-Item -LiteralPath $portableUi
+    if (-not $item.Length -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Invalid portable desktop executable.'
+    }
+} elseif ($InstallUi) {
     $bundles = foreach ($dir in @('', 'msi', 'nsis', 'ui', 'ui\msi', 'ui\nsis')) {
         $base = if ($dir) { Join-Path $BinDir $dir } else { $BinDir }
         if (Test-Path -LiteralPath $base -PathType Container) {
@@ -85,6 +92,9 @@ $marker = Join-Path $BinDir 'akasha-install.json'
 if (Test-Path -LiteralPath $marker) {
     $metadata = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($metadata.version -cne $expectedVersion) { throw 'CLI version does not match akasha-install.json.' }
+    if ($InstallUi -and $metadata.desktop_manifest_url -and -not $installPortableUi) {
+        throw 'Missing akasha-ui.exe. Extract the complete Windows desktop archive.'
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -92,6 +102,9 @@ $InstallDir = (Get-Item -LiteralPath $InstallDir).FullName
 Copy-Item (Join-Path $BinDir "akasha.exe") $InstallDir -Force
 Copy-Item (Join-Path $BinDir "akasha-daemon.exe") $InstallDir -Force
 Copy-Item (Join-Path $BinDir "akasha-tui.exe") $InstallDir -Force
+if ($installPortableUi) {
+    Copy-Item -LiteralPath $portableUi -Destination $InstallDir -Force
+}
 # CUDA release zips ship cudart/cuBLAS next to the exes; keep them beside the install target.
 foreach ($pat in @("cudart64_*.dll", "cublas64_*.dll", "cublasLt64_*.dll")) {
     Get-ChildItem -Path $BinDir -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
@@ -145,7 +158,19 @@ if ($doDownload) {
     }
 }
 
-if ($InstallUi) {
+if ($installPortableUi) {
+    $installedUi = Join-Path $InstallDir 'akasha-ui.exe'
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut((Join-Path $shell.SpecialFolders.Item('Programs') 'Akasha Desktop.lnk'))
+        $link.TargetPath = $installedUi
+        $link.WorkingDirectory = $InstallDir
+        $link.Save()
+    } catch {
+        Write-Warning "Unable to create the Start menu shortcut. Launch $installedUi directly."
+    }
+    Write-Host 'Desktop app installed.'
+} elseif ($InstallUi) {
     Write-Host "Installing desktop app: $($desktop.Name)..."
     if ($desktop.Extension -eq '.msi') {
         $msiexec = Join-Path (Join-Path $env:SystemRoot 'System32') 'msiexec.exe'

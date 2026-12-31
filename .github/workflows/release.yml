@@ -42,10 +42,11 @@ jobs:
             echo "::error::v0.13.0 must be promoted from qualified archives using promote-0130.yml."
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Manual releases require vX.Y.Z."
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Releases require vX.Y.Z or vX.Y.Z-PRERELEASE."
             exit 1
           fi
+          PYTHONPATH=scripts/ci python3 -c 'import os, package_updates; package_updates.version(os.environ["VERSION"])'
           TAG_VER="${VERSION#v}"
           CARGO_VER=$(python3 -c "
           import re
@@ -77,6 +78,7 @@ jobs:
       - name: Validate release guard fixtures
         run: |
           python3 -m unittest discover -s scripts/ci/tests -p test_promote_0130.py
+          python3 -m unittest discover -s scripts/ci/tests -p 'test_*updates.py'
           pwsh -NoLogo -NoProfile -File scripts/test-windows-installer.ps1
           pwsh -NoLogo -NoProfile -File scripts/test-release-turn-evidence.ps1
 
@@ -259,6 +261,11 @@ jobs:
           path: ci-build-report.json
           retention-days: 14
 
+      - name: Include the Windows executable built alongside MSI and NSIS
+        if: runner.os == 'Windows'
+        working-directory: apps/akasha-ui/src-tauri/target/release
+        run: Copy-Item -LiteralPath akasha-ui.exe -Destination bundle/akasha-ui.exe
+
       - name: Upload Tauri bundle
         uses: actions/upload-artifact@v4
         with:
@@ -373,6 +380,9 @@ jobs:
             cp -r "$ARTIFACTS_ROOT/${ui_name}"/* "$RELEASE_DIR/${full_name}/ui/"
             # Restore entry-point modes after download-artifact strips them.
             case "$suffix" in
+              windows-x86_64)
+                mv "$RELEASE_DIR/${full_name}/ui/akasha-ui.exe" "$RELEASE_DIR/${full_name}/"
+                ;;
               linux-x86_64)
                 appdir="$RELEASE_DIR/${full_name}/ui/appimage/Akasha.AppDir"
                 appimage=$(find "$RELEASE_DIR/${full_name}/ui/appimage" -maxdepth 1 -type f -iname '*.AppImage' -print -quit)
@@ -419,10 +429,9 @@ jobs:
             full_cuda="akasha-full-windows-x86_64-cuda"
             mkdir -p "$RELEASE_DIR/${full_cuda}"
             cp -r "$CUDA_CLI"/* "$RELEASE_DIR/${full_cuda}/"
-            if [ -d "$UI_WIN" ]; then
-              mkdir -p "$RELEASE_DIR/${full_cuda}/ui"
-              cp -r "$UI_WIN"/* "$RELEASE_DIR/${full_cuda}/ui/"
-            fi
+            mkdir -p "$RELEASE_DIR/${full_cuda}/ui"
+            cp -r "$UI_WIN"/* "$RELEASE_DIR/${full_cuda}/ui/"
+            mv "$RELEASE_DIR/${full_cuda}/ui/akasha-ui.exe" "$RELEASE_DIR/${full_cuda}/"
             printf 'To install: double-click INSTALL.cmd.\r\n' > "$RELEASE_DIR/${full_cuda}/README.txt"
             (cd "$RELEASE_DIR/${full_cuda}" && zip -r "$RELEASE_DIR/${full_cuda}.zip" .)
             rm -rf "$RELEASE_DIR/${full_cuda}"
@@ -441,7 +450,7 @@ jobs:
       - name: Package selective Windows updates
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}
-        run: python scripts/ci/package_updates.py build release "$VERSION"
+        run: python scripts/ci/package_updates.py build release "$VERSION" --require-desktop
 
       - name: Verify shared Windows clients in packaged archives
         run: python scripts/ci/verify_release_windows_archives.py release
@@ -572,13 +581,14 @@ jobs:
             exit 1
           fi
 
-          PREV_TAG=$(git tag -l 'v*' --sort=-v:refname | sed -n '2p')
-          NOTES_OPT="--generate-notes"
-          [ -n "$PREV_TAG" ] && NOTES_OPT="$NOTES_OPT --notes-start-tag $PREV_TAG"
+          RELEASE_OPTS=(--generate-notes)
+          if [[ "$VERSION" == *-* ]]; then
+            RELEASE_OPTS+=(--prerelease --latest=false)
+          fi
 
           gh release create "$VERSION" \
             --title "$VERSION" \
-            $NOTES_OPT \
+            "${RELEASE_OPTS[@]}" \
             "${RELEASE_FILES[@]}"
 
   # Notify the site repo (azerothl/Akasha_app) so it can update releases page and optionally fetch artifacts.
@@ -596,6 +606,18 @@ jobs:
         with:
           name: release-archives
           path: release
+
+      - name: Attach the published release notes to the channel manifests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+        run: |
+          gh release view "$VERSION" --json body --jq '.body' > "$RUNNER_TEMP/notes.txt"
+          for file in release/akasha-update-*.json; do
+            jq --rawfile notes "$RUNNER_TEMP/notes.txt" \
+              'if ($notes | length) > 1 then .notes = $notes[:4096] else . end' "$file" > "$file.tmp"
+            mv "$file.tmp" "$file"
+          done
 
       # Akasha may be private. Serve update components from the public website repo.
       # The token needs contents:write on Akasha_app (in addition to dispatch permission).
@@ -617,13 +639,21 @@ jobs:
             gh release create "$UPDATE_TAG" --repo azerothl/Akasha_app --prerelease --latest=false --title "Runtime components $VERSION" --notes "Windows runtime update components. Installation downloads remain on the Akasha website." "${UPDATE_FILES[@]}"
           fi
           # A separate, mutable channel pointer does not collide with the site's vX.Y.Z releases.
-          if gh release view updates-stable --repo azerothl/Akasha_app >/dev/null 2>&1; then
-            gh release upload updates-stable --repo azerothl/Akasha_app release/akasha-update-*.json --clobber
+          CHANNEL=stable
+          [[ "$VERSION" != *-* ]] || CHANNEL=preview
+          for file in release/akasha-update-*.json; do
+            jq -e --arg channel "$CHANNEL" --arg version "${VERSION#v}" \
+              '.channel == $channel and .version == $version' "$file" > /dev/null
+          done
+          if gh release view "updates-$CHANNEL" --repo azerothl/Akasha_app >/dev/null 2>&1; then
+            gh release upload "updates-$CHANNEL" --repo azerothl/Akasha_app release/akasha-update-*.json --clobber
           else
-            gh release create updates-stable --repo azerothl/Akasha_app --prerelease --latest=false --title "Stable runtime update feed" --notes "Machine-readable update channel; use the Akasha website for installation downloads." release/akasha-update-*.json
+            gh release create "updates-$CHANNEL" --repo azerothl/Akasha_app --prerelease --latest=false --title "Akasha $CHANNEL update feed" --notes "Machine-readable update channel. Use the Akasha website for installation downloads." release/akasha-update-*.json
           fi
 
       - name: Trigger Akasha_app deployment via repository_dispatch
+        # Only stable versions may change api/latest.json and the public download page.
+        if: ${{ !contains(github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name, '-') }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.version || github.ref_name }}

@@ -54,12 +54,21 @@ if method == "GET" && (path == "/" || path.is_empty()) {
     return Some(json_response("200 OK", r#"{"status":"ok"}"#));
 }
 
+// A manual refresh on platforms distributed as archives only reads metadata.
+// The request contains neither an executable path nor an update server.
+if method == "POST" && path == "/api/update/check" && crate::runtime_update::status()["supported"] != true {
+    let base = std::env::var("AKASHA_APP_BASE_URL")
+        .unwrap_or_else(|_| "https://azerothl.github.io/Akasha_app".to_owned());
+    crate::api::run_update_check_once(update_cache, &base).await;
+    return Some(json_response("200 OK", r#"{"checked":true}"#));
+}
 if method == "GET" && path == "/api/update/status" {
     let status = update_cache.read().await;
     let body = serde_json::json!({
         "remote_version": status.remote_version,
         "download_url": status.download_url,
         "release_notes_url": status.release_notes_url,
+        "notes": status.notes,
         "last_checked_at": status.last_checked_at.map(|t| t.to_rfc3339()),
         "error": status.error,
         "runtime_update": crate::runtime_update::status(),
