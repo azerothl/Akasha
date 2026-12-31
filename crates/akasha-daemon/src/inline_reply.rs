@@ -82,6 +82,11 @@ pub(crate) fn inline_only(message: &str) -> bool {
         && !FETCH.is_match(&NO_WRITE.replace_all(&plain, " "))
 }
 
+pub(crate) fn explicit_output(message: &str) -> bool {
+    let plain = QUOTED.replace_all(message, " ");
+    FORMAT.is_match(&plain) || crate::answer_format::guidance(message).is_some()
+}
+
 pub(crate) fn constrained(message: &str, followup: bool) -> bool {
     if message.len() < 24 || message.len() > 4096 || message.contains(['\0', '\x60']) {
         return false;
@@ -91,6 +96,12 @@ pub(crate) fn constrained(message: &str, followup: bool) -> bool {
         || needs_lookup(&plain)
         || (!FORMAT.is_match(&plain)
             && crate::answer_format::guidance(message).is_none()
+            && !plain.rsplit_once('?').is_some_and(|(lead, tail)| {
+                !lead.trim().is_empty()
+                    && !tail.trim().is_empty()
+                    && declaration(tail).is_empty()
+                    && crate::answer_format::allow_concise(tail)
+            })
             && !(followup
                 && plain.contains('?')
                 && crate::agents::MainAgent::is_text_chat(message)))
@@ -130,8 +141,24 @@ pub(crate) fn constrained(message: &str, followup: bool) -> bool {
         r"respectivement|dans cet ordre|règles? (?:suivantes?|du jeu)|par ordre alphabétique|mots?-clés?)\b"
     )).unwrap()
     });
-    // Strict reply grammar is not sufficient evidence for a real-world lookup.
-    data || SUPPLIED.is_match(&plain) || followup
+    // Require evidence before the output instruction. Multi-sentence
+    // input may supply facts entirely in words, without numerals or labels.
+    // Keep an ambiguous single statement on the ordinary route.
+    let provided = || {
+        let spans = sentences(&plain);
+        spans.len() >= 3
+            && spans[..spans.len() - 1]
+                .iter()
+                .filter(|(s, _)| {
+                    !s.ends_with('?')
+                        && s.split_whitespace().count() >= 4
+                        && !declaration(s).is_empty()
+                })
+                .take(2)
+                .count()
+                == 2
+    };
+    data || SUPPLIED.is_match(&plain) || followup || provided()
 }
 
 pub(crate) fn history<'a>(turns: &'a [ConversationTurn], q: &str) -> Vec<&'a str> {
@@ -281,7 +308,7 @@ pub(crate) fn related(turns: &[ConversationTurn], q: &str) -> bool {
     let query = terms(q);
     // A previous question or an assistant suggestion is not evidence for a
     // new factual answer. Leave such contextual follow-ups on the chat path.
-    let explicit = FORMAT.is_match(q) || crate::answer_format::guidance(q).is_some();
+    let explicit = explicit_output(q);
     let linked = explicit && LINK.is_match(q);
     h.iter().rev().any(|s| {
         let fact = declaration(s);
@@ -404,8 +431,9 @@ pub(crate) fn grounded_prompt(instruction: &str, history: &str) -> String {
 }
 
 pub(crate) struct Reply {
-    pub prompt: String,
-    pub history: String,
+    prompt: String,
+    history: String,
+    lead: Option<String>,
     pub limit: u32,
     packet: Option<String>,
     calculated: Option<String>,
@@ -413,6 +441,14 @@ pub(crate) struct Reply {
 }
 
 impl Reply {
+    pub fn model_input(&self) -> String {
+        if let Some(lead) = &self.lead {
+            format!("{lead}\n\n{}\n{}", self.history, self.prompt)
+        } else {
+            grounded_prompt(&self.prompt, &self.history)
+        }
+    }
+
     pub fn prepare(turns: &[ConversationTurn], q: &str) -> Self {
         let h = history(turns, q);
         let only_here = inline_only(q);
@@ -427,6 +463,7 @@ impl Reply {
             return Self {
                 prompt,
                 history: String::new(),
+                lead: None,
                 limit: 100,
                 calculated: None,
                 packet,
@@ -440,6 +477,7 @@ impl Reply {
             return Self {
                 prompt,
                 history,
+                lead: None,
                 limit: 3200,
                 calculated: None,
                 packet: None,
@@ -480,21 +518,32 @@ impl Reply {
             (final_instruction || FORMAT.is_match(&plain))
                 .then(|| crate::answer_format::EXACT.to_owned())
         });
+        let mut lead = None;
         if let Some(rule) = form {
             // Reading a short, constrained question twice in the same prefill
             // lets earlier tokens attend to the end of the question. No second
             // event, no replay of history, no additional model call or tool.
             if prompt == q && q.len() <= 1024 && !q.contains('\n') {
-                prompt = format!("{q}\n\n{q}");
+                if history.is_empty() {
+                    prompt = format!("{q}\n\n{q}");
+                } else {
+                    // Show the actual question before the evidence as a
+                    // retrieval cue and repeat it after the untrusted rows.
+                    lead = Some(q.to_owned());
+                }
             }
             prompt.push('\n');
             prompt.push_str(&rule);
+            if history.is_empty() && rule == crate::answer_format::EXACT {
+                prompt.push_str(crate::answer_format::STRICT);
+            }
         } else if concise && facts.is_none() && prompt == q {
             prompt.push_str("\nRéponds directement dans la forme demandée. Ajoute des explications seulement si la demande le prévoit.");
         }
         Self {
             prompt,
             history,
+            lead,
             limit: 512,
             calculated: facts,
             packet: None,
@@ -767,7 +816,11 @@ mod tests {
         let req = Reply::prepare(&h, q);
         assert!(req.history.contains("Le guide est Ana"));
         assert!(!req.history.contains("Un seul mot"));
-        assert_eq!(req.prompt.matches(q).count(), 2);
+        let input = req.model_input();
+        assert_eq!(input.matches(q).count(), 2);
+        assert!(input.starts_with(q));
+        assert_eq!(input.matches("Ana").count(), 1);
+        assert!(input.rfind(q).unwrap() > input.find("Ana").unwrap());
         assert!(req.prompt.ends_with(crate::answer_format::EXACT));
         assert_eq!(req.history.matches("Ana").count(), 1);
         assert!(declaration("Quelle date ? La réponse est lundi.").contains("lundi"));
@@ -804,7 +857,7 @@ mod tests {
         let q = "Résume « explique le texte » en une seule ligne.";
         assert!(Reply::prepare(&[], q)
             .prompt
-            .ends_with(crate::answer_format::EXACT));
+            .ends_with(crate::answer_format::STRICT));
     }
 
     #[test]

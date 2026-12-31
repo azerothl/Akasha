@@ -599,7 +599,7 @@ pub(crate) async fn run(
         let (history, instruction) = match &inline {
             Some(reply) => (
                 String::new(),
-                crate::inline_reply::grounded_prompt(&reply.prompt, &reply.history),
+                reply.model_input(),
             ),
             None => (
                 crate::memory::continuity::context(&turns, message, 16, 4000),
@@ -670,6 +670,9 @@ pub(crate) async fn run(
         let review = inline
             .as_ref()
             .filter(|reply| local_route && reply.reviewable());
+        let checked_input = review
+            .filter(|_| !privacy.active() && buffer && prefix.is_none())
+            .and_then(|reply| reply.checked_input(question, &request));
         model_turns = 1;
         let Some(mut response) = generate(
             bus,
@@ -679,7 +682,7 @@ pub(crate) async fn run(
             session_id,
             usage_store,
             &plan,
-            &request,
+            checked_input.as_ref().unwrap_or(&request),
             prefix.as_deref(),
             buffer,
             review.is_some(),
@@ -689,6 +692,12 @@ pub(crate) async fn run(
         else {
             return;
         };
+        if checked_input.is_some() {
+            // A malformed envelope must not release verification text.
+            // Reuse the normal review budget with the original input.
+            response = response
+                .map(|raw| crate::inline_reply::review::public_field(&raw).unwrap_or_default());
+        }
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
         let candidate = response.as_ref().ok().filter(|answer| {

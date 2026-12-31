@@ -52,7 +52,8 @@ pub(crate) fn allow_concise(request: &str) -> bool {
     unquoted_instruction(request).is_some()
 }
 
-pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.\n\nFormat imposé. Seul le résultat est autorisé.";
+pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.";
+pub(crate) const STRICT: &str = "\n\nFormat imposé. Seul le résultat est autorisé.";
 
 pub(crate) fn guidance(request: &str) -> Option<String> {
     let q = instruction(request)?;

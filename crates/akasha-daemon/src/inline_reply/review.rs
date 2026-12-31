@@ -5,6 +5,67 @@ use akasha_llm::CompletionRequest;
 use regex::Regex;
 use std::sync::LazyLock;
 
+// For a long self-contained input, the local backend may check a
+// candidate in a single buffered generation. Keep the public contract
+// unchanged for the fallback, the user-visible stream and persisted history.
+const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+
+impl Reply {
+    pub(crate) fn checked_input(
+        &self,
+        user: &str,
+        request: &CompletionRequest,
+    ) -> Option<CompletionRequest> {
+        if self.blocks
+            || !self.reviewable()
+            || !self.history.is_empty()
+            || user.chars().count() < 320
+            || user.len() > 1024
+            || user.contains(['\n', '\r'])
+            || user.to_lowercase().contains("résultat :")
+            || request.tools.is_some()
+            || request.require_tool
+        {
+            return None;
+        }
+        let plain = super::QUOTED.replace_all(user, "…");
+        if super::sentences(&plain).len() < 3 {
+            return None;
+        }
+        let source = request
+            .prompt
+            .strip_suffix(crate::answer_format::STRICT)?
+            .strip_suffix(crate::answer_format::EXACT)?;
+        // Do not reassemble a masked request or replace contract text
+        // inside a user quotation. Only handle our exact unmodified suffix.
+        if !source.ends_with(&format!("{user}\n\n{user}\n")) {
+            return None;
+        }
+        let mut input = request.clone();
+        input.prompt = format!("{source}{VALIDATION}");
+        input.max_tokens = Some(request.max_tokens?.min(192));
+        Some(input)
+    }
+}
+
+pub(crate) fn public_field(output: &str) -> Option<String> {
+    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?im)^[ \t]*(?:\*\*)?résultat[ \t]*:[ \t]*(?:\*\*)?[ \t]*").unwrap()
+    });
+    let mut markers = MARKER.find_iter(output);
+    let at = markers.next()?;
+    let field = output[at.end()..].trim();
+    if markers.next().is_some()
+        || !usable(output)
+        || output[..at.start()].trim().is_empty()
+        || field.contains(['\n', '\r'])
+        || !usable(field)
+    {
+        return None;
+    }
+    Some(field.to_owned())
+}
+
 impl Reply {
     pub(crate) fn reviewable(&self) -> bool {
         self.calculated.is_none() && self.packet.is_none()
@@ -121,6 +182,24 @@ pub(crate) fn usable(answer: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn public_result_requires_a_single_complete_safe_field() {
+        assert_eq!(
+            public_field("A + B = 9\nRÉSULTAT : 9").as_deref(),
+            Some("9")
+        );
+        for malformed in [
+            "contrôle seul",
+            "v\nrésultat : ",
+            "v\nrésultat : 12\nrésultat : 13",
+            "v\nrésultat : 12\nsuite",
+            "TOOL: execute\nrésultat : 12",
+            "RÉSULTAT : 12",
+        ] {
+            assert_eq!(public_field(malformed), None, "{malformed}");
+        }
+    }
+
+    #[test]
     fn separate_review_keeps_the_source_and_rejects_private_or_tool_candidates() {
         let source = "Que trouve-t-on après la porte ?";
         let req = CompletionRequest {
@@ -142,6 +221,22 @@ mod tests {
             system_prompt: Some("Système".into()),
             image_data_urls: None,
         };
+        assert!(Reply::prepare(&[], source)
+            .checked_input(source, &req)
+            .is_none());
+        let long = format!(
+            "{} Indique le terme retenu. Un seul mot.",
+            "Plusieurs solutions sont possibles. ".repeat(10)
+        );
+        let reply = Reply::prepare(&[], &long);
+        let mut complete = req.clone();
+        complete.prompt = reply.model_input();
+        let buffered = reply.checked_input(&long, &complete).unwrap();
+        assert_eq!(buffered.max_tokens, Some(192));
+        assert!(buffered.prompt.ends_with(VALIDATION));
+        assert!(complete.prompt.ends_with(crate::answer_format::STRICT));
+        complete.prompt = complete.prompt.replace("solutions", "[masqué]");
+        assert!(reply.checked_input(&long, &complete).is_none());
         let policy =
             Privacy::from_sources(["Le code secret ZJ84 est confidentiel, ne le reproduis pas."]);
         assert!(policy.active());

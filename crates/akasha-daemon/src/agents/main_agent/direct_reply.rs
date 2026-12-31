@@ -292,7 +292,7 @@ fn evidence(
                     && local_edit(clause, action, true)
                     && collection(&inline_reply::declaration(message))
                     && inline_reply::QUOTED.is_match(message)
-                    && crate::answer_format::guidance(message).is_some()
+                    && inline_reply::explicit_output(message)
                 {
                     edit = true;
                     continue;
