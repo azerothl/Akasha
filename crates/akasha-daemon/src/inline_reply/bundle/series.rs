@@ -4,7 +4,28 @@
 use super::{super::vector, consistency};
 use std::fmt::Write;
 
-pub(super) const GUIDE: &str = "Pour un graphique de la table, fournis dans le bloc svg exactement deux lignes sans XML. Le moteur trace et légende chaque ligne dans l'ordre de la table. Ne recopie aucune valeur.\nsvg largeur hauteur\nplot type colonneLibellé colonneValeur scale=N start=N step=N size=N\nType hbar (barres horizontales), vbar (verticales), hdot ou vdot (points). Colonnes CSV par lettres (A, B, …) ou clés d'une liste JSON. Donne les nombres en pixels : scale = multiplicateur de la valeur, start = première position transversale (bord supérieur ou gauche), step = distance entre deux débuts successifs, size = épaisseur ou diamètre. Options origin=N et color=#hex. Pour tout autre dessin, SVG autonome.";
+pub(super) const GUIDE: &str = "Le moteur dessine le SVG depuis la table finale. Prépare à sa place un bloc plot d'une seule ligne, sans XML ni points individuels. Syntaxe exacte (chaque paramètre numérique en pixels) :
+largeur hauteur type colonneLibellé colonneValeur scale=N start=N step=N size=N
+Type hbar ou vbar pour les barres horizontales ou verticales, hdot ou vdot pour les points. Colonnes par lettres CSV ou clés JSON. scale multiplie chaque valeur, start est la première position transversale, step l'écart entre deux positions successives et size l'épaisseur. Pour un dessin indépendant ou non représentable seulement, remplace plot par un bloc svg autonome.";
+
+// Only a single series declaration can fill a plot slot. Convert the
+// compact header to the same checked layout used by two-line drawings.
+// In particular no labels or measurements can be supplied in the plan.
+pub(super) fn plan(tag: &str, data: &str, body: &str) -> Option<String> {
+    if body.len() > 1024 {
+        return None;
+    }
+    let mut fields = body.split_whitespace().peekable();
+    if fields.peek() == Some(&"svg") {
+        fields.next();
+    }
+    let (w, h) = (number(fields.next()?)?, number(fields.next()?)?);
+    if fields.peek() == Some(&"plot") {
+        fields.next();
+    }
+    let description = fields.collect::<Vec<_>>().join(" ");
+    render(tag, data, &format!("svg {w} {h}\nplot {description}"))
+}
 
 pub(super) fn declared(body: &str) -> bool {
     body.lines()
