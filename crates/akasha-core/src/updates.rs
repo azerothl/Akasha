@@ -54,15 +54,6 @@ impl Preferences {
     }
 }
 
-pub fn portable_cache() -> io::Result<PathBuf> {
-    let root = std::env::var_os("AKASHA_DATA_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::home_dir().map(|p| p.join("akasha")))
-        .ok_or_else(|| io::Error::other("Missing settings directory"))?;
-    cache_dir(&root)
-}
-
 pub fn cache_dir(root: &Path) -> io::Result<PathBuf> {
     let path = root.join(".akasha-update");
     if let Ok(metadata) = fs::symlink_metadata(&path) {

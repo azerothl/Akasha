@@ -34,15 +34,23 @@ interface Status {
   runtime_update?: Runtime;
 }
 
-// Legacy platforms still use the website's stable X.Y.Z feed.
+// The portable feed is stable-only. Installed builds can also be prereleases,
+// which sort below the stable release with the same numeric components.
 function newerStable(remote: string, current: string) {
-  const values = (v: string) => v.trim().replace(/^v/, "").split(".").map(Number);
-  if (![remote, current].every(v => /^v?\d+\.\d+\.\d+$/.test(v.trim()))) return false;
-  const installed = values(current);
-  for (const [i, part] of values(remote).entries()) {
-    if (part !== installed[i]) return part > installed[i];
+  if (typeof remote !== "string" || typeof current !== "string") return false;
+  const version = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([A-Za-z0-9.-]+))?$/;
+  const candidate = version.exec(remote.trim());
+  const installed = version.exec(current.trim());
+  if (!candidate || candidate[4] || !installed) return false;
+  const prerelease = installed[4];
+  if (prerelease?.split(".").some(id => !id || /^0\d+$/.test(id))) return false;
+  const next = candidate.slice(1, 4).map(Number);
+  const base = installed.slice(1, 4).map(Number);
+  if (![...next, ...base].every(Number.isSafeInteger)) return false;
+  for (const [i, part] of next.entries()) {
+    if (part !== base[i]) return part > base[i];
   }
-  return false;
+  return !!prerelease;
 }
 
 type Activity = { busy: boolean; unsaved: boolean; launching: boolean };
@@ -147,7 +155,9 @@ export function useDesktopUpdates(activity: Activity) {
         const next = (await refresh()).runtime_update;
         // Never carry consent over to a different package or to a user who
         // resumed working while the updater was downloading.
-        if (next?.state !== "ready" || next.recovery_required || next.error || next.remote_version !== remote ||
+        // A verified, ready package can retain a previous install error.
+        // This disables automatic retries, but a manual retry has fresh consent.
+        if (next?.state !== "ready" || next.recovery_required || (automatic && next.error) || next.remote_version !== remote ||
             (next.channel && next.channel !== channel) || before !== interactions.current) return;
       }
       if (current.current.busy || current.current.unsaved || document.querySelector("dialog[open], [aria-modal=true]")) return;

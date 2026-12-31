@@ -1,5 +1,6 @@
 //! The daemon never applies an update. Only the local client can authorize a restart.
-use akasha_core::updates::{cache_dir, portable_cache, Preferences};
+use akasha_core::updates::{cache_dir, Preferences};
+use std::io;
 use std::path::{Path, PathBuf};
 
 fn installation() -> Option<PathBuf> {
@@ -12,14 +13,44 @@ fn installation() -> Option<PathBuf> {
     .then_some(directory)
 }
 
-pub fn use_site_feed() -> bool {
-    installation().is_none()
-        && portable_cache().is_ok_and(|cache| Preferences::read(&cache).auto_check)
+pub(crate) fn portable() -> bool {
+    !cfg!(feature = "consumer-beta") && installation().is_none()
 }
 
-pub fn status() -> serde_json::Value {
+fn portable_preferences(auto_check: bool) -> Preferences {
+    Preferences {
+        auto_check,
+        auto_download: false,
+        ..Preferences::default()
+    }
+}
+
+pub fn use_site_feed(data_dir: &Path) -> bool {
+    portable() && cache_dir(data_dir).is_ok_and(|cache| Preferences::read(&cache).auto_check)
+}
+
+/// Only the daemon knows the active profile. Portable clients may toggle
+/// discovery, never prepare or authorize installation of a binary.
+pub(crate) fn set_portable_check(data_dir: &Path, auto_check: bool) -> io::Result<Preferences> {
+    if !portable() || (auto_check && std::env::var("AKASHA_AUTO_UPDATE").as_deref() == Ok("0")) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Automatic checks disabled",
+        ));
+    }
+    let cache = cache_dir(data_dir)?;
+    std::fs::create_dir_all(&cache)?;
+    let prefs = portable_preferences(auto_check);
+    let mut tmp = tempfile::NamedTempFile::new_in(&cache)?;
+    serde_json::to_writer(&mut tmp, &prefs)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(cache.join("preferences.json"))?;
+    Ok(prefs)
+}
+
+pub fn status(data_dir: &Path) -> serde_json::Value {
     let Some(directory) = installation() else {
-        let preferences = portable_cache().ok().map(|path| Preferences::read(&path));
+        let preferences = portable_preferences(use_site_feed(data_dir));
         return serde_json::json!({"supported": false,"preferences":preferences});
     };
     let Ok(cache) = cache_dir(&directory) else {

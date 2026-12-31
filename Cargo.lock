@@ -110,6 +110,7 @@ dependencies = [
  "clap",
  "dirs 5.0.1",
  "reqwest",
+ "semver",
  "serde_json",
  "serde_yaml",
  "sha2",

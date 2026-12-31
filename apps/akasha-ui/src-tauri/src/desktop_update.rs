@@ -1,6 +1,6 @@
 //! Native update commands. The webview never supplies a path, URL or process ID.
 use super::{daemon_base_url, default_daemon_port, get_update_status, http_client};
-use crate::updates::{cache_dir, portable_cache, Preferences};
+use crate::updates::{cache_dir, Preferences};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -81,27 +81,41 @@ pub async fn set_update_preferences(
 ) -> Result<Preferences, String> {
     let status = get_update_status(port).await?;
     let runtime = &status["runtime_update"];
-    let cache = if runtime["supported"] == true {
+    let previous = if runtime["supported"] == true {
         let directory = installation(runtime)?;
         if matches!(runtime["state"].as_str(), Some("downloading" | "applying"))
             || runtime["recovery_required"] == true
         {
             return Err("Please finish the current update first".into());
         }
-        cache_dir(&directory)
+        let cache = cache_dir(&directory).map_err(|e| e.to_string())?;
+        if preferences.auto_check && std::env::var("AKASHA_AUTO_UPDATE").as_deref() == Ok("0") {
+            return Err("AKASHA_AUTO_UPDATE=0".into());
+        }
+        preferences.auto_download &= preferences.auto_check;
+        preferences.auto_install &= preferences.auto_download;
+        let previous = Preferences::read(&cache);
+        write_json(&cache, "preferences.json", &json!(preferences)).map_err(|e| e.to_string())?;
+        previous
     } else {
-        preferences.auto_download = false;
-        preferences.channel = Default::default();
-        portable_cache()
-    }
-    .map_err(|e| e.to_string())?;
-    if preferences.auto_check && std::env::var("AKASHA_AUTO_UPDATE").as_deref() == Ok("0") {
-        return Err("AKASHA_AUTO_UPDATE=0".into());
-    }
-    preferences.auto_download &= preferences.auto_check;
-    preferences.auto_install &= preferences.auto_download;
-    let previous = Preferences::read(&cache);
-    write_json(&cache, "preferences.json", &json!(preferences)).map_err(|e| e.to_string())?;
+        // The portable daemon may use a different profile from a separately
+        // launched client. Neither the webview nor the server chooses a local path.
+        let previous = serde_json::from_value::<Preferences>(runtime["preferences"].clone())
+            .map_err(|_| "Portable update settings are unavailable")?;
+        let base = daemon_base_url(port.unwrap_or_else(default_daemon_port));
+        preferences = http_client()
+            .post(format!("{base}/api/update/preferences"))
+            .json(&json!({"auto_check": preferences.auto_check}))
+            .send()
+            .await
+            .map_err(|e| e.to_string())?
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        previous
+    };
     if preferences.auto_check
         && (!previous.auto_check
             || previous.channel != preferences.channel
@@ -252,6 +266,75 @@ pub async fn install_runtime_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn portable_preferences_send_only_the_checkbox_to_the_connected_daemon() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saved = Preferences {
+            auto_check: false,
+            auto_download: false,
+            ..Preferences::default()
+        };
+        let responses = [
+            (
+                "GET /api/update/status",
+                json!({"runtime_update":{
+                    "supported": false, "preferences": Preferences::default()
+                }}),
+            ),
+            ("POST /api/update/preferences", json!(saved)),
+        ];
+        let server = tokio::spawn(async move {
+            for (method_path, response) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                assert!(headers.starts_with(method_path));
+                if method_path.starts_with("POST") {
+                    let length: usize = headers
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .unwrap()
+                        .1
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    let mut body = vec![0; length];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(&body).unwrap(),
+                        json!({"auto_check":false})
+                    );
+                }
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+                    response.to_string().len()
+                );
+                stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let input = Preferences {
+            auto_check: false,
+            auto_download: true,
+            auto_install: true,
+            channel: crate::updates::Channel::Preview,
+        };
+        assert_eq!(
+            set_update_preferences(input, Some(port)).await.unwrap(),
+            saved
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[test]
     fn consent_is_bound_to_the_prepared_release() {
         let mut status = json!({"state":"ready","remote_version":"1.0.1","channel":"stable"});

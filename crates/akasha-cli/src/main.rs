@@ -2669,23 +2669,13 @@ fn cmd_services(sub: ServicesSub) -> anyhow::Result<()> {
     }
 }
 
-/// Compare two version strings "X.Y.Z"; returns true if remote > current.
+/// The portable feed is stable only, even when the installed build is an RC.
 fn version_gt(remote: &str, current: &str) -> bool {
-    let parse = |s: &str| {
-        let s = s.trim_start_matches('v');
-        let parts: Vec<u32> = s
-            .split('.')
-            .map(|p| p.parse::<u32>().unwrap_or(0))
-            .collect();
-        (
-            parts.get(0).copied().unwrap_or(0),
-            parts.get(1).copied().unwrap_or(0),
-            parts.get(2).copied().unwrap_or(0),
-        )
+    let parse = |s: &str| semver::Version::parse(s.strip_prefix('v').unwrap_or(s));
+    let (Ok(remote), Ok(current)) = (parse(remote), parse(current)) else {
+        return false;
     };
-    let (rmaj, rmin, rpatch) = parse(remote);
-    let (cmaj, cmin, cpatch) = parse(current);
-    (rmaj, rmin, rpatch) > (cmaj, cmin, cpatch)
+    remote.pre.is_empty() && remote.build.is_empty() && remote.cmp_precedence(&current).is_gt()
 }
 
 fn cmd_update_check(base: String) -> anyhow::Result<()> {
@@ -5212,6 +5202,16 @@ fn cmd_doctor(json: bool, advice: bool, fix: bool, encrypt_memory: bool) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_update_uses_stable_release_precedence() {
+        assert!(version_gt("v0.13.3", "0.13.3-rc.1"));
+        assert!(version_gt("0.14.0", "0.13.3-rc.1"));
+        assert!(!version_gt("0.13.2", "0.13.3-rc.1"));
+        assert!(!version_gt("0.13.3", "0.13.3"));
+        assert!(!version_gt("0.14.0-rc.1", "0.13.3"));
+        assert!(!version_gt("0.14.0", "0.13.3-rc.01"));
+    }
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let base = std::env::temp_dir();

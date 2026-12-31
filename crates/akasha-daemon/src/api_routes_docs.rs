@@ -22,7 +22,7 @@ pub async fn try_handle(
     method: &str,
     path_only: &str,
     query_str: Option<&str>,
-    _body: Option<&[u8]>,
+    body: Option<&[u8]>,
     ctx: &RouteCtx<'_>,
 ) -> Option<String> {
     let path = full_path(path_only, query_str);
@@ -56,11 +56,28 @@ if method == "GET" && (path == "/" || path.is_empty()) {
 
 // A manual refresh on platforms distributed as archives only reads metadata.
 // The request contains neither an executable path nor an update server.
-if method == "POST" && path == "/api/update/check" && crate::runtime_update::status()["supported"] != true {
+if method == "POST" && path == "/api/update/check" && crate::runtime_update::portable() {
     let base = std::env::var("AKASHA_APP_BASE_URL")
         .unwrap_or_else(|_| "https://azerothl.github.io/Akasha_app".to_owned());
     crate::api::run_update_check_once(update_cache, &base).await;
     return Some(json_response("200 OK", r#"{"checked":true}"#));
+}
+if method == "POST" && path == "/api/update/preferences" && crate::runtime_update::portable() {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PortableCheck {
+        auto_check: bool,
+    }
+    let Ok(request) = serde_json::from_slice::<PortableCheck>(body.unwrap_or_default()) else {
+        return Some(json_response("400 Bad Request", r#"{"error":"invalid_update_preferences"}"#));
+    };
+    return Some(match crate::runtime_update::set_portable_check(data_dir, request.auto_check) {
+        Ok(prefs) => json_response("200 OK", &serde_json::json!(prefs).to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            json_response("403 Forbidden", r#"{"error":"update_preferences_denied"}"#)
+        }
+        Err(_) => json_response("500 Internal Server Error", r#"{"error":"update_preferences_not_saved"}"#),
+    });
 }
 if method == "GET" && path == "/api/update/status" {
     let status = update_cache.read().await;
@@ -71,7 +88,7 @@ if method == "GET" && path == "/api/update/status" {
         "notes": status.notes,
         "last_checked_at": status.last_checked_at.map(|t| t.to_rfc3339()),
         "error": status.error,
-        "runtime_update": crate::runtime_update::status(),
+        "runtime_update": crate::runtime_update::status(data_dir),
     });
     return Some(json_response("200 OK", &body.to_string()));
 }
@@ -93,6 +110,67 @@ if method == "GET" && path_only.starts_with("/api/docs") {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn portable_preferences_follow_the_connected_daemon_profile() {
+        let endpoint = "/api/update/preferences";
+        assert!(!crate::consumer_surface::allowed(endpoint));
+        let profile = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let updates = crate::api::new_update_check_cache();
+        let ctx = super::RouteCtx {
+            data_dir: profile.path(),
+            spec_dir: other.path(),
+            update_cache: &updates,
+        };
+        let post = |body: &'static [u8]| super::try_handle("POST", endpoint, None, Some(body), &ctx);
+        let disable = br#"{"auto_check":false}"#;
+        if cfg!(feature = "consumer-beta") {
+            assert!(post(disable).await.is_none());
+            assert!(!profile.path().join(".akasha-update").exists());
+            return;
+        }
+        for invalid in [
+            r#"{"auto_check":false,"data_dir":"other"}"#,
+            r#"{"auto_check":false,"auto_install":true}"#,
+            r#"{"auto_check":false,"channel":"preview"}"#,
+            r#"{"auto_check":"false"}"#,
+            "{}",
+        ] {
+            assert!(post(invalid.as_bytes()).await.unwrap().starts_with("HTTP/1.1 400"));
+        }
+        assert!(!profile.path().join(".akasha-update").exists());
+        assert!(post(disable).await.unwrap().starts_with("HTTP/1.1 200"));
+        assert!(!crate::runtime_update::use_site_feed(profile.path()));
+        assert!(!other.path().join(".akasha-update").exists());
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(profile.path().join(".akasha-update/preferences.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(saved, serde_json::json!({
+            "auto_check": false, "auto_download": false, "auto_install": false, "channel": "stable"
+        }));
+        let response = super::try_handle("GET", "/api/update/status", None, None, &ctx).await.unwrap();
+        let status: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(status["runtime_update"]["preferences"], saved);
+        let enable = post(br#"{"auto_check":true}"#).await.unwrap();
+        if std::env::var("AKASHA_AUTO_UPDATE").as_deref() == Ok("0") {
+            assert!(enable.starts_with("HTTP/1.1 403"));
+            assert!(!crate::runtime_update::use_site_feed(profile.path()));
+        } else {
+            assert!(enable.starts_with("HTTP/1.1 200"));
+            assert!(crate::runtime_update::use_site_feed(profile.path()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn portable_preferences_refuse_redirected_cache() {
+        let profile = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), profile.path().join(".akasha-update")).unwrap();
+        assert!(crate::runtime_update::set_portable_check(profile.path(), false).is_err());
+        assert!(!other.path().join("preferences.json").exists());
+    }
+
     #[test]
     fn docs_paths_smoke() {
         assert!(("/", "GET").is_ok_for_docs());

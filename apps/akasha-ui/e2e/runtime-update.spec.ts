@@ -1,6 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
 type Options = { desktop?: boolean; auto?: boolean; updateChanged?: boolean; active?: boolean;
+  installed?: string; remote?: string; previousFailure?: boolean;
   mismatch?: boolean; recovery?: boolean; portable?: boolean; failOnce?: boolean; stale?: boolean };
 type Fixture = {
   state: string; installCalls: number; automatic: boolean; checks: boolean[]; version: string; opens: string[]; polls: number;
@@ -12,12 +13,15 @@ declare global {
 const fixture = (page: Page) => page.evaluate(() => window.__runtimeUpdateFixture);
 
 async function setup(page: Page, initialState = "ready", options: Options = {}) {
-  await page.addInitScript(({ state, options }) => {
+  // The standalone suite uses the HTTP transport. The CI privacy build uses
+  // native IPC for health and tasks. Both must see the same daemon activity.
+  const tasks = options.active ? [{ id: "busy", status: "running" }] : [];
+  await page.addInitScript(({ state, options, tasks }) => {
     localStorage.setItem("akasha_setup_wizard_done", "1");
     localStorage.setItem("akasha_onboarding_dismissed", "1");
     localStorage.setItem("akasha_locale", "fr");
     const checkedAt = new Date(options.stale ? 0 : Date.now()).toISOString();
-    const fixture: Fixture = { state, installCalls: 0, automatic: false, checks: [], version: "1.1.0", opens: [], polls: 0,
+    const fixture: Fixture = { state, installCalls: 0, automatic: false, checks: [], version: options.remote ?? "1.1.0", opens: [], polls: 0,
       preferences: { auto_check: true, auto_download: true, auto_install: !!options.auto, channel: "stable" } };
     Object.assign(window, {
       __runtimeUpdateFixture: fixture,
@@ -25,7 +29,9 @@ async function setup(page: Page, initialState = "ready", options: Options = {}) 
         invoke: async (command: string, args?: { confirmed?: boolean; automatic?: boolean; download?: boolean;
           preferences?: Fixture["preferences"]; version?: string; port?: number; url?: string }) => {
           if (command === "get_daemon_launch_config") return { port: 3876 };
-          if (command === "get_app_version") return "1.0.0";
+          if (command === "check_health") return { ok: true, port: 3876 };
+          if (command === "get_tasks") return { tasks };
+          if (command === "get_app_version") return options.installed ?? "1.0.0";
           if (command === "open_url" && args?.url) { fixture.opens.push(args.url); return; }
           if (command === "get_update_status") fixture.polls++;
           if (command === "get_update_status" && options.portable) return {
@@ -36,6 +42,7 @@ async function setup(page: Page, initialState = "ready", options: Options = {}) 
             remote_version: "1.0.0", runtime_update: {
               supported: true, installed_version: "1.0.0", remote_version: fixture.version, state: fixture.state,
               updated_at: checkedAt,
+              error: options.previousFailure && fixture.state === "ready" ? "Previous installation failed. Retry manually. Timeout" : "",
               preferences: fixture.preferences, desktop: options.desktop, progress: 42, notes: "Notes de test",
               channel: options.mismatch ? "preview" : fixture.preferences.channel, recovery_required: options.recovery,
             },
@@ -63,10 +70,10 @@ async function setup(page: Page, initialState = "ready", options: Options = {}) 
         },
       },
     });
-  }, { state: initialState, options });
+  }, { state: initialState, options, tasks });
   await page.route("**/__e2e_daemon/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
-    const json = path.endsWith("/api/tasks") ? { tasks: options.active ? [{ id: "busy", status: "running" }] : [] }
+    const json = path.endsWith("/api/tasks") ? { tasks }
       : path.endsWith("/api/notes") ? { notes: [] } : { status: "ok" };
     await route.fulfill({ json });
   });
@@ -144,6 +151,8 @@ test("a running task blocks a restart", async ({ page }) => {
   await setup(page, "ready", { desktop: true, auto: true, active: true });
   await expect(page.getByRole("button", { name: "Installer et redémarrer Akasha" })).toBeDisabled();
   await expect(page.getByText(/attend la fin de l’activité/)).toBeVisible();
+  await expect.poll(async () => (await fixture(page)).polls, { timeout: 8000 }).toBeGreaterThan(1);
+  expect((await fixture(page)).installCalls).toBe(0);
 });
 
 test("later persists across polls and manual check restores the notification", async ({ page }) => {
@@ -195,4 +204,46 @@ test("portable updates only open the versioned project page", async ({ page }) =
   expect(await fixture(page)).toMatchObject({
     installCalls: 0, opens: ["https://github.com/azerothl/Akasha_app/releases/tag/v1.1.0"],
   });
+});
+
+for (const remote of ["0.14.0", "v0.13.3"]) {
+  test(`portable prerelease can open the newer stable release ${remote}`, async ({ page }) => {
+    await setup(page, "ready", { portable: true, installed: "0.13.3-rc.1", remote });
+    await expect(page.locator(".update-banner strong")).toHaveText(remote);
+    await page.getByRole("button", { name: "Télécharger", exact: true }).click();
+    expect((await fixture(page)).opens).toEqual([
+      "https://github.com/azerothl/Akasha_app/releases/tag/v" + remote.replace(/^v/, ""),
+    ]);
+  });
+}
+
+for (const [installed, remote] of [
+  ["0.13.3-rc.1", "0.13.2"], ["0.13.3", "0.13.3"], ["0.13.3-rc.1", "0.14.0-rc.2"],
+  ["0.13.3-rc.1", "0.14.0/foo"], ["0.13.3-rc..1", "0.14.0"], ["0.13.3-rc.01", "0.14.0"],
+]) {
+  test(`portable feed rejects ${installed} → ${remote}`, async ({ page }) => {
+    await setup(page, "ready", { portable: true, installed, remote });
+    await page.locator("#tab-settings").click();
+    await page.getByRole("tab", { name: "Système", exact: true }).click();
+    await expect(page.locator(".update-settings fieldset")).toBeVisible();
+    await expect(page.locator(".update-settings [role=status]")).toContainText(installed);
+    await expect(page.locator(".update-banner")).toHaveCount(0);
+    expect((await fixture(page)).opens).toEqual([]);
+  });
+}
+
+test("manual retry honors one confirmation when preparation retains an earlier failure", async ({ page }) => {
+  await setup(page, "failed", { desktop: true, previousFailure: true });
+  await page.getByRole("button", { name: "Réessayer", exact: true }).click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "Télécharger et installer" }).click();
+  await expect.poll(() => fixture(page)).toMatchObject({ checks: [false, true], installCalls: 1, automatic: false });
+});
+
+test("a previous failure still blocks unattended retries of the same version", async ({ page }) => {
+  await setup(page, "ready", { desktop: true, auto: true, previousFailure: true });
+  await expect(page.locator(".update-banner [role=alert]")).toContainText("Previous installation failed");
+  const first = (await fixture(page)).polls;
+  await expect.poll(async () => (await fixture(page)).polls, { timeout: 8000 }).toBeGreaterThan(first);
+  expect((await fixture(page)).installCalls).toBe(0);
 });
