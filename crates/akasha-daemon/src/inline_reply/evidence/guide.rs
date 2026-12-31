@@ -78,37 +78,79 @@ impl Register {
             return None;
         }
 
-        // A shared name outside the question can connect two otherwise
-        // distant statements. Flag one such bridge as a possible link only.
-        let bridge = self
+        // A literal in a directly cited row can refer to a definition
+        // whose own source is elsewhere. Walk only from newly reached rows.
+        // Retain the intermediate turn in both groups so the model can
+        // check the join without assuming that two subjects are identical.
+        let links: Vec<_> = self
             .groups
             .iter()
             .filter(|(word, group)| !words.contains(*word) && group.sparse_reference(word))
-            .map(|(_, group)| visible(group))
-            .filter(|rows| {
-                rows.iter().any(|i| covered.contains(i))
-                    && rows.iter().any(|i| !covered.contains(i))
-            })
-            .max_by_key(|rows| (rows.iter().any(changed), Reverse(rows.len())));
-        let mut hint = format!(
-            " Relis les tours {} regroupés par terme de la demande.",
-            direct.join(", ")
-        );
-        if let Some(rows) = bridge {
-            hint.push_str(&format!(
-                " Vérifie le lien possible entre les tours {:?}.",
-                turns(&rows)
-            ));
-            covered.extend(rows);
+            .map(|(word, group)| (word.chars().any(char::is_numeric), visible(group)))
+            .filter(|(_, rows)| rows.len() > 1)
+            .collect();
+        let mut frontier = covered.clone();
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let Some((_, rows)) = links
+                .iter()
+                .filter(|(_, rows)| {
+                    rows.iter().any(|i| frontier.contains(i))
+                        && rows.iter().any(|i| !covered.contains(i))
+                })
+                .max_by_key(|(id, rows)| (*id, rows.iter().any(changed), Reverse(rows.len())))
+            else {
+                break;
+            };
+            paths.push(format!("{:?}", turns(rows)));
+            frontier = rows
+                .iter()
+                .copied()
+                .filter(|i| !covered.contains(i))
+                .collect();
+            covered.extend(&frontier);
         }
         if covered.len() < 2 {
             return None;
         }
-        let changes: Vec<_> = covered.into_iter().filter(changed).collect();
+        let mut hint = format!(" Tours à recouper {}.", direct.join(", "));
+        if !paths.is_empty() {
+            hint.push_str(&format!(" Liens possibles {}.", paths.join(", ")));
+        }
+        let changes: Vec<_> = covered.iter().copied().filter(changed).collect();
         if !changes.is_empty() {
-            hint.push_str(&format!(" Modifications possibles aux tours {:?}. Garde les propriétés inchangées et recalcule les conséquences.", turns(&changes)));
+            hint.push_str(&format!(
+                " Modifications possibles aux tours {:?}",
+                turns(&changes)
+            ));
+            // Only show a source when there is a unique strongest candidate
+            // in the original index. Filtering first could hide a tie.
+            let revisions = self.revisions();
+            let mut pairs = Vec::new();
+            for group in revisions.chunk_by(|a, b| a.change == b.change).rev() {
+                if let [edge] = group {
+                    if covered.contains(&edge.source) && covered.contains(&edge.change) {
+                        pairs.push(format!(
+                            "{}→{}",
+                            self.facts[edge.source].turn, self.facts[edge.change].turn
+                        ));
+                        if pairs.len() == 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                pairs.reverse();
+                hint.push_str(&format!(" ({})", pairs.join(", ")));
+            }
+            hint.push_str(
+                ". Vérifie la version de chaque fait pour la période visée, puis recalcule.",
+            );
         } else {
-            hint.push_str(" Recoupe les faits pour le sujet et la période demandés.");
+            hint.push_str(
+                " Vérifie chaque valeur à sa source pour le sujet et la période demandés.",
+            );
         }
         (hint.len() <= room).then_some(hint)
     }
@@ -117,6 +159,59 @@ impl Register {
 #[cfg(test)]
 mod tests {
     use super::super::{reply_timeline, timeline, topic_keys, Register, REPLY_BYTES};
+
+    #[test]
+    fn traces_provenance_across_two_references_and_a_later_revision() {
+        let mut history = vec!["Le courrier reste disponible."; 18];
+        history[0] = "Orée dépend de K-51.";
+        history[4] = "K-51 utilise M-42.";
+        history[6] = "Hypothèse. M-42 dépendrait de G-93.";
+        history[8] = "La fréquence de M-42 vaut 60 Hz.";
+        history[10] = "La fréquence de M-43 vaut 75 Hz.";
+        history[13] = "Je modifie la fréquence de M-42 à 55 Hz.";
+        let q = "Et Orée ?";
+        let reply = reply_timeline(&history, q, false);
+        let header = reply.lines().next().unwrap();
+        assert!(header.contains("[1, 5], [5, 9, 14]"), "{header}");
+        assert!(header.contains("9→14"), "{header}");
+        assert!(!header.contains("11→14"));
+        assert!(!header.contains("M-42") && !header.contains("55"));
+        assert!(!reply.contains("G-93"));
+        assert!(reply
+            .lines()
+            .skip(1)
+            .eq(timeline(&history, q, REPLY_BYTES).lines().skip(1)));
+        assert!(reply.len() < REPLY_BYTES);
+    }
+
+    #[test]
+    fn an_omitted_candidate_cannot_break_a_tie_between_two_sources() {
+        let mut history = vec!["Le courrier reste disponible."; 14];
+        history[0] = "K-51 est isolé.";
+        history[2] = "M-42 est disponible.";
+        history[7] = "Correction. M-42 rejoint K-51.";
+        let register = Register::index(&history, true);
+        assert_eq!(register.revisions().len(), 2);
+        let words = topic_keys("Et K-51 ?").0;
+        // The second antecedent was omitted for lack of space.
+        let guide = register.mention_guide(&words, &[0, 1, 7, 8], 512).unwrap();
+        assert!(guide.contains("Modifications possibles aux tours [8]"));
+        assert!(!guide.contains('→') && !guide.contains('3'));
+    }
+
+    #[test]
+    fn an_omitted_intermediate_turn_cannot_connect_two_distant_sources() {
+        let mut history = vec!["Le courrier reste disponible."; 18];
+        history[0] = "Orée dépend de K-51.";
+        history[4] = "K-51 utilise M-42.";
+        history[8] = "M-42 est orange.";
+        history[13] = "Correction. M-42 est verte.";
+        let register = Register::index(&history, true);
+        let words = topic_keys("Et Orée ?").0;
+        assert!(register
+            .mention_guide(&words, &[0, 1, 8, 13], 512)
+            .is_none());
+    }
 
     #[test]
     fn full_window_still_shows_anchors_dependencies_and_updates() {

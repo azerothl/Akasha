@@ -740,10 +740,11 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
     // An elided article or pronoun must not become a one-letter reference.
     // A standalone label such as “M” remains searchable.
     let (words, _) = topic_keys(query);
-    // Many short statements can already contain interleaved versions.
-    // Keep the entire ordinary window here. Only the optional guide differs.
+    // Dense sets of small statements still need the same retrieval keys as
+    // the query, including opaque dates, elisions and revision markers.
+    // No change to source eligibility or the separate session timeline.
     if h.iter().map(|line| line.len()).sum::<usize>() < REPLY_BYTES * 3 / 4 {
-        return Register::replay(h).render_selected(q, REPLY_BYTES, None, false, Some(&words));
+        return Register::index(h, true).render_selected(q, REPLY_BYTES, None, false, Some(&words));
     }
     let cleaned: Vec<_> = h.iter().map(|text| subject(text)).collect();
     let sources = Register::index(&cleaned, true);
@@ -751,7 +752,7 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
         let full = if cleaned.as_slice() == h {
             sources
         } else {
-            Register::replay(h)
+            Register::index(h, true)
         };
         return full.render_selected(q, REPLY_BYTES, None, allow_extra, Some(&words));
     }
