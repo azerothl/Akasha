@@ -230,7 +230,24 @@ impl Claims {
         }
     }
 
+    // A named measure can also precede its subject. Require both the
+    // literal field and the complete row label, never a partial name.
+    // Unknown matches are harmless: comparisons use identical keys.
+    fn quantities(&mut self, text: &str) {
+        static MEASURE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+            r"(?i)(?:^|[\s(])([+−-]?[0-9]+(?:[.,][0-9]+)?)\s+([\p{L}_]+)\s+(?:pour|for)\s+([\p{L}][\p{L}\p{N} _'’\-]{0,95})\s*(?:$|[.,;:)])"
+        ).unwrap()
+        });
+        for capture in MEASURE.captures_iter(text) {
+            if let Some(q) = quantity(&capture[1]) {
+                self.add(&format!("{} {}", capture[3].trim(), &capture[2]), &q);
+            }
+        }
+    }
+
     fn caption(&mut self, s: &str) {
+        self.quantities(s);
         static CLAIM: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^([\p{L}][\p{L}\p{N} _'’.-]*?)(?:\s*[:=]\s*|\s+)([+−-]?[0-9].*?)\.?$")
                 .unwrap()
@@ -246,21 +263,38 @@ impl Claims {
     }
 
     fn svg(&mut self, s: &str) {
-        // Only read literal text nodes emitted by our compact renderer.
+        // Read simple literal captions only, without parsing or executing XML.
         // Coordinates, dimensions and paint codes are not data.
         static TEXT: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"<text [^>]*>([^<]*)</text>").unwrap());
-        if let Some(xml) = super::super::vector::expand(s.trim()) {
-            for c in TEXT.captures_iter(&xml) {
-                self.caption(&c[1]);
-            }
+        let expanded = super::super::vector::expand(s.trim());
+        let Some(xml) = expanded.as_deref().or_else(|| {
+            let raw = s.trim();
+            (raw.starts_with("<svg ")
+                && raw.ends_with("</svg>")
+                && !raw.contains("<!")
+                && !raw.contains("<?"))
+            .then_some(raw)
+        }) else {
+            return;
+        };
+        for c in TEXT.captures_iter(xml) {
+            self.caption(&c[1]);
         }
     }
 }
 
 pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
+    parts.iter().zip(specs).any(|(&(tag, body), &spec)| {
+        prose(tag) && over_limit(spec, echo(tag, spec, body).unwrap_or(body))
+    }) || conflicts(parts)
+}
+
+// Editorial checks can trigger a rewrite. Incompatible numeric claims
+// remain invalid even after the last generation.
+pub(super) fn conflicts(parts: &[(&str, &str)]) -> bool {
     let mut seen = BTreeMap::new();
-    for (&(tag, body), &spec) in parts.iter().zip(specs) {
+    for &(tag, body) in parts {
         let mut claims = Claims::default();
         if tag.eq_ignore_ascii_case("json") {
             if let Ok(data) = crate::orchestration_acceptance::parse_strict_json(body.as_bytes()) {
@@ -271,11 +305,7 @@ pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
         } else if tag.eq_ignore_ascii_case("svg") {
             claims.svg(body);
         } else if prose(tag) {
-            let text = echo(tag, spec, body).unwrap_or(body);
-            if over_limit(spec, text) {
-                return true;
-            }
-            claims.caption(text);
+            claims.caption(body);
         }
         for (key, value) in claims.0 {
             let Some(value) = value else { continue };

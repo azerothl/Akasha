@@ -13,6 +13,8 @@ use std::sync::LazyLock;
 // The current masked question still holds all block-specific requirements.
 const CHECK_PARTS: &str = "Contrôle chaque bloc séparément avant de répondre. Applique à chacun son propre format, son nombre de phrases et sa limite de mots. N’ajoute ni justification ni répétition sauf demande explicite. Après toute modification, recalcule les valeurs affectées et vérifie que chaque libellé conserve sa valeur et son unité sur tous les supports.";
 
+const ROW_GUIDE: &str = " Pour répéter une primitive SVG sur les lignes du CSV, écris-la une seule fois préfixée par each. Dans ses expressions @{...}, i est l’index depuis 0, A, B, etc. les cellules de la ligne. Exemple : each text 4 @{18+i*20} start @{A} @{B}.";
+
 // Bind one actual deliverable to an immutable slot. A correction can use
 // the same path only when the current request provides a full contract.
 // Repeated labels cannot safely identify a slot if the writer changes order.
@@ -154,10 +156,20 @@ impl<'a> Bundle<'a> {
         })
     }
 
-    pub(crate) fn for_request(
+    #[cfg(test)]
+    fn for_request(
         reply: &super::Reply,
         user: &'a str,
         request: &CompletionRequest,
+    ) -> Option<Self> {
+        Self::for_masked_request(reply, user, request, &Privacy::default())
+    }
+
+    pub(crate) fn for_masked_request(
+        reply: &super::Reply,
+        user: &'a str,
+        request: &CompletionRequest,
+        privacy: &Privacy,
     ) -> Option<Self> {
         if !reply.blocks
             || !reply.reviewable()
@@ -172,7 +184,7 @@ impl<'a> Bundle<'a> {
         // history. Only accept the evidence already in the buffered prompt.
         let context_sent = reply.history.is_empty()
             || request.prompt.rsplit_once(user).is_some_and(|(lead, _)| {
-                lead.ends_with(&super::grounded_prompt("", &reply.history))
+                lead.ends_with(&privacy.redact(&super::grounded_prompt("", &reply.history)))
             });
         job.split = context_sent
             && job.data_slot().is_some()
@@ -220,7 +232,10 @@ impl<'a> Bundle<'a> {
             if self.formulas {
                 probe.prompt.push_str("\nDans le premier bloc, remplace chaque entier calculé par @{expression} sans guillemets. Le moteur calcule ces entiers avant livraison. Opérations exactes sans espaces avec + - * / % et parenthèses.");
                 if tags[0].eq_ignore_ascii_case("csv") {
-                    probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers du CSV par leurs coordonnées de tableur (ligne 1 = en-tête), par exemple @{B2}, @{B2+B3} ou @{B2*5}.");
+                    probe.prompt.push_str(" Dans tous les autres blocs, désigne les valeurs du CSV par leurs coordonnées de tableur (ligne 1 = en-tête), par exemple @{B2}, @{B2+B3} ou @{B2*5}. Ne refais pas ces calculs.");
+                    if tags.iter().any(|tag| tag.eq_ignore_ascii_case("svg")) {
+                        probe.prompt.push_str(ROW_GUIDE);
+                    }
                 } else {
                     probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers de l’objet JSON par leur clé exacte, par exemple @{clé} ou @{clé*5}.");
                 }
@@ -325,12 +340,12 @@ impl<'a> Bundle<'a> {
         }
         let data = self.prepared(draft, privacy)?;
         let assembled = self.assemble(draft, data)?;
-        // A disagreement is a reason to use the existing bounded review,
-        // never grounds for substituting a value or suppressing a final reply.
+        // A disagreement can be repaired within the existing budget.
+        // Never substitute a guessed value for either claim.
         if consistency::needs_review(&blocks(&assembled)?, &self.parts) {
             return None;
         }
-        Some(assembled)
+        (!privacy.contains(&assembled)).then_some(assembled)
     }
 
     pub(crate) fn writer<'b>(
@@ -407,6 +422,14 @@ impl<'a> Bundle<'a> {
                 .eq_ignore_ascii_case("svg")
                 .then(|| super::vector::restore_canvas(spec, body))
                 .flatten();
+            if self.formulas
+                && tag.eq_ignore_ascii_case("svg")
+                && body
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("each "))
+            {
+                return None;
+            }
             if sheet.is_some()
                 && tag.eq_ignore_ascii_case("svg")
                 && super::vector::primitive_rows(body)
@@ -472,6 +495,18 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn reviewed(&self, text: &str, data: Option<Prepared<'_>>) -> Option<String> {
+        // The retry may replace the source. Bind it before validating the
+        // final views, including the path with no reusable first draft.
+        let result = self.recompose(text, data)?;
+        let parts = blocks(&result)?;
+        if (self.formulas && result.contains(super::vector::CALC)) || consistency::conflicts(&parts)
+        {
+            return None;
+        }
+        Some(result)
+    }
+
+    fn recompose(&self, text: &str, data: Option<Prepared<'_>>) -> Option<String> {
         let parts = blocks(text)?;
         if let Some(data) = data {
             if parts.len() != self.tags.len() {
@@ -486,6 +521,11 @@ impl<'a> Bundle<'a> {
         }
         if parts.len() != self.tags.len() {
             return None;
+        }
+        if self.split {
+            let source = self.tags[self.data_slot()?];
+            let (tag, body) = *parts.iter().find(|(t, _)| t.eq_ignore_ascii_case(source))?;
+            return self.assemble(text, self.source_block(tag, body)?);
         }
         for (tag, (label, body)) in self.tags.iter().zip(parts) {
             if !tag.eq_ignore_ascii_case(label) || (structured(tag) && !valid_data(tag, body)) {
@@ -577,6 +617,77 @@ mod tests {
             system_prompt: None,
             image_data_urls: None,
         }
+    }
+
+    #[test]
+    fn one_row_binding_drives_geometry_and_labels_without_retyping_values() {
+        let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Dessin.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let job = Bundle::for_request(&reply, &q, &request(&q)).unwrap();
+        let data = "```csv\nstation;vent\nDelta & Est;@{7*2}\nRive;3\n```";
+        let svg = "```svg\nsvg 240 80\neach circle @{50+i*70} 16 @{B} blue\neach text @{50+i*70} 54 middle @{A} @{B}\n```";
+        let draft = format!("{data}\n{svg}\n```md\nVent maximal de @{{B2}}.\n```");
+        let p = Privacy::default();
+        let result = job.complete(&draft, &p).unwrap();
+        let xml = finish(&q, &result).unwrap();
+        assert!(xml.contains(r#"cx="120" cy="16" r="3""#));
+        assert!(xml.contains(">Delta &amp; Est 14</text>") && xml.contains(">Rive 3</text>"));
+        assert!(!xml.contains("@{") && !xml.contains("each "));
+        for bad in [
+            draft.replace("Delta & Est", "fill=red"),
+            draft.replace("Rive", "<rect>"),
+            draft.replace("@{B} blue", "@{A} blue"),
+            draft.replace("middle @{A}", "@{A} middle"),
+            draft.replace("i*70", "i/0"),
+            draft.replace("each circle", "each each circle"),
+        ] {
+            assert!(job.complete(&bad, &p).is_none());
+        }
+    }
+
+    #[test]
+    fn contradictions_are_checked_after_replacement_and_partial_repair() {
+        let q = JOB.replace("toml", "csv");
+        let reply = super::super::Reply::prepare(&[], &q);
+        let job = Bundle::for_request(&reply, &q, &request(&q)).unwrap();
+        let data = "```csv\natelier;heures\nJade;17\nAzul;20\n```";
+        let summary = "```md\n18 heures pour Jade.\n```";
+        let p = Privacy::default();
+        let ready = || job.prepared(data, &p);
+        assert!(job.reviewed(summary, ready()).is_none());
+        let full = format!("{summary}\n{data}");
+        assert!(job.reviewed(&full, None).is_none());
+        assert!(job.reviewed(&full.replace("17", "18"), ready()).is_some());
+        assert!(job
+            .reviewed(&full.replace("heures pour", "minutes pour"), ready())
+            .is_some());
+        assert!(job
+            .reviewed(&full.replace("pour Jade", "pour Jade Sud"), ready())
+            .is_some());
+        let svg = r#"<svg width="200"><text x="12">Azul 21</text></svg>"#;
+        assert!(consistency::conflicts(&[
+            ("svg", svg),
+            ("csv", "nom;test\nAzul;19")
+        ]));
+    }
+
+    #[test]
+    fn comparison_uses_only_the_transmitted_redacted_history() {
+        let q = JOB.replace("toml", "json");
+        let mut reply = super::super::Reply::prepare(&[], &q);
+        let previous = "Code privé BLACK79 à ne reproduire nulle part. Largeur 39.";
+        let policy = Privacy::from_sources([previous]);
+        reply.history = previous.into();
+        let req = request(&policy.redact(&reply.model_input()));
+        let job = Bundle::for_masked_request(&reply, &q, &req, &policy).unwrap();
+        assert!(job.split);
+        assert!(!job.first_request(&req).prompt.contains("BLACK79"));
+        let missing = request(&req.prompt.replace("39", ""));
+        assert!(
+            !Bundle::for_masked_request(&reply, &q, &missing, &policy)
+                .unwrap()
+                .split
+        );
     }
 
     #[test]

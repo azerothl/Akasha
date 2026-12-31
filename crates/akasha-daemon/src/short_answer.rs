@@ -697,7 +697,7 @@ pub(crate) async fn run(
         // call has its own budget check. Neither call sees unmasked data.
         let safe_question = privacy.redact(question);
         let bundle = review.filter(|_| buffer && prefix.is_none())
-            .and_then(|reply| crate::inline_reply::bundle::Bundle::for_request(reply, &safe_question, &request));
+            .and_then(|reply| crate::inline_reply::bundle::Bundle::for_masked_request(reply, &safe_question, &request, &privacy));
         let bundle_request = bundle.as_ref().map(|plan| plan.first_request(&request));
         model_turns = 1;
         let Some(mut response) = generate(

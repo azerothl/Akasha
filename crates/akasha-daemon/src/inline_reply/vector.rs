@@ -100,6 +100,17 @@ pub(super) fn formula_slots(body: &str) -> Option<()> {
     Some(())
 }
 
+// A string from another block can be placed in a caption only after
+// coordinates, anchor and optional paint. Never interpret it as syntax.
+pub(super) fn caption_slot(prefix: &str) -> bool {
+    let mut row = prefix.trim_start_matches([' ', '\t']);
+    field(&mut row) == Some("text")
+        && value(&mut row, "x").is_some()
+        && value(&mut row, "y").is_some()
+        && text_style(&mut row).is_some()
+        && !row.ends_with("fill=")
+}
+
 // Keep the remainder intact for text, including repeated spaces and units.
 fn field<'a>(row: &mut &'a str) -> Option<&'a str> {
     let (value, rest) = row.split_at(row.find([' ', '\t']).unwrap_or(row.len()));

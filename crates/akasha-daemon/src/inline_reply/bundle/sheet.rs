@@ -9,6 +9,8 @@ use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 pub(super) struct Sheet {
     cells: BTreeMap<String, i64>,
     reserved: Vec<String>,
+    rows: Vec<csv::StringRecord>,
+    captions: BTreeMap<String, String>,
 }
 
 impl Sheet {
@@ -39,7 +41,8 @@ impl Sheet {
                 }
             }
         } else if let Some((_, rows)) = consistency::table(body) {
-            for (index, row) in rows.iter().enumerate() {
+            sheet.rows = rows;
+            for (index, row) in sheet.rows.iter().enumerate() {
                 for (col, cell) in ('A'..='Z').zip(row.iter()) {
                     // In particular, do not interpret zero-padded codes.
                     if let Ok(number) = cell.trim().parse::<i64>() {
@@ -51,6 +54,53 @@ impl Sheet {
             }
         }
         Some(sheet)
+    }
+
+    // Expand a closed set of primitives, never XML, instructions, or new
+    // columns. Every instance binds to the same immutable CSV snapshot.
+    fn repeat_rows(&self, body: &str) -> Option<String> {
+        if self.rows.is_empty() || self.rows.len() > 128 || body.len() > 16384 {
+            return None;
+        }
+        let mut out = String::new();
+        for line in body.split_inclusive('\n') {
+            let Some(template) = line.trim_start().strip_prefix("each ") else {
+                // A fixed element can still contain absolute cell references.
+                out.push_str(&self.project_slots("svg", line)?);
+                if out.len() > 16384 {
+                    return None;
+                }
+                continue;
+            };
+            if !vector::primitive_rows(template) || !template.contains(vector::CALC) {
+                return None;
+            }
+            for (index, row) in self.rows.iter().enumerate() {
+                let mut local = Self::default();
+                local.cells.insert("i".into(), index as i64);
+                for (col, value) in ('A'..='Z').zip(row) {
+                    if let Some(n) = self.cells.get(&format!("{col}{}", index + 2)) {
+                        local.cells.insert(col.to_string(), *n);
+                    } else if !value.is_empty()
+                        && value.len() <= 96
+                        && value.chars().any(char::is_alphabetic)
+                        && value.chars().all(|c| {
+                            c.is_alphanumeric()
+                                || matches!(c, ' ' | '-' | '_' | '’' | '\'' | '.' | '&')
+                        })
+                    {
+                        local.captions.insert(col.to_string(), value.to_owned());
+                    }
+                }
+                let row = local.project_slots("svg", template)?;
+                out.push_str(row.trim_end());
+                out.push('\n');
+                if out.len() > 16384 {
+                    return None;
+                }
+            }
+        }
+        Some(out)
     }
 
     // A JSON key such as "a-b" may look like subtraction, including
@@ -73,6 +123,17 @@ impl Sheet {
     // No implicit coercion, arbitrary string interpolation or recursive
     // expansion. Any invalid reference discards the entire projection.
     pub(super) fn project<'a>(&self, tag: &str, body: &'a str) -> Option<Cow<'a, str>> {
+        if tag.eq_ignore_ascii_case("svg")
+            && body
+                .lines()
+                .any(|line| line.trim_start().starts_with("each "))
+        {
+            return self.repeat_rows(body).map(Cow::Owned);
+        }
+        self.project_slots(tag, body)
+    }
+
+    fn project_slots<'a>(&self, tag: &str, body: &'a str) -> Option<Cow<'a, str>> {
         if !body.contains(vector::CALC) {
             return Some(Cow::Borrowed(body));
         }
@@ -145,7 +206,14 @@ impl Sheet {
             if self.ambiguous(expr) {
                 return None;
             }
-            write!(out, "{}", formula::bound_integer(expr, &fields)?).ok()?;
+            if let Some(label) = self.captions.get(expr) {
+                if !svg || !vector::caption_slot(&out) {
+                    return None;
+                }
+                out.push_str(label);
+            } else {
+                write!(out, "{}", formula::bound_integer(expr, &fields)?).ok()?;
+            }
             rest = tail;
         }
         if rest.contains(vector::CALC) {
