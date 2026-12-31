@@ -103,17 +103,108 @@ impl WakeupStore {
         Ok(())
     }
 
-    /// A reminder notification is persisted in the same transaction as firing.
-    /// Retrying after a restart cannot inject an agent task or duplicate it.
-    pub fn fire_notification(&mut self,id:Uuid,now:DateTime<Utc>)->anyhow::Result<bool>{
+    /// Persist the notification and claim the reminder in one transaction.
+    pub fn fire_notification(&mut self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        self.fire_due(id, now, None)
+    }
+
+    /// The caller reserves queue capacity before attempting to claim an agent wakeup.
+    pub fn fire_agent_notification(
+        &mut self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        task: Uuid,
+    ) -> anyhow::Result<bool> {
+        self.fire_due(id, now, Some(task))
+    }
+
+    fn fire_due(
+        &mut self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        task: Option<Uuid>,
+    ) -> anyhow::Result<bool> {
         use rusqlite::OptionalExtension;
-        let tx=self.conn.transaction()?;
-        let due:Option<(String,String)>=tx.query_row("SELECT message,fire_at FROM wakeups WHERE id=?1 AND status='pending' AND fire_at<=?2",params![id.to_string(),now.to_rfc3339()],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-        let Some((message,planned))=due else{return Ok(false);};
-        let date:DateTime<Utc>=planned.parse()?;let late=now-date>chrono::Duration::minutes(1);
-        tx.execute("INSERT INTO notifications(id,type,title,body,read,task_id,created_at) VALUES(?1,?2,?3,?4,0,NULL,?5)",params![id.to_string(),if late{"consumer_reminder_late"}else{"consumer_reminder"},if late{"Rappel manqué"}else{"Rappel"},message,now.to_rfc3339()])?;
-        tx.execute("UPDATE wakeups SET status=?2 WHERE id=?1 AND status='pending'",params![id.to_string(),if late{"fired_late"}else{"fired"}])?;
-        tx.commit()?;Ok(true)
+        // Reserve the writer before reading. A deferred WAL read transaction
+        // cannot upgrade if another writer commits a schedule in the meantime.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = id.to_string();
+        let due: Option<(String, String)> = tx
+            .query_row(
+                "SELECT message,fire_at FROM wakeups WHERE id=?1 AND status='pending'",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((message, planned)) = due else {
+            return Ok(false);
+        };
+        let date: DateTime<Utc> = planned.parse()?;
+        if date > now {
+            return Ok(false);
+        }
+        let (kind, title, status) = if task.is_some() {
+            ("agent_wakeup", "Rappel agent", "fired")
+        } else if now - date > chrono::Duration::minutes(1) {
+            ("consumer_reminder_late", "Rappel manqué", "fired_late")
+        } else {
+            ("consumer_reminder", "Rappel", "fired")
+        };
+        let inserted = tx.execute(
+            "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
+             VALUES(?1,?2,?3,?4,0,?5,?6)",
+            params![
+                key,
+                kind,
+                title,
+                message,
+                task.map(|t| t.to_string()),
+                now.to_rfc3339()
+            ],
+        )?;
+        anyhow::ensure!(inserted == 1, "wakeup notification not inserted");
+        let updated = tx.execute(
+            "UPDATE wakeups SET status=?2 WHERE id=?1 AND status='pending'",
+            params![key, status],
+        )?;
+        anyhow::ensure!(updated == 1, "wakeup no longer pending");
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Wakeup> {
+        Ok(Wakeup {
+            id: Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+            session_id: row.get(1)?,
+            fire_at: row.get::<_, String>(2)?.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+            message: row.get(3)?,
+            status: row.get(4)?,
+            created_by_task_id: row
+                .get::<_, Option<String>>(5)?
+                .and_then(|s| Uuid::parse_str(&s).ok()),
+            rrule: row.get(6)?,
+            created_at: row.get::<_, String>(7)?.parse().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
+        })
     }
 
     pub fn list_pending_before(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<Wakeup>> {
@@ -121,26 +212,18 @@ impl WakeupStore {
             "SELECT id, session_id, fire_at, message, status, created_by_task_id, rrule, created_at
              FROM wakeups WHERE status = 'pending' AND fire_at <= ?1 ORDER BY fire_at",
         )?;
-        let rows = stmt.query_map(params![before.to_rfc3339()], |row| {
-            Ok(Wakeup {
-                id: Uuid::parse_str(&row.get::<_, String>(0)?)
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?,
-                session_id: row.get(1)?,
-                fire_at: row.get::<_, String>(2)?
-                    .parse()
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?,
-                message: row.get(3)?,
-                status: row.get(4)?,
-                created_by_task_id: row
-                    .get::<_, Option<String>>(5)?
-                    .and_then(|s| Uuid::parse_str(&s).ok()),
-                rrule: row.get(6)?,
-                created_at: row.get::<_, String>(7)?
-                    .parse()
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut rows = stmt.query(params![before.to_rfc3339()])?;
+        let mut due = Vec::new();
+        // Keep SQLite read errors visible, but don't let a malformed record
+        // prevent the remaining reminders from firing.
+        while let Some(row) = rows.next()? {
+            match Self::decode(row) {
+                Ok(w) if w.fire_at <= before => due.push(w),
+                Ok(_) => {}
+                Err(_) => tracing::warn!("Skipping invalid wakeup record"),
+            }
+        }
+        Ok(due)
     }
 
     pub fn list_all(&self) -> anyhow::Result<Vec<Wakeup>> {
@@ -148,31 +231,13 @@ impl WakeupStore {
             "SELECT id, session_id, fire_at, message, status, created_by_task_id, rrule, created_at
              FROM wakeups ORDER BY fire_at",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Wakeup {
-                id: Uuid::parse_str(&row.get::<_, String>(0)?)
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e)))?,
-                session_id: row.get(1)?,
-                fire_at: row.get::<_, String>(2)?
-                    .parse()
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?,
-                message: row.get(3)?,
-                status: row.get(4)?,
-                created_by_task_id: row
-                    .get::<_, Option<String>>(5)?
-                    .and_then(|s| Uuid::parse_str(&s).ok()),
-                rrule: row.get(6)?,
-                created_at: row.get::<_, String>(7)?
-                    .parse()
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(e)))?,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::decode)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn mark_fired(&self, id: &Uuid) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE wakeups SET status = 'fired' WHERE id = ?1",
+            "UPDATE wakeups SET status = 'fired' WHERE id = ?1 AND status = 'pending'",
             params![id.to_string()],
         )?;
         Ok(())
@@ -184,6 +249,71 @@ impl WakeupStore {
             params![id.to_string()],
         )?;
         Ok(n > 0)
+    }
+}
+
+#[cfg(test)]
+mod wakeup_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn concurrent_wakeup_claims_and_cancellation_survive_restart() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wakeups.db");
+        let mut store = WakeupStore::open(&path)?;
+        store.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        let reminder = Wakeup {
+            id,
+            session_id: "one".into(),
+            fire_at: now,
+            message: "message".into(),
+            status: "pending".into(),
+            created_by_task_id: None,
+            rrule: None,
+            created_at: now,
+        };
+        store.insert(&reminder)?;
+        assert!(!store.fire_notification(id, now - chrono::Duration::nanoseconds(1))?);
+        let workers = (0..4)
+            .map(|_| WakeupStore::open(&path))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let ready = Arc::new(Barrier::new(workers.len()));
+        let handles = workers
+            .into_iter()
+            .map(|mut worker| {
+                let ready = ready.clone();
+                std::thread::spawn(move || {
+                    ready.wait();
+                    worker.fire_notification(id, now)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut claimed = 0;
+        for handle in handles {
+            if handle.join().unwrap()? {
+                claimed += 1;
+            }
+        }
+        assert_eq!(claimed, 1);
+        drop(store);
+        let mut reopened = WakeupStore::open(&path)?;
+        assert!(!reopened.fire_notification(id, now)?);
+        assert_eq!(reopened.list_all()?[0].status, "fired");
+        let cancelled = Uuid::new_v4();
+        reopened.insert(&Wakeup {
+            id: cancelled,
+            ..reminder
+        })?;
+        assert_eq!(reopened.list_pending_before(now)?[0].id, cancelled);
+        assert!(WakeupStore::open(&path)?.delete(&cancelled)?);
+        assert!(!reopened.fire_notification(cancelled, now)?);
+        let records = NotificationStore::open(&path)?.list(false, 10)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, id);
+        Ok(())
     }
 }
 
