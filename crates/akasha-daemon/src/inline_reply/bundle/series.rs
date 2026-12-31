@@ -38,11 +38,35 @@ struct Layout<'a> {
     label: &'a str,
     value: &'a str,
     scale: u32,
-    start: u32,
-    step: u32,
+    placement: Placement,
     size: u32,
     origin: u32,
     color: &'a str,
+}
+
+enum Placement {
+    Regular { start: u32, step: u32 },
+    Explicit(Vec<u32>),
+}
+
+impl Placement {
+    fn positions(&self, n: usize, separation: u32) -> Option<Vec<u32>> {
+        let coords = match self {
+            Self::Regular { start, step } => {
+                (0..n as u32).map(|i| start + step * i).collect::<Vec<_>>()
+            }
+            Self::Explicit(values) => {
+                if values.len() != n {
+                    return None;
+                }
+                values.clone()
+            }
+        };
+        coords
+            .windows(2)
+            .all(|pair| pair[1] >= pair[0] + separation)
+            .then_some(coords)
+    }
 }
 
 fn number(s: &str) -> Option<u32> {
@@ -75,14 +99,21 @@ impl<'a> Layout<'a> {
             }
         }
         let scale = number(fields.remove("scale")?)?;
-        let start = number(fields.remove("start")?)?;
-        let step = number(fields.remove("step")?)?;
         let size = number(fields.remove("size")?)?;
+        let placement = if let Some(value) = fields.remove("positions") {
+            Placement::Explicit(value.split(',').map(number).collect::<Option<Vec<_>>>()?)
+        } else {
+            let start = number(fields.remove("start")?)?;
+            let step = number(fields.remove("step")?)?;
+            if step < size {
+                return None;
+            }
+            Placement::Regular { start, step }
+        };
         let origin = number(fields.remove("origin").unwrap_or("8"))?;
         let color = vector::paint(fields.remove("color").unwrap_or("#285888"))?;
         if !fields.is_empty()
             || size == 0
-            || step < size
             || scale == 0
             || color.eq_ignore_ascii_case("none")
             || color.eq_ignore_ascii_case("transparent")
@@ -95,8 +126,7 @@ impl<'a> Layout<'a> {
             label,
             value,
             scale,
-            start,
-            step,
+            placement,
             size,
             origin,
             color,
@@ -173,7 +203,13 @@ pub(super) fn render(tag: &str, data: &str, body: &str) -> Option<String> {
     let color = series.color;
     let origin = series.origin;
     let mut previous_right = 0.;
-    for (i, (label, value)) in rows.into_iter().enumerate() {
+    let separation = if series.horizontal {
+        size.max(18)
+    } else {
+        size
+    };
+    let positions = series.placement.positions(rows.len(), separation)?;
+    for (pos, (label, value)) in positions.into_iter().zip(rows) {
         let label = label.trim();
         if label.is_empty()
             || label.len() > 96
@@ -186,7 +222,6 @@ pub(super) fn render(tag: &str, data: &str, body: &str) -> Option<String> {
         }
         let caption = format!("{label} {value}");
         let span = vector::label_width(&caption).ceil() + 4.;
-        let pos = series.start + (i as u32) * series.step;
         let length = value.checked_mul(series.scale)?;
         let end = origin.checked_add(length)?;
         if end > along || pos + size > across {
@@ -213,7 +248,7 @@ pub(super) fn render(tag: &str, data: &str, body: &str) -> Option<String> {
         // parsed as a style attribute. Do not truncate or rescale data.
         let (x, y, anchor) = if series.horizontal {
             let x = f64::from(end) + radius + 6.;
-            if x + span > f64::from(w) || (i > 0 && series.step < 18) {
+            if x + span > f64::from(w) {
                 return None;
             }
             (x, mid + 5., "start")

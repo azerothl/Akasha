@@ -724,11 +724,17 @@ pub(crate) async fn run(
             response = response
                 .map(|raw| crate::inline_reply::review::public_field(question, &raw).unwrap_or_default());
         }
+        if let Some(job) = bundle.as_ref() {
+            response = response.map(|raw| job.decode(raw));
+        }
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
         let assembled = response.as_ref().ok().and_then(|draft| {
             bundle.as_ref()?.complete(draft, &privacy)
         });
+        if bundle.is_some() {
+            tracing::debug!(accepted = assembled.is_some(), "First document assembly");
+        }
         let candidate = response.as_ref().ok().filter(|answer| {
             assembled.is_none() && match bundle.as_ref() {
                 Some(job) => job.can_retry(answer),
@@ -777,7 +783,9 @@ pub(crate) async fn run(
                 };
                 response = match bundle.as_ref() {
                     Some(job) => checked.and_then(|text| {
-                        job.reviewed(&text, prepared).ok_or_else(||
+                        let result = job.reviewed(&job.decode(text), prepared);
+                        tracing::debug!(accepted = result.is_some(), "Document repair");
+                        result.ok_or_else(||
                             "Les blocs générés sont incomplets ou incompatibles.".to_owned())
                     }),
                     _ => checked,
