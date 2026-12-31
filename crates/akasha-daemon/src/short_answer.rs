@@ -711,9 +711,12 @@ pub(crate) async fn run(
             bundle.as_ref()?.complete(draft, &privacy)
         });
         let candidate = response.as_ref().ok().filter(|answer| {
-            assembled.is_none() && (bundle.is_some() || review.is_some_and(|reply| {
-                !privacy.contains(answer) && reply.needs_review(question, answer)
-            }))
+            assembled.is_none() && match bundle.as_ref() {
+                Some(job) => job.can_retry(answer),
+                None => review.is_some_and(|reply| {
+                    !privacy.contains(answer) && reply.needs_review(question, answer)
+                }),
+            }
         });
         if let Some(text) = assembled {
             response = Ok(text);
@@ -753,9 +756,9 @@ pub(crate) async fn run(
                 else {
                     return;
                 };
-                response = match (bundle.as_ref(), prepared) {
-                    (Some(job), Some(data)) => checked.and_then(|text| {
-                        job.assemble(&text, data).ok_or_else(||
+                response = match bundle.as_ref() {
+                    Some(job) => checked.and_then(|text| {
+                        job.reviewed(&text, prepared).ok_or_else(||
                             "Les blocs générés sont incomplets ou incompatibles.".to_owned())
                     }),
                     _ => checked,
