@@ -230,6 +230,7 @@ fn studio_turn_preference(
 }
 
 pub struct LLMRouter {
+    ollama_status_client: std::sync::OnceLock<reqwest::Client>,
     free_catalog: crate::free_models::FreeCatalog,
     config: Arc<RwLock<RoutingConfig>>,
     fallback: FallbackEngine,
@@ -264,6 +265,7 @@ impl LLMRouter {
         };
         Self {
             config: Arc::new(RwLock::new(config)),
+            ollama_status_client: Default::default(),
             free_catalog: Default::default(),
             fallback,
             metrics,
@@ -461,7 +463,18 @@ impl LLMRouter {
             return false;
         }
         let probe = async {
-            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
+            // Keep the loopback transport hot, but fetch fresh residency status
+            // on every turn. A model can be evicted between two requests.
+            let client = match self.ollama_status_client.get() {
+                Some(client) => client,
+                None => {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build().ok()?;
+                    self.ollama_status_client.get_or_init(|| client)
+                }
+            };
             let mut response = client.get(format!("{}/api/ps", endpoint.trim_end_matches('/')))
                 .send().await.ok()?.error_for_status().ok()?;
             let mut bytes = Vec::new();
@@ -1738,6 +1751,37 @@ fn ollama_model_missing(entries: &[serde_json::Value], model: &str) -> bool {
 mod ollama_startup_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn reused_status_transport_still_detects_eviction() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = LLMRouter::new(serde_json::from_value(json!({
+            "providers": {"ollama": {"base_url":base}}
+        })).unwrap());
+        let server = tokio::spawn(async move {
+            for body in [r#"{"models":[{"name":"demo:latest"}]}"#, r#"{"models":[]}"#] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /api/ps "));
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(!router.ollama_model_is_cold("ollama", "demo").await);
+        assert!(router.ollama_model_is_cold("ollama", "demo").await);
+        server.await.unwrap();
+    }
 
     #[test]
     fn startup_probe_distinguishes_the_requested_model_from_other_loaded_models() {

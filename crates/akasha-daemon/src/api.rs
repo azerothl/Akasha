@@ -803,6 +803,7 @@ pub struct LastTurnUsage {
 /// Per-task and per-session LLM usage (tokens, cost USD) for GET /api/tasks/:id and cost visibility.
 #[derive(Default)]
 pub struct TaskUsageStore {
+    pub(crate) direct_replies: crate::reply_signal::Replies,
     by_task: RwLock<std::collections::HashMap<Uuid, (u64, f64)>>,
     by_session: RwLock<std::collections::HashMap<String, (u64, f64)>>,
     by_task_last_turn: RwLock<std::collections::HashMap<Uuid, LastTurnUsage>>,

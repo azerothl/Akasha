@@ -381,6 +381,7 @@ fn local_answer(message: &str) -> Option<(String, bool)> {
     ))
 }
 
+#[cfg(test)]
 pub(crate) fn selected(store_path: &Path, task_id: Uuid) -> bool {
     TaskStore::open(store_path)
         .and_then(|store| store.has_event(task_id, ROUTE_EVENT))
@@ -408,6 +409,129 @@ fn stream_delta(bus: &EventBus, path: &Path, task_id: Uuid, delta: &str, text: &
     );
 }
 
+/// Reuse the same routing, cancellation and accounting for each inference.
+/// None indicates a cancelled task. No draft bytes reach the event bus.
+#[allow(clippy::too_many_arguments)]
+async fn generate(
+    bus: &EventBus,
+    router: &LLMRouter,
+    path: &Path,
+    task_id: Uuid,
+    session_id: &str,
+    usage_store: Option<&crate::api::TaskUsageStore>,
+    plan: &crate::usage_routing::Plan,
+    request: &CompletionRequest,
+    prefix: Option<&str>,
+    buffer: bool,
+    draft: bool,
+    round: u32,
+) -> Option<Result<String, String>> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let rx = Mutex::new(rx);
+    let mut text = String::new();
+    let mut visible_bytes = 0;
+    let call_started = std::time::Instant::now();
+    let mut first_visible_text_ms = None;
+    let mut drain = || {
+        for chunk in rx.lock().expect("stream receiver").try_iter() {
+            text.push_str(&chunk);
+        }
+        // Inline replies are checked before display. Do not stream a draft
+        // that can disagree with the final table or disclose internal fields.
+        if buffer {
+            return;
+        }
+        let visible = crate::chat_contract::visible_stream_prefix(&text);
+        let formatted = crate::memory::continuity::stream_prefix(prefix, visible);
+        let visible = formatted.as_ref();
+        if let Some(delta) = visible.get(visible_bytes..) {
+            if !delta.trim().is_empty() && first_visible_text_ms.is_none() {
+                first_visible_text_ms = Some(call_started.elapsed().as_millis() as u64);
+            }
+            stream_delta(bus, path, task_id, delta, visible);
+        }
+        visible_bytes = visible.len();
+    };
+
+    if let Ok(store) = TaskStore::open(path) {
+        let _ = store.insert_event(
+            task_id,
+            "llm_call_started",
+            Some(
+                &json!({"route":"short_answer","round":round,"usage":plan.usage,
+                "manual":plan.manual,"model":plan.preference.as_ref().map(|r|&r.model)}),
+            ),
+            &Utc::now().to_rfc3339(),
+        );
+    }
+    let route = plan
+        .target()
+        .or_else(|| router.primary_route_for_task_type("conversation"));
+    let startup =
+        crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await;
+    let completion = tokio::time::timeout(
+        Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup),
+        router.complete_stream_for_usage(request, tx, startup, None, plan.preference.as_ref()),
+    );
+    tokio::pin!(completion);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let response = loop {
+        tokio::select! {
+            result = &mut completion => {
+                // A completed call is billable even if the answer is unusable
+                // or cancellation arrived while the provider was finishing.
+                if let (Some(store), Ok(Ok((reply, _)))) = (usage_store, &result) {
+                    store.record_completion(task_id, session_id, reply).await;
+                }
+                if !crate::document_import::active(path, task_id) { return None; }
+                drain();
+                break result;
+            }
+            _ = tick.tick() => {
+                if !crate::document_import::active(path, task_id) { return None; }
+                drain();
+            }
+        }
+    };
+    if let Ok(store) = TaskStore::open(path) {
+        let finished = response
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().ok())
+            .map(|r| &r.0);
+        let performance = finished.map(akasha_llm::CompletionResponse::performance);
+        let usage = finished.and_then(|r| r.usage.as_ref());
+        let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({
+            "route": "short_answer", "round":round, "success": performance.is_some(),
+            "model_used": finished.map(|r|&r.model_used), "provider_used":finished.map(|r|&r.provider_used),
+            "prompt_tokens": usage.map(|u| u.prompt_tokens),
+            "completion_tokens": usage.map(|u| u.completion_tokens),
+            "cost_usd": finished.and_then(|r| r.cost_usd),
+            "latency_ms": finished.and_then(|r| r.total_duration_ns).map(|t| t / 1_000_000),
+            "wall_ms": call_started.elapsed().as_millis() as u64,
+            "first_visible_text_ms": first_visible_text_ms, "performance": performance,
+        })), &Utc::now().to_rfc3339());
+    }
+    Some(match response {
+        // Truncated drafts are not answers. Use an absent candidate so the
+        // final pass can still run on the original, already-redacted request.
+        Ok(Ok((response, _))) if draft && response.done_reason.as_deref() == Some("length") => {
+            Ok(String::new())
+        }
+        Ok(Err(error)) if draft && crate::inline_reply::review::incomplete_text(request, &error) => {
+            Ok(String::new())
+        }
+        Ok(Ok((response, _))) => {
+            let text = crate::api_tool_parser::strip_redacted_reasoning_blocks(&response.text);
+            Ok(text.trim().to_owned())
+        }
+        Ok(Err(error)) => {
+            Err(crate::api_llm_loop::chat_context::provider_message(&error).to_owned())
+        }
+        Err(_) => Err("Le délai de réponse du modèle est dépassé.".to_owned()),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     bus: &EventBus,
@@ -418,6 +542,7 @@ pub(crate) async fn run(
     session_id: &str,
     memory: Option<&ShortTermStore>,
     usage_store: Option<&crate::api::TaskUsageStore>,
+    inline_contract: bool,
 ) {
     if !crate::document_import::active(path, task_id) {
         return;
@@ -435,34 +560,64 @@ pub(crate) async fn run(
         Some(memory) => memory.get_turns(session_id).await,
         None => Vec::new(),
     };
+    let privacy = crate::inline_reply::privacy::Privacy::from_sources(
+        crate::inline_reply::history(&turns, question)
+            .into_iter()
+            .chain([question]),
+    );
     let prefix = crate::memory::continuity::prefix(&turns, question);
     let verified = local.as_ref().is_some_and(|(_, verified)| *verified);
     let mut model_turns = 0;
     // Local answers consume no model budget. Check before even probing a route.
-    let budget_error = match (local.is_none(), usage_store) {
+    let mut budget_error = match (local.is_none(), usage_store) {
         (true, Some(store)) => store.session_budget_error(session_id).await,
         _ => None,
     };
     let result = if let Some((answer, _)) = local {
         let answer = match &prefix {
-            Some(tag) if verified => format!("{tag} {answer}"),
+            Some(tag) if verified => crate::memory::continuity::render_prefix(Some(tag), &answer),
             _ => answer,
         };
-        stream_delta(bus, path, task_id, &answer, &answer);
-        Ok(answer)
+        let safe = privacy.redact(&answer);
+        stream_delta(bus, path, task_id, &safe, &safe);
+        Ok(safe)
     } else if let Some(reason) = budget_error {
         Err(reason.to_owned())
     } else {
-        let plan = crate::usage_routing::plan(router,data,"quick","conversation").await;
-        let history = crate::memory::continuity::context(&turns, message, 16, 4000);
+        let usage = if inline_contract {
+            crate::usage_routing::classify("conversation", "conversation", question, false, false)
+        } else {
+            "quick"
+        };
+        let plan = crate::usage_routing::plan(router, data, usage, "conversation").await;
+        let inline = inline_contract.then(|| crate::inline_reply::Reply::prepare(&turns, question));
+        let profile = inline_contract.then(|| crate::agent_profile::AgentProfile::load(data));
+        let (history, instruction) = match &inline {
+            Some(reply) => (
+                String::new(),
+                crate::inline_reply::grounded_prompt(&reply.prompt, &reply.history),
+            ),
+            None => (
+                crate::memory::continuity::context(&turns, message, 16, 4000),
+                original.to_owned(),
+            ),
+        };
         let request = CompletionRequest {
             require_tool: false,
-            conversation: (!history.is_empty()).then(|| vec![ConversationMessage::context_data(history)]),
+            conversation: (!history.is_empty())
+                .then(|| vec![ConversationMessage::context_data(history)]),
             tools: None,
-            prompt: format!("{}{}{original}", crate::memory::continuity::guidance(prefix.as_deref()),
-                crate::memory::continuity::preferences(&turns, question)),
-            max_tokens: Some(256),
-            temperature: None,
+            prompt: format!(
+                "{}{}{instruction}",
+                crate::memory::continuity::guidance(prefix.as_deref()),
+                crate::memory::continuity::preferences(&turns, question)
+            ),
+            max_tokens: Some(inline.as_ref().map_or(256, |p| p.limit)),
+            temperature: profile
+                .as_ref()
+                .and_then(|p| p.temperature)
+                .filter(|t| (0.0..=2.0).contains(t))
+                .map(|t| t as f32),
             top_p: None,
             top_k: None,
             frequency_penalty: None,
@@ -472,103 +627,119 @@ pub(crate) async fn run(
             num_gpu: None,
             thinking_level: Some("off".into()),
             preferred_task_type: Some("conversation".into()),
-            system_prompt: Some(concat!(
+            system_prompt: Some(if let Some(p) = &profile {
+                format!("{}\nRéponds dans la langue et au format demandés. Aucun outil, fichier ou action externe.{}",p.format_for_prompt(),crate::inline_reply::CHECK)
+            } else {
+                concat!(
                 "Answer the request directly in the user's language. For a simple fact, give only ",
                 "the requested fact. Keep explanations brief, omit speculation and unrelated details. ",
                 "Follow any specific language or format requested by the user."
-            ).into()),
+            ).into()
+            }),
             image_data_urls: None,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let rx = Mutex::new(rx);
-        let mut text = String::new();
-        let mut visible_bytes = 0;
-        let call_started = std::time::Instant::now();
-        let mut first_visible_text_ms = None;
-        let mut drain = || {
-            for chunk in rx.lock().expect("stream receiver").try_iter() {
-                text.push_str(&chunk);
+        // A review is an extra generation. Keep it on a local route with no
+        // remote fallback. A selected remote model must not incur extra calls.
+        let local_route = plan
+            .target()
+            .or_else(|| router.primary_route_for_task_type("conversation"))
+            .is_some_and(|(provider, model)| {
+                provider == "ollama" && !model.ends_with(":cloud") && !model.ends_with("-cloud")
+            })
+            && !router.free_mode_enabled()
+            && (!router.fallback_enabled()
+                || router
+                    .routes_by_category()
+                    .get("conversation")
+                    .is_some_and(|routes| routes.fallback.is_empty()));
+        let mut request = request;
+        if privacy.active() {
+            request.prompt = privacy.redact(&request.prompt);
+            if let Some(system) = request.system_prompt.as_mut() {
+                *system = privacy.redact(system);
             }
-            let visible = crate::chat_contract::visible_stream_prefix(&text);
-            if let Some(delta) = visible.get(visible_bytes..) {
-                if !delta.trim().is_empty() && first_visible_text_ms.is_none() {
-                    first_visible_text_ms = Some(call_started.elapsed().as_millis() as u64);
-                }
-                stream_delta(bus, path, task_id, delta, visible);
+            for item in request.conversation.iter_mut().flatten() {
+                item.content = privacy.redact(&item.content);
             }
-            visible_bytes = visible.len();
-        };
-        model_turns = 1;
-        if let Ok(store) = TaskStore::open(path) {
-            let _ = store.insert_event(
-                task_id,
-                "llm_call_started",
-                Some(&json!({"route":"short_answer","round":1,"usage":plan.usage,
-                    "manual":plan.manual,"model":plan.preference.as_ref().map(|r|&r.model)})),
-                &Utc::now().to_rfc3339(),
-            );
         }
-        let route = plan.target().or_else(||router.primary_route_for_task_type("conversation"));
-        let startup = crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await;
-        let completion = tokio::time::timeout(
-            Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup),
-            router.complete_stream_for_usage(&request, tx, startup, None, plan.preference.as_ref()),
-        );
-        tokio::pin!(completion);
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        let response = loop {
-            tokio::select! {
-                result = &mut completion => {
-                    // A completed call is billable even if the answer is unusable
-                    // or cancellation arrived while the provider was finishing.
-                    if let (Some(store), Ok(Ok((reply, _)))) = (usage_store, &result) {
-                        store.record_completion(task_id, session_id, reply).await;
-                    }
-                    if !crate::document_import::active(path, task_id) { return; }
-                    drain();
-                    break result;
-                }
-                _ = tick.tick() => {
-                    if !crate::document_import::active(path, task_id) { return; }
-                    drain();
-                }
-            }
+        let buffer = inline_contract || privacy.active();
+        let review = inline
+            .as_ref()
+            .filter(|reply| local_route && reply.needs_review(question));
+        let first = review.map(|reply| reply.draft(&request));
+        model_turns = 1;
+        let Some(mut response) = generate(
+            bus,
+            router,
+            path,
+            task_id,
+            session_id,
+            usage_store,
+            &plan,
+            first.as_ref().unwrap_or(&request),
+            prefix.as_deref(),
+            buffer,
+            first.is_some(),
+            model_turns,
+        )
+        .await
+        else {
+            return;
         };
-        if let Ok(store) = TaskStore::open(path) {
-            let finished = response.as_ref().ok().and_then(|result| result.as_ref().ok()).map(|r|&r.0);
-            let performance = finished.map(akasha_llm::CompletionResponse::performance);
-            let usage = finished.and_then(|r| r.usage.as_ref());
-            let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({
-                "route": "short_answer", "round": 1, "success": performance.is_some(),
-                "model_used": finished.map(|r|&r.model_used), "provider_used":finished.map(|r|&r.provider_used),
-                "prompt_tokens": usage.map(|u| u.prompt_tokens),
-                "completion_tokens": usage.map(|u| u.completion_tokens),
-                "cost_usd": finished.and_then(|r| r.cost_usd),
-                "latency_ms": finished.and_then(|r| r.total_duration_ns).map(|t| t / 1_000_000),
-                "wall_ms": call_started.elapsed().as_millis() as u64,
-                "first_visible_text_ms": first_visible_text_ms, "performance": performance,
-            })), &Utc::now().to_rfc3339());
+        if let (Some(_), Ok(draft)) = (review, &response) {
+            let budget = match usage_store {
+                Some(store) => store.session_budget_error(session_id).await,
+                None => None,
+            };
+            if let Some(reason) = budget {
+                // In particular a compact data-only draft must never be shown.
+                budget_error = Some(reason);
+                response = Err(reason.to_owned());
+            } else {
+                if !crate::document_import::active(path, task_id) {
+                    return;
+                }
+                let check = crate::inline_reply::review::check_request(&request, draft, &privacy);
+                model_turns += 1;
+                let Some(checked) = generate(
+                    bus,
+                    router,
+                    path,
+                    task_id,
+                    session_id,
+                    usage_store,
+                    &plan,
+                    &check,
+                    prefix.as_deref(),
+                    true,
+                    false,
+                    model_turns,
+                )
+                .await
+                else {
+                    return;
+                };
+                response = checked;
+            }
         }
         match response {
-            Ok(Ok((response, _))) => {
-                let answer =
-                    crate::api_tool_parser::strip_redacted_reasoning_blocks(&response.text);
-                let answer = answer.trim();
-                if answer.is_empty()
-                    || answer.contains("TOOL:")
-                    || answer.contains("TOOL_JSON:")
-                    || crate::chat_contract::unparsed_tool_request(answer)
-                {
-                    Err("Le modèle n’a pas fourni de réponse exploitable.".into())
+            Ok(answer) if crate::inline_reply::review::usable(&answer) => {
+                let rendered = inline.as_ref().map(|plan| plan.finish(question, &answer));
+                let answer = crate::memory::continuity::render_prefix(
+                    prefix.as_deref(),
+                    rendered.as_deref().unwrap_or(&answer),
+                );
+                if privacy.contains(&answer) {
+                    Err("La réponse contient une donnée réservée et a été bloquée.".to_owned())
                 } else {
-                    Ok(answer.to_string())
+                    if buffer {
+                        stream_delta(bus, path, task_id, &answer, &answer);
+                    }
+                    Ok(answer)
                 }
             }
-            Ok(Err(error)) => {
-                tracing::warn!(%task_id, %error, "Short answer generation failed");
-                Err(crate::api_llm_loop::chat_context::provider_message(&error).to_owned())
-            }
-            Err(_) => Err("Le délai de réponse du modèle est dépassé.".into()),
+            Ok(_) => Err("Le modèle n’a pas fourni de réponse exploitable.".to_owned()),
+            Err(reason) => Err(privacy.redact(&reason)),
         }
     };
     let failure_reason = if budget_error.is_some() {
@@ -598,7 +769,9 @@ pub(crate) async fn run(
     let event = match status {
         TaskStatus::Completed => {
             if let (Some(memory), Some(response)) = (memory, outcome["response"].as_str()) {
-                memory.append(session_id, "user", message.to_string()).await;
+                memory
+                    .append(session_id, "user", privacy.redact(message))
+                    .await;
                 memory
                     .append(session_id, "assistant", response.to_string())
                     .await;

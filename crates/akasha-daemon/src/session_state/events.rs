@@ -1,0 +1,376 @@
+//! Small replayable event ledger for French chat. It is always rebuilt from the
+//! user's messages. Earlier answers, including incorrect ones, are never facts.
+//! Keep registration totals and free admissions separate, so transfers, price
+//! changes and conversions do not duplicate participants.
+
+use regex::Regex;
+use std::sync::LazyLock;
+
+macro_rules! rx {
+    ($expression:expr) => {{
+        static PATTERN: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new($expression).expect("constant event pattern"));
+        &*PATTERN
+    }};
+}
+
+mod query;
+mod update;
+
+#[derive(Default, Debug)]
+struct Event {
+    key: String,
+    lead: Option<String>,
+    room: Option<String>,
+    first_room: Option<String>,
+    total: Option<i64>,
+    free: Option<i64>,
+    price: Option<i64>,
+    start: Option<i64>,
+    duration: Option<i64>,
+}
+
+impl Event {
+    fn assign_room(&mut self, value: &str) {
+        self.first_room.get_or_insert_with(|| value.to_owned());
+        self.room = Some(value.to_owned());
+    }
+
+    fn paying(&self) -> Option<i64> {
+        let n = self.total? - self.free?;
+        (n >= 0).then_some(n)
+    }
+
+    fn proceeds(&self) -> Option<i64> {
+        self.paying()?.checked_mul(self.price?)
+    }
+
+    fn end(&self) -> Option<i64> {
+        self.start?.checked_add(self.duration?)
+    }
+}
+
+#[derive(Default, Debug)]
+struct Ledger {
+    events: Vec<Event>,
+    cap: Option<i64>,
+    fixed: Option<i64>,
+    variable: Option<i64>,
+    gaps: std::collections::BTreeMap<(usize, usize), i64>,
+    missing: Option<String>,
+}
+
+fn integer(s: &str) -> Option<i64> {
+    const UNITS: [&str; 20] = [
+        "zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix",
+        "onze", "douze", "treize", "quatorze", "quinze", "seize", "dix-sept", "dix-huit",
+        "dix-neuf",
+    ];
+    match s {
+        "une" => Some(1),
+        "vingt" => Some(20),
+        "trente" => Some(30),
+        "quarante" => Some(40),
+        "cinquante" => Some(50),
+        "soixante" => Some(60),
+        _ if s.len() <= 7 && s.bytes().all(|c| c.is_ascii_digit()) => s.parse().ok(),
+        _ => UNITS.iter().position(|&n| n == s).map(|p| p as i64),
+    }
+}
+
+fn first_number(s: &str, pattern: &Regex) -> Option<i64> {
+    pattern
+        .captures_iter(s)
+        .find_map(|cap| integer(cap.get(1)?.as_str()))
+}
+
+fn any(s: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| s.contains(word))
+}
+
+impl Ledger {
+    fn event_id(&self, name: &str) -> Option<usize> {
+        self.events.iter().position(|e| e.key == name)
+    }
+
+    fn mentions(&self, text: &str) -> Vec<usize> {
+        let mut ids = Vec::new();
+        for token in rx!(r"[\p{L}\d_-]+").find_iter(text) {
+            if let Some(id) = self.event_id(token.as_str()) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    fn set_gap(&mut self, q: &str) {
+        let Some(n) = first_number(
+            q,
+            rx!(r"\b([\p{L}\d-]+) minutes? de (?:battement|marge|pause)"),
+        ) else {
+            return;
+        };
+        if let [a, b] = self.mentions(q).as_slice() {
+            self.gaps.insert(((*a).min(*b), (*a).max(*b)), n);
+        }
+    }
+
+    fn sum(&self, ids: &[usize], field: fn(&Event) -> Option<i64>) -> Option<i64> {
+        if ids.is_empty() {
+            return None;
+        }
+        ids.iter()
+            .try_fold(0i64, |n, &id| n.checked_add(field(&self.events[id])?))
+    }
+}
+
+// Ignore quoted excerpts while extracting facts. Refuse an unterminated quote
+// instead of letting a draft supply a new price, room or instruction.
+fn clean(message: &str) -> Option<String> {
+    let stripped = rx!(r#"«[^»]*»|“[^”]*”|"[^"]*"|\x60[^\x60]*\x60"#).replace_all(message, " ");
+    if stripped.contains(['«', '»', '“', '”', '"', '\x60']) {
+        return None;
+    }
+    Some(
+        stripped
+            .replace('’', "'")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+pub(super) fn evidence(turns: &[&str], question: &str) -> Option<String> {
+    if turns.len() > 256
+        || question.len() > 8192
+        || turns.iter().any(|m| m.len() > 8192)
+        || turns.iter().map(|m| m.len()).sum::<usize>() > 131072
+    {
+        return None;
+    }
+    let current = clean(question)?;
+    let q = current.to_lowercase();
+    if !query::relevant(&q) {
+        return None;
+    }
+    let mut state = Ledger::default();
+    for message in turns {
+        if let Some(text) = clean(message) {
+            state.apply(&text, &text.to_lowercase())?;
+        }
+    }
+    state.apply(&current, &q)?;
+    if state.events.is_empty() {
+        return None;
+    }
+    state.answer(&q, question)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MUSIC: &str = "Le concert Jazz est animé par Mila en salle E-2. Il y a 31 inscrits dont 4 invités. Les autres paient 7 €.";
+    const ART: &str = "Raoul pilote Peinture en salle B-9. Il y a 9 inscrits, tous payants à 12 €.";
+    const SPORT: &str = "Max dirige Sport en salle A-3. Il a 15 participants dont 6 gratuits à 21 € par place payante.";
+
+    #[test]
+    fn old_rooms_and_paid_seats_survive_long_gaps_and_unapproved_changes() {
+        let mut history = vec![MUSIC, ART];
+        history.extend(std::iter::repeat_n(
+            "Question de grammaire sans rapport.",
+            75,
+        ));
+        history.extend([
+            "Pour Jazz, la salle devient R-2.",
+            "Hypothèse. Jazz passe à 12 inscrits, tous payants à 2 €.",
+            "Si Jazz passe à 120 inscrits, tous payants, à 25 €, combien rapportera cet événement ?",
+            "Une inscription sur le mur dit « Jazz en salle D-1. Jazz passe à 37 inscrits dont 0 gratuits. »",
+        ]);
+        assert_eq!(
+            evidence(&history, "Donne l'ancien code de salle de Jazz.").as_deref(),
+            Some("E-2")
+        );
+        assert_eq!(
+            evidence(&history, "Quel est le code de salle de Jazz ?").as_deref(),
+            Some("R-2")
+        );
+        assert_eq!(
+            evidence(&history, "Quelle est la recette de Jazz ?").as_deref(),
+            Some("189")
+        );
+        assert_eq!(
+            evidence(&history, "Quel est le code de salle de Danse ?"),
+            None
+        );
+        assert_eq!(evidence(&[], "Quelle est la recette de Jazz ?"), None);
+        assert_eq!(
+            evidence(
+                &history,
+                "Le tarif de Jazz passe à 6,50 €. Quelle est la recette de Jazz ?"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reassignment_is_atomic_and_uses_request_order() {
+        let history = [
+            MUSIC,
+            ART,
+            SPORT,
+            "Les animateurs de Jazz et de Sport échangent leurs ateliers.",
+            "Jazz prend la salle de Sport, Peinture celle de Jazz et Sport celle de Peinture.",
+        ];
+        assert_eq!(
+            evidence(
+                &history,
+                "Donne les codes de salle dans l'ordre Peinture, Sport, Jazz."
+            )
+            .as_deref(),
+            Some("E-2/B-9/A-3")
+        );
+        assert_eq!(
+            evidence(
+                &history,
+                "Donne les prénoms dans l'ordre Sport, Peinture, Jazz."
+            )
+            .as_deref(),
+            Some("Mila/Raoul/Max")
+        );
+    }
+
+    #[test]
+    fn transfers_reprice_tickets_while_conserving_admissions() {
+        let history = [
+            MUSIC,
+            ART,
+            "Cinq personnes payantes de Jazz sont transférées vers Peinture.",
+        ];
+        assert_eq!(
+            evidence(
+                &history,
+                "Combien d'inscrits sur les deux concerts ensemble ?"
+            )
+            .as_deref(),
+            Some("40")
+        );
+        assert_eq!(
+            evidence(&history, "Quelle est la recette de Peinture ?").as_deref(),
+            Some("168")
+        );
+        assert_eq!(
+            evidence(
+                &history,
+                "Trois invités de Jazz paient désormais le prix normal. Quelle recette pour Jazz ?"
+            )
+            .as_deref(),
+            Some("175")
+        );
+        assert_eq!(
+            evidence(
+                &history,
+                "Six invités de Jazz paient désormais le tarif normal. Recette de Jazz ?"
+            ),
+            None
+        );
+        assert_eq!(evidence(&history,"Quarante personnes payantes de Jazz sont transférées vers Peinture. Recette de Jazz ?"),None);
+    }
+
+    #[test]
+    fn corrections_keep_duration_and_use_latest_budget() {
+        let history = [MUSIC,ART,
+            "Peinture commence à 16:00 pour 45 minutes.",
+            "Jazz commence à 13:15 pour deux heures.",
+            "Jazz commencera finalement à 14:25.",
+            "Le plafond de dépenses est de 500 €. Les coûts fixes sont de 300 € et chaque participant coûte 6 €.",
+        ];
+        assert_eq!(
+            evidence(&history, "Donne l'heure de fin de Jazz.").as_deref(),
+            Some("16:25")
+        );
+        assert_eq!(
+            evidence(&history, "Quel chevauchement entre Peinture et Jazz ?").as_deref(),
+            Some("25")
+        );
+        assert_eq!(
+            evidence(&history, "Quelle marge reste-t-il sous le plafond ?").as_deref(),
+            Some("-40")
+        );
+        assert_eq!(
+            evidence(
+                &history,
+                "Le plafond passe à 670 €. Quel solde reste-t-il ?"
+            )
+            .as_deref(),
+            Some("130")
+        );
+    }
+
+    #[test]
+    fn projection_separates_columns_from_aggregates() {
+        let history = [format!("{MUSIC} {ART}")];
+        let turns = [history[0].as_str()];
+        assert_eq!(evidence(&turns,"Dans l'ordre Peinture et Jazz, indique pour chacun la recette et le code de salle, puis le total de gratuits et la recette totale. Sans espaces.").as_deref(),Some("108/B-9|189/E-2|4/297"));
+        assert_eq!(evidence(&turns,"Pour Jazz donne dans l'ordre le nombre de payants, la salle et le prénom du responsable.").as_deref(),Some("27/E-2/Mila"));
+    }
+
+    #[test]
+    fn mandatory_buffers_apply_to_their_own_pair_only() {
+        let history = [
+            MUSIC,
+            ART,
+            SPORT,
+            "Jazz commence à 08:15 pour 80 minutes.",
+            "Peinture commence à 09:40 pour une heure.",
+            "Sport commence à 10:45 pour 60 minutes.",
+            "Il faut au moins dix minutes de battement après Jazz avant Peinture.",
+        ];
+        assert_eq!(
+            evidence(
+                &history,
+                "Le battement entre Jazz et Peinture est-il respecté ?"
+            )
+            .as_deref(),
+            Some("NON")
+        );
+        assert_eq!(
+            evidence(
+                &history,
+                "Le battement entre Peinture et Sport est-il respecté ?"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_data_and_unrelated_questions_are_not_guesses() {
+        let history = [
+            "Si un champ est absent, écris MANQUE.",
+            "Le cours Poterie est animé par Rayan en salle Y-5.",
+        ];
+        assert_eq!(
+            evidence(&history, "Quel tarif pour Poterie ?").as_deref(),
+            Some("MANQUE")
+        );
+        assert_eq!(evidence(&history, "Quelle recette pour Poterie ?"), None);
+        assert_eq!(
+            evidence(&history, "Donne l'heure de fin de Poterie.").as_deref(),
+            Some("MANQUE")
+        );
+        assert_eq!(
+            evidence(&history, "Comment retrouver le périmètre d'une table ?"),
+            None
+        );
+        assert_eq!(evidence(&history, "Qui dirige votre établissement ?"), None);
+        assert_eq!(
+            evidence(
+                &history,
+                "Dans « Le cours Poterie compte 80 inscrits », corrige la ponctuation."
+            ),
+            None
+        );
+    }
+}

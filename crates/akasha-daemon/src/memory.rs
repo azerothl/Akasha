@@ -240,6 +240,31 @@ impl ShortTermStore {
                 Vec::new()
             }
         };
+        self.persist_turns(session_id, &to_persist).await;
+    }
+
+    /// A later omission can apply to an older public statement. Scrub the
+    /// working context, including replies, without keeping a copy of the value.
+    pub(crate) async fn redact_context(&self, session_id: &str, privacy: &crate::inline_reply::privacy::Privacy) {
+        if !privacy.active() { return; }
+        self.ensure_loaded(session_id).await;
+        let snapshot = {
+            let mut sessions = self.sessions.write().await;
+            let Some(turns) = sessions.get_mut(session_id) else { return };
+            let mut changed = false;
+            for turn in turns.iter_mut() {
+                if privacy.contains(&turn.content) {
+                    turn.content = privacy.redact(&turn.content);
+                    changed = true;
+                }
+            }
+            if !changed || self.persistence_dir.is_none() { return; }
+            turns.clone()
+        };
+        self.persist_turns(session_id, &snapshot).await;
+    }
+
+    async fn persist_turns(&self, session_id: &str, to_persist: &[ConversationTurn]) {
         if !to_persist.is_empty() {
             if let Some(ref dir) = self.persistence_dir {
                 if is_safe_session_id(session_id) {
@@ -445,6 +470,20 @@ impl ShortTermStore {
 #[cfg(test)]
 mod tests {
     use super::{ConversationTurn, ShortTermStore};
+
+    #[tokio::test]
+    async fn later_omission_covers_prior_turns_in_only_one_session() {
+        let store = ShortTermStore::new(10, 0.8);
+        for id in ["one", "two"] {
+            store.append(id, "user", "Identifiant S83, couleur cuivre".into()).await;
+            store.append(id, "assistant", "S83".into()).await;
+        }
+        let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+        store.redact_context("one", &privacy).await;
+        assert!(store.get_turns("one").await.iter().all(|t| !privacy.contains(&t.content)));
+        assert!(store.get_turns("one").await[0].content.contains("cuivre"));
+        assert_eq!(store.get_turns("two").await[1].content, "S83");
+    }
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
         ConversationTurn { role: role.into(), content: content.into() }
