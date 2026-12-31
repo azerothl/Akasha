@@ -757,9 +757,9 @@ mod tests {
     }
     #[test]
     fn indefinite_subjects_are_not_interrogative_determiners() {
-        let data = "Quelqu’un a fermé la porte. Quelques colis sont restés dehors.";
+        let data = "Quelqu’un a fermé la porte. Quelques colis sont restés dehors";
         assert_eq!(
-            declaration(&format!("{data} Quels colis sont fragiles ?")),
+            declaration(&format!("{data}. Quels colis sont fragiles ?")),
             data
         );
         assert!(declaration("Quelle couleur choisir").is_empty());
