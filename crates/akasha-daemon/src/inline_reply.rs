@@ -97,7 +97,7 @@ pub(crate) fn constrained(message: &str, followup: bool) -> bool {
         || (!FORMAT.is_match(&plain)
             && crate::answer_format::guidance(message).is_none()
             && !plain.rsplit_once('?').is_some_and(|(lead, tail)| {
-                !lead.trim().is_empty()
+                !declaration(&format!("{lead}?")).is_empty()
                     && !tail.trim().is_empty()
                     && declaration(tail).is_empty()
                     && crate::answer_format::allow_concise(tail)
@@ -131,9 +131,9 @@ pub(crate) fn constrained(message: &str, followup: bool) -> bool {
     if EXTRA.is_match(&plain) || message.contains("://") {
         return false;
     }
-    let data = plain
-        .split_inclusive(['.', '?', '!', '\n'])
-        .any(|s| !s.ends_with('?') && s.chars().any(|c| c.is_ascii_digit()));
+    let data = plain.split_inclusive(['.', '?', '!', '\n']).any(|s| {
+        !s.ends_with('?') && s.chars().any(|c| c.is_ascii_digit()) && !declaration(s).is_empty()
+    });
     static SUPPLIED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"(?i)\b(?:ficti\w+|texte (?:ci-dessous|fourni)|voici|corrige|réécris|conjugue|transforme|traduis|pluriel|singulier|",
