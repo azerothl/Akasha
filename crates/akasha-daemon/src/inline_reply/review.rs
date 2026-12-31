@@ -16,12 +16,16 @@ const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient u
 // Keep a user-supplied label, including Markdown variants, out of the
 // private protocol. The ordinary answer path keeps the original wording.
 static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)(?:résultat[ \t]*:|",
-        r"\*\*résultat(?:\*\*[ \t]*:|[ \t]*:\*\*)|",
-        r"__résultat(?:__[ \t]*:|[ \t]*:__))"
-    ))
-    .unwrap()
+    // Generate matching pairs, never independent optional delimiters.
+    // Use this same grammar to opt out when the label comes from the user.
+    let label = r"r[ée]sultat";
+    let colon = r"[\t\p{Zs}]*:";
+    let mut variants = vec![format!("{label}{colon}")];
+    for markup in ["*", "**", "_", "__"] {
+        let m = regex::escape(markup);
+        variants.push(format!("{m}{label}(?:{m}{colon}|{colon}{m})"));
+    }
+    Regex::new(&format!("(?i)(?:{})", variants.join("|"))).unwrap()
 });
 
 // Spending tokens on a private verification line is useful if there are
@@ -152,10 +156,9 @@ pub(crate) fn public_field(question: &str, output: &str) -> Option<String> {
     // of the answer itself. Leave malformed and repeated envelopes to review.
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(&format!(r"(?m)^[ \t]*{}", LABEL.as_str())).unwrap());
-    let mut markers = MARKER.find_iter(output);
-    let at = markers.next()?;
+    let at = MARKER.find(output)?;
     let field = output[at.end()..].trim();
-    if markers.next().is_some()
+    if LABEL.is_match(field)
         || !usable(output)
         || output[..at.start()].trim().is_empty()
         || field.contains(['\n', '\r'])
@@ -361,6 +364,9 @@ mod tests {
             "**RÉSULTAT :**",
             "__résultat__:",
             "RÉSULTAT :",
+            "RESULTAT\u{202f}:",
+            "*Résultat* :",
+            "_Resultat\u{a0}:_",
         ] {
             let raw = format!("contrôle\n{label} **Rivage**");
             assert_eq!(public_field("", &raw).as_deref(), Some("**Rivage**"));
@@ -368,6 +374,9 @@ mod tests {
             assert!(public_field("", &raw).is_none());
         }
         assert!(public_field("", "contrôle\n**Résultat : 1").is_none());
+        assert!(public_field("", "contrôle\n*Résultat** : 1").is_none());
+        assert!(public_field("", "contrôle\n_Resultat* : 1").is_none());
+        assert!(public_field("", "contrôle\n*Resultat* : 1 RÉSULTAT : 2").is_none());
         assert!(public_field("", "contrôle\n__Résultat__: TOOL: action").is_none());
     }
 
@@ -440,7 +449,13 @@ mod tests {
         assert_eq!(expanded.system_prompt, limited.system_prompt);
         assert_eq!(expanded.temperature, limited.temperature);
         assert_eq!(expanded.thinking_level, limited.thinking_level);
-        for label in ["RÉSULTAT:", "**Résultat** :", "__résultat__:"] {
+        for label in [
+            "RÉSULTAT:",
+            "**Résultat** :",
+            "__résultat__:",
+            "*Resultat* :",
+            "_Résultat\u{202f}:_",
+        ] {
             let quoted = format!("Le libellé est « {label} ». {long}");
             let plan = Reply::prepare(&[], &quoted);
             let mut original = complete.clone();

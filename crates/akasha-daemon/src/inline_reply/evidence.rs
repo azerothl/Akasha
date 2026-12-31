@@ -78,9 +78,15 @@ struct Mentions {
 }
 
 impl Mentions {
+    // In a topical window a single sentence-initial capital must not
+    // promote a shared descriptor to a literal across all of its rows.
+    fn literal(&self) -> bool {
+        self.reference && self.literal_rows == self.rows.len()
+    }
+
     fn sparse_reference(&self, word: &str) -> bool {
         (2..=4).contains(&self.rows.len())
-            && self.literal_rows == self.rows.len()
+            && self.literal()
             && (word.chars().any(char::is_numeric) || word.chars().count() >= 3)
     }
 }
@@ -220,7 +226,7 @@ impl Register {
         let mut support = BTreeMap::new();
         let mut identified = vec![false; self.facts.len()];
         for (word, group) in &self.groups {
-            let identifier = group.reference && word.chars().any(char::is_numeric);
+            let identifier = group.literal() && word.chars().any(char::is_numeric);
             if identifier {
                 for &row in &group.rows {
                     identified[row] = true;
@@ -228,7 +234,7 @@ impl Register {
             }
             if !(identifier
                 || self.distinctive(word, group)
-                || (group.reference && group.rows.len() <= (self.facts.len() / 4).max(4)))
+                || (group.literal() && group.rows.len() <= (self.facts.len() / 4).max(4)))
             {
                 continue;
             }
@@ -239,7 +245,7 @@ impl Register {
                 }
                 let entry = support.entry((change, source)).or_insert((false, 0usize));
                 entry.0 |= identifier;
-                entry.1 += (if group.reference { 4096 } else { 1024 }) / group.rows.len();
+                entry.1 += (if group.literal() { 4096 } else { 1024 }) / group.rows.len();
             }
         }
         // A shared property alone is not enough to suggest a revision
@@ -273,15 +279,42 @@ impl Register {
 
     fn rank(&self, words: &BTreeSet<String>, topical: bool) -> Vec<usize> {
         let mut scores = vec![0; self.facts.len()];
-        for group in words.iter().filter_map(|word| self.groups.get(word)) {
+        let limit = (self.facts.len() / 4).max(4);
+        // A common attribute of many distinct records should not make
+        // every record a direct hit on a narrowly identified subject.
+        // Preserve broad queries, names, dates and rare descriptors.
+        let narrow = topical
+            && words.iter().any(|key| {
+                self.groups.get(key).is_some_and(|group| {
+                    group.literal()
+                        && group.rows.len() <= limit
+                        && key.chars().any(char::is_numeric)
+                })
+            });
+        for word in words {
+            let Some(group) = self.groups.get(word) else {
+                continue;
+            };
+            if narrow
+                && !group.literal()
+                && group.rows.len() > limit
+                && word.chars().all(char::is_alphabetic)
+            {
+                continue;
+            }
+            let reference = if topical {
+                group.literal()
+            } else {
+                group.reference
+            };
             // Downweight generic words according to this conversation.
-            let weight = (if group.reference { 4096 } else { 1024 }) / (group.rows.len() + 1);
+            let weight = (if reference { 4096 } else { 1024 }) / (group.rows.len() + 1);
             for &row in &group.rows {
                 scores[row] += weight;
             }
             // Under pressure preserve both the most recent mention and
             // the baseline. Intermediate revisions remain separate deltas.
-            if let (true, [first, .., last]) = (group.reference, group.rows.as_slice()) {
+            if let (true, [first, .., last]) = (reference, group.rows.as_slice()) {
                 scores[*first] += weight / 4;
                 scores[*last] += weight / 2;
             }
@@ -296,7 +329,8 @@ impl Register {
             let previous = scores.clone();
             for (word, group) in &self.groups {
                 let divisor = if group.reference
-                    && (2..=(self.facts.len() / 4).max(4)).contains(&group.rows.len())
+                    && (!topical || group.literal())
+                    && (2..=limit).contains(&group.rows.len())
                 {
                     2
                 } else if topical && self.distinctive(word, group) && group.rows.len() > 1 {
@@ -414,7 +448,7 @@ impl Register {
             let Some(group) = self.groups.get(&word) else {
                 continue;
             };
-            if !group.reference && !self.distinctive(&word, group) {
+            if !group.literal() && !self.distinctive(&word, group) {
                 continue;
             }
             rows.insert(group.rows[0]);
@@ -578,7 +612,15 @@ impl Register {
                 {
                     links.clear();
                 }
-                links.retain(|link| scores[link.change] > 0);
+                // Keep all competing sources for retrieval, but never
+                // suggest an arbitrary winner after the byte cutoff.
+                links = links
+                    .chunk_by(|a, b| a.change == b.change)
+                    .filter_map(|group| match group {
+                        [edge] if scores[edge.change] > 0 => Some(*edge),
+                        _ => None,
+                    })
+                    .collect();
                 // If many revisions survive, guide the reader to the most
                 // relevant ones first. The guide itself stays chronological.
                 links.sort_unstable_by_key(|link| (scores[link.change], link.change, link.source));
@@ -744,7 +786,13 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
     // the query, including opaque dates, elisions and revision markers.
     // No change to source eligibility or the separate session timeline.
     if h.iter().map(|line| line.len()).sum::<usize>() < REPLY_BYTES * 3 / 4 {
-        return Register::index(h, true).render_selected(q, REPLY_BYTES, None, false, Some(&words));
+        return Register::index(h, true).render_selected(
+            query,
+            REPLY_BYTES,
+            None,
+            false,
+            Some(&words),
+        );
     }
     let cleaned: Vec<_> = h.iter().map(|text| subject(text)).collect();
     let sources = Register::index(&cleaned, true);
@@ -754,7 +802,7 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
         } else {
             Register::index(h, true)
         };
-        return full.render_selected(q, REPLY_BYTES, None, allow_extra, Some(&words));
+        return full.render_selected(query, REPLY_BYTES, None, allow_extra, Some(&words));
     }
     let scores = sources.rank(&words, true);
     sources.render_selected(query, REPLY_BYTES, Some(scores), allow_extra, Some(&words))
@@ -769,6 +817,38 @@ mod tests {
             .skip(1)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn frequent_attributes_do_not_expand_an_exact_lookup_to_a_second_page() {
+        let mut h = vec!["La couleur du meuble dans le vestibule est encore indéterminée."; 80];
+        h[0] = "Couleur de la porte du vestiaire inconnue.";
+        h[3] = "Le meuble H-72 appartient à Sabine.";
+        h[16] = "Sabine a choisi le modèle Z-85.";
+        h[40] = "La couleur du modèle Z-85 est rouge.";
+        h[58] = "Correction. Z-85 est bleu.";
+        let q = "Quelle couleur pour H-72 ?";
+        let reply = reply_timeline(&h, q, true);
+        assert_eq!(reply, reply_timeline(&h, q, false));
+        assert!(reply.len() < 1024, "{reply}");
+        let visible = rows(&reply);
+        for i in [3, 16, 40, 58] {
+            assert!(visible.contains(&(i + 1, h[i].into())), "{reply}");
+        }
+        assert!(!reply.contains("vestiaire"));
+        // A broad question still has access to the ordinary full window.
+        assert!(reply_timeline(&h, "Quelle couleur ?", true).len() > REPLY_BYTES);
+    }
+
+    #[test]
+    fn a_layout_suffix_cannot_displace_a_source_in_an_unfocused_window() {
+        let mut h = vec!["Tout le groupe traverse la grande place en silence."; 100];
+        h[0] = "La teinte de la porte est bleue.";
+        h[1] = "La ligne de métro est suspendue.";
+        let plain = reply_timeline(&h, "Quelle teinte ?", false);
+        let formatted = reply_timeline(&h, "Quelle teinte ? Une seule ligne.", false);
+        assert_eq!(plain, formatted);
+        assert!(plain.contains(h[0]));
     }
 
     #[test]

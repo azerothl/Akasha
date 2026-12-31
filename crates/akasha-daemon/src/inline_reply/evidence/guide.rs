@@ -35,8 +35,8 @@ impl Register {
             let Some(group) = self.groups.get(word) else {
                 continue;
             };
-            let identifier = group.reference && word.chars().any(char::is_numeric);
-            let name = group.literal_rows == group.rows.len() && word.chars().count() >= 3;
+            let identifier = group.literal() && word.chars().any(char::is_numeric);
+            let name = group.literal() && word.chars().count() >= 3;
             if !identifier && !name && !self.distinctive(word, group) {
                 continue;
             }
@@ -64,11 +64,15 @@ impl Register {
         candidates.sort_unstable();
         let mut direct = Vec::new();
         let mut covered = BTreeSet::new();
-        for (_, rows) in candidates {
+        let mut frontier = BTreeSet::new();
+        for (Reverse((identifier, name, ..)), rows) in candidates {
             if rows.iter().all(|i| covered.contains(i)) {
                 continue;
             }
             covered.extend(rows.iter().copied());
+            if identifier || name {
+                frontier.extend(rows.iter().copied());
+            }
             direct.push(format!("{:?}", turns(&rows)));
             if direct.len() == 3 {
                 break;
@@ -82,26 +86,29 @@ impl Register {
         // whose own source is elsewhere. Walk only from newly reached rows.
         // Retain the intermediate turn in both groups so the model can
         // check the join without assuming that two subjects are identical.
-        let links: Vec<_> = self
+        // Compare whole posting lists before filtering by the window.
+        // Different spellings with identical turn sets are one path.
+        // Competing paths are evidence to retain, not a basis for a hint.
+        let links: BTreeSet<_> = self
             .groups
             .iter()
             .filter(|(word, group)| !words.contains(*word) && group.sparse_reference(word))
-            .map(|(word, group)| (word.chars().any(char::is_numeric), visible(group)))
-            .filter(|(_, rows)| rows.len() > 1)
+            .map(|(_, group)| group.rows.as_slice())
             .collect();
-        let mut frontier = covered.clone();
         let mut paths = Vec::new();
         for _ in 0..2 {
-            let Some((_, rows)) = links
-                .iter()
-                .filter(|(_, rows)| {
-                    rows.iter().any(|i| frontier.contains(i))
-                        && rows.iter().any(|i| !covered.contains(i))
-                })
-                .max_by_key(|(id, rows)| (*id, rows.iter().any(changed), Reverse(rows.len())))
-            else {
+            let mut candidates = links.iter().copied().filter(|rows| {
+                rows.iter().any(|i| frontier.contains(i))
+                    && rows.iter().any(|i| !covered.contains(i))
+            });
+            let Some(rows) = candidates.next() else {
                 break;
             };
+            if candidates.next().is_some()
+                || rows.iter().any(|row| kept.binary_search(row).is_err())
+            {
+                break;
+            }
             paths.push(format!("{:?}", turns(rows)));
             frontier = rows
                 .iter()
@@ -146,10 +153,6 @@ impl Register {
             }
             hint.push_str(
                 ". Vérifie la version de chaque fait pour la période visée, puis recalcule.",
-            );
-        } else {
-            hint.push_str(
-                " Vérifie chaque valeur à sa source pour le sujet et la période demandés.",
             );
         }
         (hint.len() <= room).then_some(hint)
@@ -278,5 +281,33 @@ mod tests {
             reply_timeline(&history[..6], question, false),
             timeline(&history[..6], question, REPLY_BYTES)
         );
+    }
+
+    #[test]
+    fn a_missing_alternative_cannot_make_a_branch_unambiguous() {
+        let mut history = vec!["Le courrier reste disponible."; 14];
+        history[0] = "Ambre dépend de K-51 et de M-42.";
+        history[1] = "Ambre est disponible.";
+        history[4] = "K-51 est bleu.";
+        history[7] = "Correction. M-42 est vert.";
+        let register = Register::index(&history, true);
+        let words = topic_keys("Et Ambre ?").0;
+        for kept in [&[0, 1, 4, 7], &[0, 1, 2, 4], &[0, 1, 2, 7]] {
+            let guide = register.mention_guide(&words, kept, 512).unwrap();
+            assert_eq!(guide, " Tours à recouper [1, 2].");
+        }
+        let reply = reply_timeline(&history, "Et Ambre ?", false);
+        assert!(reply.contains(history[4]) && reply.contains(history[7]));
+    }
+
+    #[test]
+    fn two_labels_on_the_same_rows_still_form_one_complete_path() {
+        let mut history = vec!["Le courrier reste disponible."; 14];
+        history[0] = "Ambre dépend de K-51 et de M-42.";
+        history[6] = "K-51 et M-42 sont verts.";
+        let register = Register::index(&history, true);
+        let words = topic_keys("Et Ambre ?").0;
+        let guide = register.mention_guide(&words, &[0, 1, 2, 6], 512).unwrap();
+        assert!(guide.contains("Liens possibles [1, 7]."), "{guide}");
     }
 }
