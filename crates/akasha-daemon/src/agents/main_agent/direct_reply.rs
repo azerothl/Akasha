@@ -58,7 +58,15 @@ pub(super) async fn eligible(
     static REFLEXIVE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)\b(?:s['’]|se )\p{L}+\b").unwrap());
     let routed = inline_reply::action_view(&plain);
-    let subject = REFLEXIVE.replace_all(&routed, " ");
+    // Keep an explicit identity statement available to the evidence check.
+    // Otherwise removing the reflexive verb also removes the only indication
+    // that the user supplied a fact. This view never goes to the model.
+    let subject = REFLEXIVE.replace_all(&routed, |c: &regex::Captures<'_>| {
+        match c[0].to_lowercase().as_str() {
+            "s'appelle" | "s’appelle" | "se nomme" => "est",
+            _ => " ",
+        }
+    });
     let active = ACTIVITY.replace_all(&subject, " ");
     let flags = crate::api::compute_message_intent_flags(&active);
     // The camera detector is anchored to the beginning of a request.
@@ -406,6 +414,18 @@ fn evidence(
 }
 
 fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
+    // A formatting imperative can be the only question in a follow-up.
+    // Interpret it here, after the operation and lookup gates. A format
+    // never supplies its own evidence, including numeric output dimensions.
+    static FORMAT_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:écris|transcris|classe|trie|ordonne|énumère|restitue|affiche)\b",
+            r".{0,360}\b(?:minuscules?|majuscules?|capitales?|séparateurs?|",
+            r"virgules?|tirets?|espaces?|suivis? de|suivie?s? d['’]|",
+            r"uniquement|seulement|sans commentaire|par ordre alphabétique)\b",
+        ))
+        .unwrap()
+    });
     static REPLY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\b(?:combien|quels?|quelles?|lequel|laquelle|pourquoi|",
@@ -455,7 +475,7 @@ fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
     for clause in plain.split_inclusive(['.', '?', '!', '\n', ';']) {
         let clause = clause.trim().trim_end_matches(['.', '!', ';']).trim_end();
         let output = PRESENTATION.find(clause);
-        if output.is_some_and(|m| m.start() == 0) {
+        if output.is_some_and(|m| m.start() == 0) || FORMAT_REQUEST.is_match(clause) {
             asked = true;
             continue;
         }
@@ -508,6 +528,41 @@ fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn presentation_commands_need_a_source_and_keep_other_operations_visible() {
+        let memory = ShortTermStore::new(8, 0.8);
+        memory
+            .append("a", "user", "Le colis Quartz pèse cinq kilos.".into())
+            .await;
+        let q = "Écris la masse du colis Quartz en chiffres suivis de son unité.";
+        assert!(eligible(q, "a", Some(&memory)).await);
+        assert!(!eligible(q, "b", Some(&memory)).await);
+        for extra in [
+            " Puis publie le résultat.",
+            " Consulte mon agenda.",
+            " Ouvre le rapport.",
+        ] {
+            assert!(!eligible(&format!("{q}{extra}"), "a", Some(&memory)).await);
+        }
+        assert!(eligible("La guide se nomme Alba. Qui guide le groupe ?", "b", None).await);
+        assert!(
+            eligible(
+                "La rose est avant la tulipe. Classe les fleurs en capitales.",
+                "b",
+                None
+            )
+            .await
+        );
+        assert!(
+            !eligible(
+                "La guide s’appelle Alba. Appelle Alba et donne le résultat.",
+                "b",
+                None
+            )
+            .await
+        );
+    }
 
     #[tokio::test]
     async fn explicit_chat_outputs_can_have_multiple_blocks_and_editing_steps() {

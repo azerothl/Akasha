@@ -189,6 +189,7 @@ pub async fn handle_envelope(
         envelope.remote_consents,
         envelope.document_request,
         envelope.organization_request,
+        envelope.channel_type == ChannelType::Api,
     )
         .await
 }

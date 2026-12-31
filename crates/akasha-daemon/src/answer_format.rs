@@ -224,6 +224,67 @@ fn compact_fields(q: &str, text: &str) -> Option<String> {
     Some(fields.join(sep))
 }
 
+// A reply can require spaces *inside* a field but forbid padding around
+// a specific delimiter. Only trim horizontal padding. Never infer a missing
+// separator, split a value, or strip prose, qualifications or markup.
+pub(crate) fn delimited_fields(request: &str, text: &str) -> Option<String> {
+    if text.len() > 4096
+        || text.contains(['\n', '\r'])
+        || ABSTAIN.is_match(text)
+        || text.contains("TOOL")
+        || text.contains("workspace:")
+        || text.contains("://")
+    {
+        return None;
+    }
+    let q = instruction(request)?;
+    if !q.contains("sans espace") || q.contains("json") || q.contains("csv") {
+        return None;
+    }
+    // Keep a quoted punctuation token as a literal. Do not search quoted
+    // instructions for a formatting directive.
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"«\s*([|<>→•/])\s*»|“\s*([|<>→•/])\s*”|"\s*([|<>→•/])\s*"|\x60\s*([|<>→•/])\s*\x60"#,
+        )
+        .unwrap()
+    });
+    let plain = TOKEN.replace_all(request, "$1$2$3$4");
+    let layout = unquoted_instruction(&plain)?;
+    static DELIMITER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\bpar\s+(?:une?\s+)?(barre verticale|barre oblique|[|<>→•/])\s+sans espaces?\b( autour\b)?").unwrap()
+    });
+    let mut layouts = DELIMITER.captures_iter(&layout);
+    let spec = layouts.next()?;
+    if layouts.next().is_some() || layout.matches("sans espace").count() != 1 {
+        return None;
+    }
+    let sep = match &spec[1] {
+        "barre verticale" => "|",
+        "barre oblique" => "/",
+        literal => literal,
+    };
+    let fields = text
+        .split(sep)
+        .map(|s| s.trim_matches([' ', '\t']))
+        .collect::<Vec<_>>();
+    if fields.len() < 2
+        || fields.iter().any(|field| {
+            field.is_empty()
+                || field.len() > 128
+                || !field.chars().any(char::is_alphanumeric)
+                || !field.chars().all(|c| {
+                    c.is_alphanumeric()
+                        || "_-'’+:".contains(c)
+                        || (c == ' ' && spec.get(2).is_some())
+                })
+        })
+    {
+        return None;
+    }
+    Some(fields.join(sep))
+}
+
 fn columns(q: &str, text: &str) -> Option<String> {
     let (delimiter, sep) = if q.contains('|') && q.contains("sans espace") {
         ('|', "|")
@@ -281,7 +342,7 @@ fn columns(q: &str, text: &str) -> Option<String> {
 
 /// Only explicit, mechanically checkable contradictions justify another
 /// generation. A lack of a repair, or a negative answer, is not a defect.
-pub(crate) fn conflicts(request: &str, answer: &str) -> bool {
+pub(crate) fn conflicts(request: &str, answer: &str, contextual: bool) -> bool {
     let Some(q) = instruction(request) else {
         return false;
     };
@@ -295,7 +356,10 @@ pub(crate) fn conflicts(request: &str, answer: &str) -> bool {
     if q.contains("json") {
         return serde_json::from_str::<serde_json::Value>(value).is_err();
     }
-    if q.contains("sans espace") && value.contains(char::is_whitespace) {
+    if q.contains("sans espace")
+        && value.contains(char::is_whitespace)
+        && (!contextual || delimited_fields(request, value).as_deref() != Some(value))
+    {
         return true;
     }
     if (q.contains("un seul mot") || q.contains("mot seul")) && value.split_whitespace().count() > 1
@@ -364,6 +428,7 @@ mod tests {
     use super::*;
     #[test]
     fn review_checks_declared_shape_and_respects_abstention() {
+        let conflicts = |request: &str, answer: &str| super::conflicts(request, answer, false);
         let q = "Réponds uniquement par un seul entier.";
         assert!(!conflicts(q, "−13"));
         assert!(conflicts(q, "13 ou 14"));

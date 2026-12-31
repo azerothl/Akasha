@@ -494,7 +494,7 @@ User message:\n{}",
         studio_evolution_branch: Option<String>,
         incognito: bool,
     ) -> anyhow::Result<Uuid> {
-        self.handle_message_with_execution(store_path, message, display_request, _correlation_id, forward_to_orchestrator, session_id, image_data_urls, priority, studio_disk_root, studio_forced_agent, studio_evolution_branch, incognito, None, vec![], None, None).await
+        self.handle_message_with_execution(store_path, message, display_request, _correlation_id, forward_to_orchestrator, session_id, image_data_urls, priority, studio_disk_root, studio_forced_agent, studio_evolution_branch, incognito, None, vec![], None, None, false).await
     }
 
     pub(crate) fn validate_studio_execution(&self, body: &serde_json::Value) -> Result<Option<crate::studio_execution::Execution>, String> {
@@ -519,6 +519,7 @@ User message:\n{}",
         remote_consents: Vec<crate::privacy::Consent>,
         document_request: Option<crate::document_conversation::DocumentRequest>,
         organization_request: Option<crate::consumer_organization::Request>,
+        local_api: bool,
     ) -> anyhow::Result<Uuid> {
         let session_id = if session_id.is_empty() { "default" } else { session_id };
         let personal_chat = crate::chat_agents::is_personal(session_id);
@@ -595,7 +596,15 @@ User message:\n{}",
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
             && routing_message == message;
         let mut resolved_write = None;
-        let mut short_answer = short_answer;
+        // A scheduled or forwarded message cannot confirm a user action.
+        let mut short_answer = if local_api && file_workflow_allowed && !incognito
+            && !chat_source && !omissions.active() && short_request == message
+            && crate::temporal_chat::route(store_path, session_id, message)
+        {
+            Some(crate::temporal_chat::ROUTE)
+        } else {
+            short_answer
+        };
         if file_workflow_allowed && short_answer.is_none() {
             match crate::short_answer::exact_file_choice(
                 message, session_id, self.short_term.as_deref().filter(|_| !incognito),

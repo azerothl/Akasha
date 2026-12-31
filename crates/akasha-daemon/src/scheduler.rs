@@ -58,20 +58,39 @@ pub async fn run_scheduler(
     orch_tx: mpsc::Sender<OrchestratorTask>,
     bus: crate::agents::EventBus,
 ) {
+    run_with_sessions(store_path, orch_tx, bus, None).await;
+}
+
+pub(crate) async fn run_with_sessions(
+    store_path: PathBuf,
+    orch_tx: mpsc::Sender<OrchestratorTask>,
+    bus: crate::agents::EventBus,
+    sessions: Option<std::sync::Arc<crate::memory::ShortTermStore>>,
+) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(TICK_INTERVAL_SECS));
     interval.tick().await;
     loop {
         interval.tick().await;
-        if let Err(e) = tick(&store_path, &orch_tx, &bus).await {
+        if let Err(e) = tick_with_sessions(&store_path, &orch_tx, &bus, sessions.as_deref()).await {
             tracing::warn!(error = %e, "Scheduler tick failed");
         }
     }
 }
 
+#[cfg(test)]
 async fn tick(
+    path: &PathBuf,
+    tx: &mpsc::Sender<OrchestratorTask>,
+    bus: &crate::agents::EventBus,
+) -> anyhow::Result<()> {
+    tick_with_sessions(path, tx, bus, None).await
+}
+
+pub(crate) async fn tick_with_sessions(
     store_path: &PathBuf,
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
+    sessions: Option<&crate::memory::ShortTermStore>,
 ) -> anyhow::Result<()> {
     let now = Utc::now();
 
@@ -213,6 +232,19 @@ async fn tick(
     // Only track runs whose send succeeded so we don't mark failed sends as Running.
     let mut successful_run_ids: Vec<uuid::Uuid> = Vec::new();
     for (run_id, task_id, message, session_id) in &pending {
+        if let Some(id) = session_id.strip_prefix(crate::temporal_chat::LOCAL_WATCH) {
+            let result = match Uuid::parse_str(id) {
+                Ok(watch) => crate::temporal_chat::run_local(store_path, watch, *run_id, *task_id, sessions).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(%run_id, %error, "Local search could not run");
+                let _ = TaskStore::open(store_path).and_then(|store| store.update_status(*task_id, TaskStatus::Failed));
+                let _ = ScheduleStore::open(store_path).and_then(|store| store.update_task_run_status(
+                    *run_id, TaskRunStatus::Failed, Some(now), Some(Utc::now())));
+            }
+            continue;
+        }
         if let Some(watch)=session_id.strip_prefix("consumer:watch:").and_then(|id|Uuid::parse_str(id).ok()) {
             let tasks=TaskStore::open(store_path)?;tasks.update_status(*task_id,TaskStatus::Running)?;tasks.update_assigned_agent(*task_id,"personal_watch")?;
             ScheduleStore::open(store_path)?.update_task_run_status(*run_id,TaskRunStatus::Running,Some(now),None)?;
@@ -272,7 +304,7 @@ async fn tick(
         }
     }
 
-    process_due_wakeups(store_path, orch_tx, bus, now).await?;
+    process_due_wakeups(store_path, orch_tx, bus, now, sessions).await?;
 
     // Life layer: push completed schedule results to preferred channel (Telegram).
     if !notify_completed.is_empty() {
@@ -305,6 +337,7 @@ async fn process_due_wakeups(
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
     now: chrono::DateTime<Utc>,
+    sessions: Option<&crate::memory::ShortTermStore>,
 ) -> anyhow::Result<()> {
     let due = {
         let store = WakeupStore::open(store_path)?;
@@ -312,7 +345,10 @@ async fn process_due_wakeups(
     };
     for w in due {
         if cfg!(feature="consumer-beta") || w.session_id.starts_with("consumer:reminder:") {
-            WakeupStore::open(store_path)?.fire_notification(w.id,now)?;
+            let fired = WakeupStore::open(store_path)?.fire_notification(w.id,now)?;
+            if fired && w.session_id.starts_with(crate::temporal_chat::REMINDER) {
+                crate::temporal_chat::reminder_fired(store_path, w.id, sessions).await;
+            }
             continue;
         }
         let task_id = Uuid::new_v4();

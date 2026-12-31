@@ -120,6 +120,8 @@ pub mod plugin_install;
 pub mod plugin_hook_bus;
 pub mod plugins;
 pub mod scheduler;
+mod temporal_request;
+mod temporal_chat;
 pub mod life_layer;
 pub mod api_routes_life;
 pub mod skills;

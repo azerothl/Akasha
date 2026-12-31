@@ -601,6 +601,11 @@ impl Reply {
         if self.blocks {
             return bundle::finish(question, answer).unwrap_or_else(|| answer.to_owned());
         }
+        if !self.history.is_empty() && self.calculated.is_none() {
+            if let Some(fields) = crate::answer_format::delimited_fields(question, answer) {
+                return fields;
+            }
+        }
         let rendered =
             crate::answer_format::render(question, answer).unwrap_or_else(|| answer.to_owned());
         if let Some(expected) = &self.calculated {

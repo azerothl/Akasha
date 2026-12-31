@@ -569,6 +569,9 @@ pub(crate) async fn run(
             .into_iter()
             .chain([question]),
     );
+    let local = crate::temporal_chat::reply(path, task_id, session_id, question, &privacy)
+        .map(|answer| (answer, false))
+        .or(local);
     let prefix = crate::memory::continuity::prefix(&turns, question);
     let verified = local.as_ref().is_some_and(|(_, verified)| *verified);
     let mut model_turns = 0;

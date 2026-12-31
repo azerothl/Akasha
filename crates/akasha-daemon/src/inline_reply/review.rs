@@ -89,7 +89,9 @@ impl Reply {
             return incomplete_blocks(raw);
         }
         let rendered = self.finish(user, raw);
-        if crate::answer_format::conflicts(user, &rendered) {
+        // A space within a field is legal when the constraint applies
+        // to the separator alone. Still review uncertain or missing data.
+        if crate::answer_format::conflicts(user, &rendered, !self.history.is_empty()) {
             return true;
         }
         static DOUBT: LazyLock<Regex> = LazyLock::new(|| {
@@ -267,6 +269,35 @@ mod tests {
         assert!(review.prompt.contains(r#""Vitre\n\"autre\"""#));
         assert_eq!(req.prompt, source);
     }
+    #[test]
+    fn scoped_separators_preserve_fields_without_defeating_review() {
+        let q = "Sépare les champs par une barre verticale sans espaces autour. Conserve les espaces internes.";
+        let mut plan = Reply::prepare(&[], q);
+        let raw = "Lac Bleu | Été | 07:15";
+        assert!(plan.needs_review(q, raw));
+        plan.history = "Données antérieures".into();
+        assert_eq!(plan.finish(q, raw), "Lac Bleu|Été|07:15");
+        assert!(!plan.needs_review(q, raw));
+        for bad in [
+            "Lac Bleu | | 07:15",
+            "Lac Bleu | Été\n| 07:15",
+            "Probablement Iris | 7",
+        ] {
+            assert!(plan.needs_review(q, bad), "{bad}");
+        }
+        let q = "Donne les mots séparés par « • » sans espaces.";
+        assert_eq!(plan.finish(q, "azur • forêt"), "azur•forêt");
+        assert!(!plan.needs_review(q, "azur • forêt"));
+        assert!(plan.needs_review(q, "lac bleu • forêt"));
+        assert!(plan.needs_review("Un seul entier. Sépare par | sans espaces autour.", "2 | 4"));
+        assert!(crate::answer_format::delimited_fields(q, "inconnu • forêt").is_none());
+        assert!(crate::answer_format::delimited_fields(
+            "La note dit « par | sans espaces ». Réponds sans espaces.",
+            "a | b"
+        )
+        .is_none());
+    }
+
     #[test]
     fn history_and_compound_questions_alone_do_not_require_review() {
         let question =

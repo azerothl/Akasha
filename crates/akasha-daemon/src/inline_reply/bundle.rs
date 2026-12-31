@@ -1,9 +1,14 @@
 //! Generic fenced deliverables. Extract a presentation contract from the
 //! current turn only. No subject vocabulary, answer keys or formulas here.
+mod consistency;
 use super::{privacy::Privacy, review::usable};
 use akasha_llm::CompletionRequest;
 use regex::Regex;
 use std::sync::LazyLock;
+
+// Apply the same editorial contract to every writer, including revisions.
+// The current masked question still holds all block-specific requirements.
+const CHECK_PARTS: &str = "Contrôle chaque bloc séparément avant de répondre. Applique à chacun son propre format, son nombre de phrases et sa limite de mots. N’ajoute ni justification ni répétition sauf demande explicite. Après toute modification, recalcule les valeurs affectées et vérifie que chaque libellé conserve sa valeur et son unité sur tous les supports.";
 
 // Bind one actual deliverable to an immutable slot. A correction can refer
 // to the previous specification, so keep the joint revision path for it.
@@ -241,7 +246,13 @@ impl<'a> Bundle<'a> {
             return None;
         }
         let data = self.prepared(draft, privacy)?;
-        self.assemble(draft, data)
+        let assembled = self.assemble(draft, data)?;
+        // A disagreement is a reason to use the existing bounded review,
+        // never grounds for substituting a value or suppressing a final reply.
+        if consistency::needs_review(&blocks(&assembled)?, &self.parts) {
+            return None;
+        }
+        Some(assembled)
     }
 
     pub(crate) fn writer<'b>(
@@ -271,9 +282,11 @@ impl<'a> Bundle<'a> {
             writer.prompt.push_str(super::vector::GUIDE);
         }
         writer.prompt.push_str(&format!(
-            "\nLe moteur insère le bloc {} à sa place. Rends uniquement les {} autres blocs ({}) entre triples accents graves. Commence immédiatement par ```{} puis un saut de ligne. N’ajoute rien d’autre. Prose naturelle et minimale. Syntaxe compacte. Respecte exactement les limites et les unités.",
+            "\nLe moteur insère le bloc {} à sa place. Rends uniquement les {} autres blocs ({}) entre triples accents graves. Commence immédiatement par ```{} puis un saut de ligne. N’ajoute rien d’autre. Prose naturelle et minimale. Syntaxe compacte.",
             data.tag, other.len(), other.join(", "), other[0]
         ));
+        writer.prompt.push('\n');
+        writer.prompt.push_str(CHECK_PARTS);
         (writer, Some(data))
     }
 
@@ -341,8 +354,10 @@ impl<'a> Bundle<'a> {
         }
         let order = self.tags.join(", ");
         writer.prompt.push_str(&format!(
-            "\nRends exclusivement les {} blocs complets dans cet ordre ({order}). Commence immédiatement par ```{} suivi d’un saut de ligne. Ferme chaque bloc par ``` sur une ligne seule. Utilise la syntaxe la plus compacte possible. Donne seulement les éléments demandés. Omets les explications et propriétés non demandées. Respecte exactement le nombre de phrases, les libellés, les valeurs et les limites de chaque bloc.",
+            "\nRends exclusivement les {} blocs complets dans cet ordre ({order}). Commence immédiatement par ```{} suivi d’un saut de ligne. Ferme chaque bloc par ``` sur une ligne seule. Utilise la syntaxe la plus compacte possible. Donne seulement les éléments demandés.",
             self.tags.len(),self.tags[0]));
+        writer.prompt.push('\n');
+        writer.prompt.push_str(CHECK_PARTS);
         writer
     }
 
@@ -376,16 +391,16 @@ impl<'a> Bundle<'a> {
         Some(text.to_owned())
     }
 
-    // Only canonicalize unambiguous delimiters and language spelling. Never
-    // discard a refusal or infer missing data. Decode compact drawing
-    // instructions only inside the requested SVG block.
+    // Canonicalize delimiters, spelling and exact sentence echoes under
+    // an explicit one-sentence contract. Never truncate distinct content.
+    // Decode compact drawings only inside the requested SVG block.
     fn normalize(&self, text: &str) -> Option<String> {
         let parts = blocks(text)?;
         if parts.len() != self.tags.len() {
             return None;
         }
         let mut out = String::new();
-        for (tag, (label, body)) in self.tags.iter().zip(parts) {
+        for ((tag, spec), (label, body)) in self.tags.iter().zip(&self.parts).zip(parts) {
             if !label.eq_ignore_ascii_case(tag) {
                 return None;
             }
@@ -400,6 +415,9 @@ impl<'a> Bundle<'a> {
                     Some(svg) => out.push_str(&svg),
                     None => out.push_str("Dessin non disponible, données vectorielles invalides."),
                 }
+                out.push('\n');
+            } else if let Some(first) = consistency::echo(tag, spec, body) {
+                out.push_str(first);
                 out.push('\n');
             } else {
                 out.push_str(body);
@@ -498,6 +516,97 @@ mod tests {
         assert_eq!(
             result,
             "```md\nTest\n```\n\n```json\n{\"v\":45}\n```\n\n```csv\nv,unit\n45,cm\n```"
+        );
+    }
+
+    #[test]
+    fn compatible_views_keep_one_call_and_conflicts_use_the_same_budgeted_writer() {
+        let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Dessine la série.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let policy = Privacy::from_sources([q.as_str()]);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let data = "```csv\nlot;écart\nAtlas;-1,50\nPolaris;7\n```";
+        let drawing = "```svg\nsvg 280 60\ntext 7 26 start Atlas −1.5\n```";
+        let good = format!("{data}\n{drawing}\n```md\nPolaris : 7.\n```");
+        assert!(job.complete(&good, &policy).is_some());
+        for wrong in [
+            good.replace("Atlas −1.5", "Atlas 1.5"),
+            good.replace("Polaris : 7", "Polaris : 8"),
+        ] {
+            assert!(job.complete(&wrong, &policy).is_none());
+            let (writer, prepared) = job.writer(&req, &wrong, &policy);
+            assert!(writer.prompt.contains(CHECK_PARTS));
+            assert_eq!(writer.max_tokens, req.max_tokens);
+            assert!(job.reviewed(&good, prepared).is_some());
+        }
+    }
+
+    #[test]
+    fn comparative_checks_respect_record_identity_and_skip_ambiguous_values() {
+        let data = r#"[{"lot":"Kiwi","stock":7,"ventes":8},{"lot":"Pomme","stock":2,"ventes":4}]"#;
+        let check = |csv| consistency::needs_review(&[("json", data), ("CSV", csv)], &["", ""]);
+        assert!(!check("lot;ventes;stock\nPomme;4;2\nKiwi;8;7"));
+        assert!(check("lot;ventes;stock\nPomme;8;2\nKiwi;4;7"));
+        assert!(!consistency::needs_review(
+            &[("csv", "série;valeur\nMidi;4\nMidi;7"), ("md", "Midi : 6")],
+            &["", ""]
+        ));
+        assert!(!consistency::needs_review(
+            &[("json", r#"{"équipe":3}"#), ("text", "équipe 004")],
+            &["", ""]
+        ));
+    }
+
+    #[test]
+    fn unit_scales_and_compound_quantities_are_not_interchangeable() {
+        let data = r#"{"Sauge":"0.750 kg"}"#;
+        let check = |caption: &str| {
+            consistency::needs_review(&[("json", data), ("md", caption)], &["", ""])
+        };
+        assert!(!check("Sauge : 0,75 kg."));
+        assert!(check("Sauge : 0,85 kg."));
+        assert!(!check("Sauge : 750 g."));
+        assert!(!check("Sauge : 0,5 kg + 0,25 kg."));
+    }
+
+    #[test]
+    fn prose_limits_are_local_and_only_exact_sentence_echoes_can_be_removed() {
+        let q = JOB
+            .replace("Résumé.", "Une seule phrase, maximum 6 mots.")
+            .replace("toml", "json");
+        let req = request(&q);
+        let mut reply = super::super::Reply::prepare(&[], &q);
+        let policy = Privacy::from_sources([q.as_str()]);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let answer =
+            |text: &str| format!("```md\n{text}\n```\n\n```json\n[1, 2, 3, 4, 5, 6, 7]\n```");
+        let once = "Distance mesurée, 3.5 mètres.";
+        let repeated = answer(&format!("{once} {once}\n{once}"));
+        assert!(job.complete(&repeated, &policy).is_some());
+        assert_eq!(finish(&q, &repeated).unwrap(), answer(once));
+        for other in [
+            "Distance mesurée, 3.5 mètres. Valeur arrondie.",
+            "La distance entre les deux repères est de 3.5 mètres.",
+        ] {
+            let extended = answer(other);
+            assert!(job.complete(&extended, &policy).is_none());
+            assert_eq!(finish(&q, &extended).unwrap(), extended);
+        }
+        let unconstrained = q.replace("Une seule phrase, maximum 6 mots.", "Récit.");
+        assert_eq!(finish(&unconstrained, &repeated).unwrap(), repeated);
+        let per_item = q.replace(
+            "Une seule phrase, maximum 6 mots.",
+            "Une phrase par produit.",
+        );
+        assert_eq!(finish(&per_item, &repeated).unwrap(), repeated);
+        reply.history = "Demande précédente.".to_string();
+        let revision = Bundle::for_request(&reply, &q, &req).unwrap();
+        let (writer, _) = revision.writer(&req, "x=4+3", &policy);
+        assert!(writer.prompt.contains(CHECK_PARTS) && writer.prompt.contains(&q));
+        assert_eq!(
+            finish(&q, &revision.reviewed(&repeated, None).unwrap()).unwrap(),
+            answer(once)
         );
     }
 

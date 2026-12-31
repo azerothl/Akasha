@@ -1372,10 +1372,11 @@ impl Daemon {
                 let store_path = db_path.clone();
                 let bus = bus.clone();
                 let scheduler_tx = normal_tx;
+                let sessions = short_term.clone();
                 async move {
                     crate::process_watch::configure_store_path(store_path.clone()).await;
                     crate::cron_watch::configure_store_path(store_path.clone()).await;
-                    crate::scheduler::run_scheduler(store_path, scheduler_tx, bus).await;
+                    crate::scheduler::run_with_sessions(store_path, scheduler_tx, bus, Some(sessions)).await;
                 }
             });
 

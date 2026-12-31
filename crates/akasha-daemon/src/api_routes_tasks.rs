@@ -1723,6 +1723,13 @@ pub(crate) async fn put_schedule(store_path: &Path, id: Uuid, body: Option<Vec<u
         s.interval_seconds = Some(v);
     }
     if let Some(v) = json.get("channel_context") {
+        // A local research job must not be re-routed into generic agent
+        // execution, even if the caller clears its channel context.
+        if crate::scheduler::execution_context(&s).1.starts_with(crate::temporal_chat::LOCAL_WATCH)
+            && v.as_str() != s.channel_context.as_deref()
+        {
+            return json_response("409 Conflict", r#"{"error":"local_watch_channel_immutable"}"#);
+        }
         if v.is_null() {
             s.channel_context = None;
         } else if let Some(s_val) = v.as_str() {
@@ -1807,6 +1814,9 @@ pub(crate) async fn schedule_run_now(
         );
     }
     let (msg, session_id) = crate::scheduler::execution_context(&s);
+    if session_id.starts_with(crate::temporal_chat::LOCAL_WATCH) {
+        return json_response("409 Conflict", r#"{"error":"local_watch_scheduler_only"}"#);
+    }
     let correlation = Uuid::new_v4();
     match main_agent
         .handle_message(
