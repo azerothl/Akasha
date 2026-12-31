@@ -10,7 +10,8 @@ use std::sync::LazyLock;
 // unchanged for the fallback, the user-visible stream and persisted history.
 // Constrain the verification text only. Lowering the generation limit
 // would also truncate the public field and force another full inference.
-const VALIDATION: &str = "Réponds en deux lignes. Vérifie sur la première avec une seule égalité ou les valeurs décisives en huit mots maximum, sans explication. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+const COMPACT: &str = "Réponds en deux lignes. Vérifie sur la première avec une seule égalité ou les valeurs décisives en huit mots maximum, sans explication. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
 
 // Keep a user-supplied label, including Markdown variants, out of the
 // private protocol. The ordinary answer path keeps the original wording.
@@ -27,32 +28,38 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| {
 // competing operands, linked statements or several independent premises.
 // Length (including quotations or format instructions) alone says little.
 // Only inspect the current request. Never rehydrate a masked input here.
-fn interacting_evidence(user: &str) -> bool {
+fn verification_for(user: &str) -> Option<&'static str> {
     use std::collections::BTreeSet;
 
     let facts = super::declaration(user);
     let mut statements = BTreeSet::new();
     let mut anchors = BTreeSet::new();
     let mut quantities = BTreeSet::new();
+    let mut linked = false;
     for (statement, _) in super::sentences(&facts) {
         let plain = super::QUOTED.replace_all(statement, " ");
         let plain = plain.trim().trim_end_matches(['.', '!', '?']).trim();
         if plain.is_empty() || !statements.insert(plain.to_lowercase()) {
             continue;
         }
-        let words = super::terms(plain);
-        for term in words {
+        // A pair can fit a single comparison. A third distinct premise
+        // or operand may require an intermediate value. Keep scanning
+        // after the first link so later evidence gets the same budget.
+        if statements.len() >= 3 {
+            return Some(VALIDATION);
+        }
+        for term in super::terms(plain) {
             if term.chars().any(|c| c.is_ascii_digit()) {
                 quantities.insert(term);
+                if quantities.len() >= 3 {
+                    return Some(VALIDATION);
+                }
             } else if term.len() > 3 && !anchors.insert(term) {
-                return true;
+                linked = true;
             }
         }
-        if quantities.len() >= 2 || statements.len() >= 3 {
-            return true;
-        }
     }
-    false
+    (linked || quantities.len() >= 2).then_some(COMPACT)
 }
 
 impl Reply {
@@ -74,7 +81,7 @@ impl Reply {
             return None;
         }
         let plain = super::QUOTED.replace_all(user, "…");
-        if super::sentences(&plain).len() < 3 || !interacting_evidence(user) {
+        if super::sentences(&plain).len() < 3 {
             return None;
         }
         let source = request
@@ -86,8 +93,9 @@ impl Reply {
         if !source.ends_with(&format!("{user}\n\n{user}\n")) {
             return None;
         }
+        let validation = verification_for(user)?;
         let mut input = request.clone();
-        input.prompt = format!("{source}{VALIDATION}");
+        input.prompt = format!("{source}{validation}");
         input.max_tokens = Some(request.max_tokens?.min(192));
         Some(input)
     }
@@ -309,22 +317,41 @@ mod tests {
     #[test]
     fn review_cost_depends_on_evidence_not_padding_or_literal_content() {
         let padded = "Le ruban est gris. ".repeat(24) + "Quelle teinte ? Un seul mot.";
-        assert!(!interacting_evidence(&padded));
-        assert!(!interacting_evidence(
-            "Le titre est « 21 puis 17. 32 ? ». Recopie le titre."
-        ));
-        assert!(!interacting_evidence(
-            "Le nom est Fil. Réponds en 12 lettres et 5 mots."
-        ));
-        assert!(interacting_evidence(
-            "Un banc de 18 places accueille déjà 13 invités."
-        ));
-        assert!(interacting_evidence(
-            "Le ruban est gris. Le ruban devient bleu."
-        ));
-        assert!(interacting_evidence(
-            "Anne suit Léon. Paul court. Hugo attend."
-        ));
+        assert_eq!(verification_for(&padded), None);
+        assert!(verification_for("Le titre est « 21 puis 17. 32 ? ». Recopie le titre.").is_none());
+        assert!(verification_for("Le nom est Fil. Réponds en 12 lettres et 5 mots.").is_none());
+        assert_eq!(
+            verification_for("Un banc de 18 places accueille déjà 13 invités."),
+            Some(COMPACT)
+        );
+        assert_eq!(
+            verification_for("Le ruban est gris. Le ruban devient bleu."),
+            Some(COMPACT)
+        );
+        assert_eq!(
+            verification_for("Anne suit Léon. Paul court. Hugo attend."),
+            Some(VALIDATION)
+        );
+    }
+
+    #[test]
+    fn late_evidence_can_expand_a_single_comparison() {
+        let pair = "Le ruban est gris. Le ruban devient bleu.";
+        for extra in ["Le ruban devient bleu.", "Recopie « 2 3 4 »."] {
+            assert_eq!(verification_for(&format!("{pair} {extra}")), Some(COMPACT));
+        }
+        assert_eq!(
+            verification_for(&format!("{pair} Une teinture le rend vert.")),
+            Some(VALIDATION)
+        );
+        assert_eq!(
+            verification_for("Il y a 9, 7 et 11 éléments."),
+            Some(VALIDATION)
+        );
+        assert_eq!(
+            verification_for("Il y a 9, 7 et 9 éléments."),
+            Some(COMPACT)
+        );
     }
 
     #[test]
@@ -400,8 +427,19 @@ mod tests {
         assert_eq!(buffered.temperature, complete.temperature);
         assert_eq!(buffered.thinking_level, complete.thinking_level);
         assert!(buffered.prompt.starts_with(&format!("{long}\n\n{long}\n")));
-        assert!(buffered.prompt.ends_with(VALIDATION));
+        assert!(buffered.prompt.ends_with(COMPACT));
         assert!(complete.prompt.ends_with(crate::answer_format::STRICT));
+        let dense = format!("Une autre option est retenue. {long}");
+        let plan = Reply::prepare(&[], &dense);
+        let mut limited = complete.clone();
+        limited.prompt = plan.model_input();
+        limited.max_tokens = Some(96);
+        let expanded = plan.checked_input(&dense, &limited).unwrap();
+        assert_eq!(expanded.prompt, format!("{dense}\n\n{dense}\n{VALIDATION}"));
+        assert_eq!(expanded.max_tokens, limited.max_tokens);
+        assert_eq!(expanded.system_prompt, limited.system_prompt);
+        assert_eq!(expanded.temperature, limited.temperature);
+        assert_eq!(expanded.thinking_level, limited.thinking_level);
         for label in ["RÉSULTAT:", "**Résultat** :", "__résultat__:"] {
             let quoted = format!("Le libellé est « {label} ». {long}");
             let plan = Reply::prepare(&[], &quoted);
