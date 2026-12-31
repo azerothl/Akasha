@@ -26,8 +26,13 @@ fn field<'a>(row: &mut &'a str) -> Option<&'a str> {
 // cannot silently move an element.
 fn value<'a>(row: &mut &'a str, attr: &str) -> Option<&'a str> {
     let token = field(row)?;
-    let named =
-        |name: &str| name == attr || matches!((name, attr), ("w", "width") | ("h", "height"));
+    let named = |name: &str| {
+        name == attr
+            || matches!(
+                (name, attr),
+                ("w", "width") | ("h", "height") | ("anchor" | "ancrage", "text-anchor")
+            )
+    };
     if named(token) {
         field(row)
     } else if let Some((name, val)) = token.split_once('=') {
@@ -84,8 +89,110 @@ fn paint(value: &str) -> Option<&str> {
     valid.then_some(value)
 }
 
-fn text(out: &mut String, mut row: &str) -> Option<()> {
-    let anchor = field(&mut row)?;
+// Compact drawings have no font metrics. For default black lettering,
+// estimate a horizontal footprint in ems at the SVG default font size.
+// An explicitly painted label is left alone. Where a preceding dark
+// shape obscures the label, look for the closest clear space on the
+// same baseline. Neither the primitive dimensions nor the data change.
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: f64,
+    right: f64,
+    top: f64,
+    bottom: f64,
+}
+
+impl Bounds {
+    fn shape(tag: &str, values: [f64; 4], color: &str) -> Option<Self> {
+        // Only handle opaque fills that are unambiguously dark.
+        let dark = match color.strip_prefix('#') {
+            Some(rgb) if rgb.len() == 6 => rgb.as_bytes().chunks_exact(2).all(|c| c[0] <= b'4'),
+            Some(rgb) if rgb.len() == 3 => rgb.bytes().all(|c| c <= b'4'),
+            _ => color.eq_ignore_ascii_case("black"),
+        };
+        if !dark {
+            return None;
+        }
+        let [x, y, a, b] = values;
+        let (left, top, right, bottom) = match tag {
+            "rect" => (x, y, x + a, y + b),
+            "circle" => (x - a, y - a, x + a, y + a),
+            "ellipse" => (x - a, y - b, x + a, y + b),
+            _ => return None,
+        };
+        (left < right && top < bottom).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
+fn contrast(
+    out: &mut String,
+    canvas: f64,
+    shapes: &[Bounds],
+    x: f64,
+    y: f64,
+    anchor: &str,
+    label: &str,
+) {
+    if shapes.is_empty() {
+        return;
+    }
+    const EM: f64 = 16.;
+    const GAP: f64 = EM / 4.;
+    let width = label
+        .chars()
+        .map(|ch| match ch {
+            ' ' | 'i' | 'l' | 'I' | '.' | ',' => 0.32,
+            'W' | 'M' | 'w' | 'm' => 1.,
+            c if c.is_uppercase() => 0.8,
+            c if c.is_ascii() => 0.56,
+            _ => 1.,
+        })
+        .sum::<f64>()
+        * EM;
+    let left = x - match anchor {
+        "middle" => width / 2.,
+        "end" => width,
+        _ => 0.,
+    };
+    let band = |s: &&Bounds| y - EM < s.bottom && y + EM / 4. > s.top;
+    let clear = |start: f64| {
+        shapes
+            .iter()
+            .filter(band)
+            .all(|s| start + width <= s.left || start >= s.right)
+    };
+    if clear(left) {
+        return;
+    }
+    let best = shapes
+        .iter()
+        .filter(band)
+        .flat_map(|s| [s.left - GAP - width, s.right + GAP])
+        .filter(|&p| p >= 0. && p + width <= canvas && clear(p))
+        .min_by(|a, b| (a - left).abs().total_cmp(&(b - left).abs()));
+    // Don't detach a label from the feature it describes.
+    if let Some(position) = best.filter(|p| (p - left).abs() <= width + GAP) {
+        let _ = write!(out, r#" dx="{:.2}""#, position - left);
+    } else {
+        // No clear interval: keep the original position and add a light
+        // keyline around bold dark glyphs. Do not remove any label.
+        out.push_str(r#" font-weight="bold" stroke="white" stroke-width="0.7""#);
+    }
+}
+
+fn text(
+    out: &mut String,
+    mut row: &str,
+    canvas: f64,
+    shapes: &[Bounds],
+    position: [f64; 4],
+) -> Option<()> {
+    let anchor = value(&mut row, "text-anchor")?;
     if !matches!(anchor, "start" | "middle" | "end") {
         return None;
     }
@@ -98,6 +205,8 @@ fn text(out: &mut String, mut row: &str) -> Option<()> {
         };
         let fill = paint(option.strip_prefix("fill=")?)?;
         write!(out, r#" fill="{fill}""#).ok()?;
+    } else {
+        contrast(out, canvas, shapes, position[0], position[1], anchor, row);
     }
     if row.trim().is_empty() {
         return None;
@@ -160,6 +269,8 @@ pub(super) fn expand(body: &str) -> Option<String> {
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"#
     );
+    let mut shapes = Vec::new();
+    let canvas = w.parse::<f64>().ok()?;
     for (i, mut row) in rows.enumerate() {
         if i >= MAX_ELEMENTS
             || row
@@ -178,19 +289,24 @@ pub(super) fn expand(body: &str) -> Option<String> {
             _ => return None,
         };
         write!(svg, "\n<{tag}").ok()?;
-        for &attr in attrs {
+        let mut geometry = [0.0; 4];
+        for (index, &attr) in attrs.iter().enumerate() {
             let min = match attr {
                 "width" | "height" | "r" | "rx" | "ry" => 0.,
                 _ => -8192.,
             };
             let value = number(&mut row, attr, min, 8192.)?;
+            geometry[index] = value.parse().ok()?;
             write!(svg, r#" {attr}="{value}""#).ok()?;
         }
         if tag == "text" {
-            text(&mut svg, row)?;
+            text(&mut svg, row, canvas, &shapes, geometry)?;
         } else {
             let attr = if tag == "line" { "stroke" } else { "fill" };
             let color = paint(value(&mut row, attr)?)?;
+            if let Some(bounds) = Bounds::shape(tag, geometry, color) {
+                shapes.push(bounds);
+            }
             if !row.is_empty() {
                 return None;
             }
@@ -204,6 +320,47 @@ pub(super) fn expand(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_label_avoids_dark_ink_without_changing_the_data() {
+        let shifted = expand("svg 320 88\nrect 2 3 92 32 #111\ntext 94 22 middle Flux 24").unwrap();
+        assert!(shifted.contains(r#"<rect x="2" y="3" width="92" height="32""#));
+        assert!(shifted.contains(r#"<text x="94" y="22" text-anchor="middle" dx=""#));
+        assert!(shifted.contains(">Flux 24</text>"));
+        let explicit =
+            expand("svg 320 88\ncircle 60 40 38 black\ntext 60 45 middle fill=white ABC").unwrap();
+        assert!(!explicit.contains(" dx=") && !explicit.contains("stroke="));
+        let clear = expand("svg 100 50\nrect 0 0 90 8 #000\ntext 50 42 middle Lettre").unwrap();
+        assert!(!clear.contains(" dx=") && !clear.contains("stroke="));
+    }
+
+    #[test]
+    fn implicit_label_remains_on_canvas_when_no_clear_space_is_available() {
+        let svg = expand("svg 120 48\nrect 0 0 120 48 black\ntext 60 30 middle Port").unwrap();
+        assert!(svg.contains(r#"stroke="white""#) && !svg.contains(" dx="));
+        let svg = expand(
+            "svg 240 48\nrect 0 0 100 48 black\nrect 175 0 65 48 #000000\ntext 192 30 end 10",
+        )
+        .unwrap();
+        assert!(svg.contains(r#"dx="-"#));
+    }
+    #[test]
+    fn accepts_named_anchors_but_not_invented_coordinates() {
+        let expected = expand("svg 320 88\ntext 26 45 start Test").unwrap();
+        for token in ["ancrage start", "anchor=start", "text-anchor start"] {
+            assert_eq!(
+                expand(&format!("svg 320 88\ntext x=26 y=45 {token} Test")).unwrap(),
+                expected
+            );
+        }
+        for row in [
+            "text x=26 anchor=start Test",
+            "text 26 45 bogus start Test",
+            "rect 1 5 9 black",
+        ] {
+            assert!(expand(&format!("svg 320 88\n{row}")).is_none());
+        }
+    }
 
     #[test]
     fn preserves_primitives_order_and_literal_values() {

@@ -59,6 +59,13 @@ fn blocks(mut rest: &str) -> Option<Vec<(&str, &str)>> {
         rest = after[end..]
             .split_once('\n')
             .map_or("", |(_, v)| v.trim_start());
+        // A standalone Markdown divider between two fences belongs to
+        // neither body. Never skip leading/trailing prose or dividers.
+        if let Some((line, next)) = rest.split_once('\n') {
+            if line.trim() == "---" && next.trim_start().starts_with("```") {
+                rest = next.trim_start();
+            }
+        }
     }
     Some(parts)
 }
@@ -393,6 +400,23 @@ mod tests {
             preferred_task_type: None,
             system_prompt: None,
             image_data_urls: None,
+        }
+    }
+
+    #[test]
+    fn accepts_only_inter_block_thematic_breaks() {
+        let a = "```md\nA\n---\nB\n```";
+        let b = "```json\n{}\n```";
+        assert_eq!(
+            blocks(&format!("{a}\r\n --- \r\n\n{b}")).unwrap(),
+            [("md", "A\n---\nB\n"), ("json", "{}\n")]
+        );
+        for s in [
+            format!("{a}\n---"),
+            format!("---\n{a}"),
+            format!("{a}\n---\nNote\n{b}"),
+        ] {
+            assert!(blocks(&s).is_none());
         }
     }
 
