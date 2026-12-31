@@ -5,11 +5,29 @@ use regex::Regex;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-fn prose(tag: &str) -> bool {
+pub(super) fn prose(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
         "md" | "markdown" | "text" | "txt" | "plaintext"
     )
+}
+
+pub(super) fn table(s: &str) -> Option<(csv::StringRecord, Vec<csv::StringRecord>)> {
+    // Read only unambiguous tables with a header. A semicolon file
+    // can contain comma decimals and quoted separators.
+    let mut candidates = [b';', b',', b'\t'].into_iter().filter_map(|d| {
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(d)
+            .from_reader(s.as_bytes());
+        let keys = reader.headers().ok()?.clone();
+        if keys.len() < 2 {
+            return None;
+        }
+        let rows = reader.records().collect::<Result<Vec<_>, _>>().ok()?;
+        Some((keys, rows))
+    });
+    let candidate = candidates.next()?;
+    candidates.next().is_none().then_some(candidate)
 }
 
 fn single(spec: &str) -> bool {
@@ -192,25 +210,9 @@ impl Claims {
     }
 
     fn csv(&mut self, s: &str) {
-        // Read only unambiguous tables with a header. A semicolon file
-        // can contain comma decimals and quoted separators.
-        let mut candidates = [b';', b',', b'\t'].into_iter().filter_map(|d| {
-            let mut reader = csv::ReaderBuilder::new()
-                .delimiter(d)
-                .from_reader(s.as_bytes());
-            let keys = reader.headers().ok()?.clone();
-            if keys.len() < 2 {
-                return None;
-            }
-            let rows = reader.records().collect::<Result<Vec<_>, _>>().ok()?;
-            Some((keys, rows))
-        });
-        let Some((keys, rows)) = candidates.next() else {
+        let Some((keys, rows)) = table(s) else {
             return;
         };
-        if candidates.next().is_some() {
-            return;
-        }
         for row in rows {
             let mut labels = Vec::new();
             let mut numbers = Vec::new();

@@ -10,6 +10,38 @@ use std::sync::LazyLock;
 // unchanged for the fallback, the user-visible stream and persisted history.
 const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
 
+// Spending tokens on a private verification line is useful if there are
+// competing operands, linked statements or several independent premises.
+// Length (including quotations or format instructions) alone says little.
+// Only inspect the current request. Never rehydrate a masked input here.
+fn interacting_evidence(user: &str) -> bool {
+    use std::collections::BTreeSet;
+
+    let facts = super::declaration(user);
+    let mut statements = BTreeSet::new();
+    let mut anchors = BTreeSet::new();
+    let mut quantities = BTreeSet::new();
+    for (statement, _) in super::sentences(&facts) {
+        let plain = super::QUOTED.replace_all(statement, " ");
+        let plain = plain.trim().trim_end_matches(['.', '!', '?']).trim();
+        if plain.is_empty() || !statements.insert(plain.to_lowercase()) {
+            continue;
+        }
+        let words = super::terms(plain);
+        for term in words {
+            if term.chars().any(|c| c.is_ascii_digit()) {
+                quantities.insert(term);
+            } else if term.len() > 3 && !anchors.insert(term) {
+                return true;
+            }
+        }
+        if quantities.len() >= 2 || statements.len() >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
 impl Reply {
     pub(crate) fn checked_input(
         &self,
@@ -29,7 +61,7 @@ impl Reply {
             return None;
         }
         let plain = super::QUOTED.replace_all(user, "…");
-        if super::sentences(&plain).len() < 3 {
+        if super::sentences(&plain).len() < 3 || !interacting_evidence(user) {
             return None;
         }
         let source = request
@@ -260,6 +292,27 @@ mod tests {
     }
 
     #[test]
+    fn review_cost_depends_on_evidence_not_padding_or_literal_content() {
+        let padded = "Le ruban est gris. ".repeat(24) + "Quelle teinte ? Un seul mot.";
+        assert!(!interacting_evidence(&padded));
+        assert!(!interacting_evidence(
+            "Le titre est « 21 puis 17. 32 ? ». Recopie le titre."
+        ));
+        assert!(!interacting_evidence(
+            "Le nom est Fil. Réponds en 12 lettres et 5 mots."
+        ));
+        assert!(interacting_evidence(
+            "Un banc de 18 places accueille déjà 13 invités."
+        ));
+        assert!(interacting_evidence(
+            "Le ruban est gris. Le ruban devient bleu."
+        ));
+        assert!(interacting_evidence(
+            "Anne suit Léon. Paul court. Hugo attend."
+        ));
+    }
+
+    #[test]
     fn public_result_requires_a_single_complete_safe_field() {
         assert_eq!(
             public_field("", "A + B = 9\nRÉSULTAT : 9").as_deref(),
@@ -305,6 +358,7 @@ mod tests {
         let long = format!(
             "{} Indique le terme retenu. Un seul mot.",
             "Plusieurs solutions sont possibles. ".repeat(10)
+                + "La première exclut deux solutions."
         );
         let reply = Reply::prepare(&[], &long);
         let mut complete = req.clone();

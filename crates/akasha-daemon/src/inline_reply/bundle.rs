@@ -1,9 +1,12 @@
 //! Generic fenced deliverables. Extract a presentation contract from the
 //! current turn only. No subject vocabulary, answer keys or formulas here.
 mod consistency;
+mod sheet;
 use super::{privacy::Privacy, review::usable};
 use akasha_llm::CompletionRequest;
 use regex::Regex;
+use sheet::Sheet;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 // Apply the same editorial contract to every writer, including revisions.
@@ -86,7 +89,8 @@ fn blocks(mut rest: &str) -> Option<Vec<(&str, &str)>> {
 // body verbatim. It cannot replace a different block or introduce a new tag.
 pub(crate) struct Prepared<'a> {
     tag: &'a str,
-    body: &'a str,
+    original: &'a str,
+    body: Cow<'a, str>,
 }
 
 pub(crate) struct Bundle<'a> {
@@ -95,7 +99,7 @@ pub(crate) struct Bundle<'a> {
     tags: Vec<&'a str>,
     parts: Vec<&'a str>,
     split: bool,
-    shape_math: bool,
+    formulas: bool,
 }
 
 impl<'a> Bundle<'a> {
@@ -146,7 +150,7 @@ impl<'a> Bundle<'a> {
             tags,
             parts,
             split: false,
-            shape_math: false,
+            formulas: false,
         })
     }
 
@@ -177,7 +181,7 @@ impl<'a> Bundle<'a> {
                 .iter()
                 .enumerate()
                 .all(|(i, label)| job.tags[..i].iter().all(|t| !t.eq_ignore_ascii_case(label)));
-        job.shape_math = job.split
+        job.formulas = job.split
             && !request.prompt.contains(super::vector::CALC)
             && !request
                 .system_prompt
@@ -212,9 +216,15 @@ impl<'a> Bundle<'a> {
             if tags.iter().any(|tag| tag.eq_ignore_ascii_case("svg")) {
                 probe.prompt.push('\n');
                 probe.prompt.push_str(super::vector::GUIDE);
-                if self.shape_math {
-                    probe.prompt.push_str("\nPour une dimension calculée de forme, donne l’expression entière exacte sans espaces entre @{ et } à la place du nombre. Opérateurs + - * / et parenthèses. Jamais dans une ligne text.");
+            }
+            if self.formulas {
+                probe.prompt.push_str("\nDans le premier bloc, remplace chaque entier calculé par @{expression} sans guillemets. Le moteur calcule ces entiers avant livraison. Opérations exactes sans espaces avec + - * / % et parenthèses.");
+                if tags[0].eq_ignore_ascii_case("csv") {
+                    probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers du CSV par leurs coordonnées de tableur (ligne 1 = en-tête), par exemple @{B2}, @{B2+B3} ou @{B2*5}.");
+                } else {
+                    probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers de l’objet JSON par leur clé exacte, par exemple @{clé} ou @{clé*5}.");
                 }
+                probe.prompt.push_str(" Aucune référence dans le premier bloc. Pour le reste écris les valeurs finales.");
             }
             // Repeat only a short, already masked source as data. With
             // long presentation requirements this keeps the operands near
@@ -265,6 +275,22 @@ impl<'a> Bundle<'a> {
             .map(|(slot, _)| slot)
     }
 
+    fn source_block<'b>(&self, tag: &'b str, original: &'b str) -> Option<Prepared<'b>> {
+        let body = if self.formulas {
+            Sheet::default().project(tag, original)?
+        } else {
+            Cow::Borrowed(original)
+        };
+        if !valid_data(tag, &body) {
+            return None;
+        }
+        Some(Prepared {
+            tag,
+            original,
+            body,
+        })
+    }
+
     fn prepared<'b>(&self, draft: &'b str, privacy: &Privacy) -> Option<Prepared<'b>> {
         let slot = self.data_slot()?;
         if draft.len() > 4096 || !usable(draft) || privacy.contains(draft) {
@@ -275,19 +301,20 @@ impl<'a> Bundle<'a> {
             .into_iter()
             .filter(|(tag, _)| tag.eq_ignore_ascii_case(self.tags[slot]));
         let (tag, body) = matches.next()?;
-        if matches.next().is_some() || !valid_data(tag, body) {
+        let source = self.source_block(tag, body)?;
+        if matches.next().is_some() || privacy.contains(&source.body) {
             return None;
         }
         // A scalar or an empty container can be an intentional result,
         // but is not a useful shared table for generating the other parts.
         if tag.eq_ignore_ascii_case("json") {
-            match crate::orchestration_acceptance::parse_strict_json(body.as_bytes()).ok()? {
+            match crate::orchestration_acceptance::parse_strict_json(source.body.as_bytes()).ok()? {
                 serde_json::Value::Object(map) if !map.is_empty() => (),
                 serde_json::Value::Array(items) if !items.is_empty() => (),
                 _ => return None,
             }
         }
-        Some(Prepared { tag, body })
+        Some(source)
     }
 
     // Only the usual finalisation path may publish the response. A split
@@ -346,19 +373,33 @@ impl<'a> Bundle<'a> {
         if parts.len() + 1 != self.tags.len() && parts.len() != self.tags.len() {
             return None;
         }
+        // Bind once, before rendering any view, even when the requested
+        // final order puts the source last. A replacement is bound anew.
+        let sheet = if self.formulas && rest.contains(super::vector::CALC) {
+            Some(Sheet::read(data.tag, &data.body)?)
+        } else {
+            None
+        };
         let mut out = String::new();
         for (tag, spec) in self.tags.iter().zip(&self.parts) {
             let mut matching = parts
                 .iter()
                 .filter(|(label, _)| tag.eq_ignore_ascii_case(label));
             let body = if tag.eq_ignore_ascii_case(data.tag) {
-                if parts.len() == self.tags.len() && matching.next()?.1.trim() != data.body.trim() {
+                if parts.len() == self.tags.len()
+                    && matching.next()?.1.trim() != data.original.trim()
+                {
                     return None;
                 }
-                data.body
+                Cow::Borrowed(data.body.as_ref())
             } else {
-                matching.next()?.1
+                let body = matching.next()?.1;
+                match &sheet {
+                    Some(sheet) => sheet.project(tag, body)?,
+                    None => Cow::Borrowed(body),
+                }
             };
+            let body = body.as_ref();
             if structured(tag) && !valid_data(tag, body) {
                 return None;
             }
@@ -366,9 +407,16 @@ impl<'a> Bundle<'a> {
                 .eq_ignore_ascii_case("svg")
                 .then(|| super::vector::restore_canvas(spec, body))
                 .flatten();
+            if sheet.is_some()
+                && tag.eq_ignore_ascii_case("svg")
+                && super::vector::primitive_rows(body)
+                && canvas.is_none()
+            {
+                return None;
+            }
             let body = canvas.as_deref().unwrap_or(body);
             let resolved;
-            let body = if self.shape_math
+            let body = if self.formulas
                 && tag.eq_ignore_ascii_case("svg")
                 && super::vector::is_compact(body)
                 && body.contains(super::vector::CALC)
@@ -445,7 +493,7 @@ impl<'a> Bundle<'a> {
             let (tag, body) = *parts
                 .iter()
                 .find(|(t, _)| t.eq_ignore_ascii_case(data.tag))?;
-            return self.assemble(text, Prepared { tag, body });
+            return self.assemble(text, self.source_block(tag, body)?);
         }
         if parts.len() != self.tags.len() {
             return None;
@@ -641,6 +689,96 @@ mod tests {
     }
 
     #[test]
+    fn one_table_drives_text_structured_data_and_graphics_in_user_order() {
+        let q =
+            JOB.replace("toml", "csv") + "\n3. Bloc json — Somme du CSV.\n4. Bloc svg — Dessin.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let data = "```csv\nnom;taille\nNord;@{7*3-2}\nSud;8\n```";
+        let views = "```json\n{\"somme\":@{B2+B3}}\n```\n```md\nÉcart de @{B2-B3}.\n```\n```svg\nsvg 200 70\nrect 2 4 @{B2*3} 10 blue\ntext 5 41 start Nord @{B2}\n```";
+        let draft = format!("{data}\n{views}");
+        let policy = Privacy::default();
+        let result = job.complete(&draft, &policy).unwrap();
+        let rendered = finish(&q, &result).unwrap();
+        assert!(rendered.starts_with("```md\nÉcart de 11."));
+        assert!(rendered.contains("Nord;19\nSud;8") && rendered.contains(r#"{"somme":27}"#));
+        assert!(rendered.contains(r#"width="57""#) && rendered.contains(">Nord 19</text>"));
+        assert!(!rendered.contains("@{"));
+        for bad in [
+            "B9",
+            "B1",
+            "A2",
+            "B2/0",
+            "B2/2",
+            "B2+unknown",
+            "B2+9223372036854775807",
+        ] {
+            assert!(job
+                .complete(&draft.replace("B2-B3", bad), &policy)
+                .is_none());
+        }
+        let (writer, prepared) = job.writer(&req, &draft, &policy);
+        assert!(writer.prompt.contains("Nord;19") && !writer.prompt.contains("@{"));
+        let revised = job
+            .reviewed(&draft.replace("7*3-2", "5*4"), prepared)
+            .unwrap();
+        assert!(revised.contains("Nord;20") && revised.contains("Écart de 12."));
+    }
+
+    #[test]
+    fn named_fields_are_typed_and_local_to_the_current_draft() {
+        let q = JOB.replace("toml", "json");
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let policy = Privacy::default();
+        let draft = "```json\n{\"longueur\":@{(6+3)*2},\"libellé\":\"008\"}\n```\n```md\nDouble de la longueur = @{longueur*2}.\n```";
+        let result = job.complete(draft, &policy).unwrap();
+        assert!(result.contains(r#"{"longueur":18,"libellé":"008"}"#));
+        assert!(result.contains("Double de la longueur = 36."));
+        assert!(job
+            .complete(&draft.replace("longueur*2", "libellé"), &policy)
+            .is_none());
+        assert!(job
+            .complete(&draft.replace("(6+3)*2", "longueur"), &policy)
+            .is_none());
+        let literal = request(&format!("Texte littéral @{{longueur}}\n{q}"));
+        let guarded = Bundle::for_request(&reply, &q, &literal).unwrap();
+        let plain = draft.replace("@{(6+3)*2}", "12");
+        assert!(guarded
+            .complete(&plain, &policy)
+            .unwrap()
+            .contains("@{longueur*2}"));
+    }
+
+    #[test]
+    fn numeric_slots_do_not_rewrite_fragments_strings_headers_or_ids() {
+        let sheet = Sheet::default();
+        for bad in [
+            r#"{"x":"a,@{3+2},b"}"#,
+            r#"{"x":1@{3+2}}"#,
+            r#"{"x":@{3+2}0}"#,
+            r#"{"x":@{2/3}}"#,
+        ] {
+            assert!(sheet.project("json", bad).is_none(), "{bad}");
+        }
+        for bad in ["k;@{6+3}\na;7", "x;y\na;v,@{4*4},k", "x;y\na;\"@{4*4}\""] {
+            assert!(sheet.project("csv", bad).is_none(), "{bad}");
+        }
+        let codes = Sheet::read("csv", "x;y\na;012\nb;9").unwrap();
+        assert!(codes.project("md", "@{B2}").is_none());
+        assert_eq!(codes.project("md", "@{B3}").unwrap(), "9");
+        assert!(codes
+            .project("svg", "<svg><text>@{B3}</text></svg>")
+            .is_none());
+        assert_eq!(
+            codes.project("svg", "rect 1 4 @{B3*2} 7 red").unwrap(),
+            "rect 1 4 18 7 red"
+        );
+    }
+
+    #[test]
     fn exact_shape_dimensions_never_rewrite_labels_or_user_expressions() {
         let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Dessine la série.";
         let reply = super::super::Reply::prepare(&[], &q);
@@ -672,7 +810,7 @@ mod tests {
         }
         let literal = request(&format!("Littéral @{{8+4}}\n{q}"));
         let guarded = Bundle::for_request(&reply, &q, &literal).unwrap();
-        assert!(!guarded.shape_math && guarded.complete(&draft, &policy).is_none());
+        assert!(!guarded.formulas && guarded.complete(&draft, &policy).is_none());
     }
 
     #[test]

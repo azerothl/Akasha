@@ -17,16 +17,18 @@ const MAX_ELEMENTS: usize = 128;
 
 pub(super) const CALC: &str = "@{";
 
+pub(super) fn primitive_rows(body: &str) -> bool {
+    matches!(
+        body.split_whitespace().next(),
+        Some("rect" | "line" | "circle" | "ellipse" | "text")
+    )
+}
+
 // A compact drawing may omit its first row. Only a literal pair of
 // root attributes at the start of this block's own specification can
 // supply it. Never infer the canvas from primitive sizes or viewBox.
 pub(super) fn restore_canvas(spec: &str, body: &str) -> Option<String> {
-    if body.len() > MAX_BYTES
-        || !matches!(
-            body.split_whitespace().next(),
-            Some("rect" | "line" | "circle" | "ellipse" | "text")
-        )
-    {
+    if body.len() > MAX_BYTES || !primitive_rows(body) {
         return None;
     }
     static ROOT: LazyLock<Regex> = LazyLock::new(|| {

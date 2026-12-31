@@ -70,14 +70,15 @@ impl Formula<'_> {
 
 /// Standalone expression for a numeric slot. No bindings, code or state.
 pub(super) fn integer(expr: &str) -> Option<i64> {
+    bound_integer(expr, &BTreeMap::new())
+}
+
+/// Shared by numeric slots bound to one validated source table.
+pub(super) fn bound_integer(expr: &str, names: &BTreeMap<&str, i64>) -> Option<i64> {
     if expr.len() > 96 {
         return None;
     }
-    let names = BTreeMap::new();
-    let mut formula = Formula {
-        rest: expr,
-        names: &names,
-    };
+    let mut formula = Formula { rest: expr, names };
     let value = formula.parse(0, 0)?;
     formula.rest.trim().is_empty().then_some(value)
 }

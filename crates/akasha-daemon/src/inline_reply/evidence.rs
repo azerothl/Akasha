@@ -76,6 +76,48 @@ struct Mentions {
 struct Register {
     facts: Vec<Fact>,
     groups: BTreeMap<String, Mentions>,
+    topical: bool,
+}
+
+/// A literal overlap is a possible dependency, not a replacement instruction.
+/// Row numbers here are internal. Only retained source turns may reach the model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Revision {
+    source: usize,
+    change: usize,
+}
+
+// Additional discourse cues for ranking only. Quoted labels and negations
+// must not turn a statement into a revision, and the wording of a change is
+// not itself evidence that two records refer to the same subject.
+static REVISION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:je change|je modifie|nous modifions|nous changeons|en réalité)\b")
+        .unwrap()
+});
+
+// Use the same retrieval view for earlier statements and the question. A date
+// is an opaque key: do not confuse unrelated events from the same year, infer
+// a locale, or change a date in the text sent to the model.
+fn topic_keys(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    static ELISION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\pL['’]\b").unwrap());
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4})\b").unwrap()
+    });
+    let plain = ELISION.replace_all(text, " ");
+    let plain = REVISION.replace_all(&plain, " ");
+    let mut dates = BTreeSet::new();
+    let masked = DATE.replace_all(&plain, |caps: &regex::Captures<'_>| {
+        let value = caps.get(0).unwrap();
+        // A date-like suffix can belong to a larger identifier.
+        if plain[..value.start()].ends_with('-') || plain[value.end()..].starts_with('-') {
+            return value.as_str().to_owned();
+        }
+        dates.insert(value.as_str().to_owned());
+        " ".to_owned()
+    });
+    let (mut words, references) = keys(&masked);
+    words.extend(dates);
+    (words, references)
 }
 
 fn keys(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -111,13 +153,24 @@ fn keys(text: &str) -> (BTreeSet<String>, BTreeSet<String>) {
 
 impl Register {
     fn replay(history: &[&str]) -> Self {
-        let mut register = Self::default();
+        Self::index(history, false)
+    }
+
+    fn index(history: &[&str], topical: bool) -> Self {
+        let mut register = Self {
+            topical,
+            ..Self::default()
+        };
         for (i, text) in history.iter().enumerate() {
             let fact = declaration(text);
             if fact.is_empty() {
                 continue;
             }
-            let (words, references) = keys(&fact);
+            let (words, references) = if topical {
+                topic_keys(&fact)
+            } else {
+                keys(&fact)
+            };
             for word in words {
                 let reference = references.contains(&word);
                 let group = register.groups.entry(word).or_default();
@@ -125,17 +178,78 @@ impl Register {
                 group.reference |= reference;
             }
             let turn = i + 1;
+            let mut kind = Kind::from_source(&fact);
+            if topical
+                && kind == Kind::Statement
+                && REVISION.is_match(&QUOTED.replace_all(&fact, " "))
+            {
+                kind = Kind::Update;
+            }
             register.facts.push(Fact {
                 turn,
-                kind: Kind::from_source(&fact),
+                kind,
                 line: serde_json::json!([turn, fact]).to_string(),
             });
         }
         register
     }
 
+    /// Connect a changed statement to earlier versions through shared
+    /// distinctive terms. Consider only consecutive occurrences of each term
+    /// so the number of candidate edges is bounded by the posting lists.
+    fn revisions(&self) -> Vec<Revision> {
+        let mut support = BTreeMap::new();
+        let mut identified = vec![false; self.facts.len()];
+        for (word, group) in &self.groups {
+            let identifier = group.reference && word.chars().any(char::is_numeric);
+            if identifier {
+                for &row in &group.rows {
+                    identified[row] = true;
+                }
+            }
+            if !(identifier
+                || self.distinctive(word, group)
+                || (group.reference && group.rows.len() <= (self.facts.len() / 4).max(4)))
+            {
+                continue;
+            }
+            for pair in group.rows.windows(2) {
+                let (source, change) = (pair[0], pair[1]);
+                if self.facts[change].kind == Kind::Statement {
+                    continue;
+                }
+                let entry = support.entry((change, source)).or_insert((false, 0usize));
+                entry.0 |= identifier;
+                entry.1 += (if group.reference { 4096 } else { 1024 }) / group.rows.len();
+            }
+        }
+        // A shared property alone is not enough to suggest a revision
+        // between two records carrying different identifiers.
+        let mut best = vec![(false, 0); self.facts.len()];
+        support.retain(|&(change, source), weight| {
+            if identified[source] && identified[change] && !weight.0 {
+                return false;
+            }
+            best[change] = best[change].max(*weight);
+            true
+        });
+        support
+            .into_iter()
+            .filter(|&((change, _), weight)| weight == best[change])
+            .map(|((change, source), _)| Revision { source, change })
+            .collect()
+    }
+
+    fn query_words(&self, query: &str) -> BTreeSet<String> {
+        if self.topical {
+            topic_keys(query).0
+        } else {
+            keys(query).0
+        }
+    }
+
     fn priority(&self, query: &str) -> Vec<usize> {
-        self.rank(&keys(query).0, false)
+        self.rank(&self.query_words(query), false)
     }
 
     fn rank(&self, words: &BTreeSet<String>, topical: bool) -> Vec<usize> {
@@ -226,9 +340,11 @@ impl Register {
         let anchors = words
             .iter()
             .filter(|word| {
-                self.groups
-                    .get(*word)
-                    .is_some_and(|group| group.reference || self.distinctive(word, group))
+                self.groups.get(*word).is_some_and(|group| {
+                    group.reference
+                        || self.distinctive(word, group)
+                        || (group.rows.len() <= 2 && word.contains(['/', '.', '-']))
+                })
             })
             .take(2)
             .count();
@@ -239,7 +355,7 @@ impl Register {
     // A chain is a reading aid. It lists literal mentions in source order,
     // including ordinary statements, without resolving aliases or attributes.
     fn chains(&self, query: &str, scores: &[usize]) -> Vec<&[usize]> {
-        let (words, _) = keys(query);
+        let words = self.query_words(query);
         // A shared property in the question must not pull other named
         // subjects ahead of a specifically requested reference.
         let named = words
@@ -306,6 +422,32 @@ impl Register {
         guide
     }
 
+    fn revision_guide(&self, links: &[Revision], kept: &[usize], room: usize) -> String {
+        let mut pairs = Vec::new();
+        for &Revision { source, change } in links.iter().rev() {
+            if kept.binary_search(&source).is_ok() && kept.binary_search(&change).is_ok() {
+                pairs.push((self.facts[change].turn, self.facts[source].turn));
+                if pairs.len() == 6 {
+                    break;
+                }
+            }
+        }
+        if pairs.is_empty() {
+            return String::new();
+        }
+        pairs.sort_unstable();
+        let pairs = pairs
+            .into_iter()
+            .map(|(change, source)| format!("{source}→{change}"))
+            .collect::<Vec<_>>();
+        let hint = format!(" Liens possibles entre tours (source→révision) {}. Vérifie le sujet et la période de chaque modification. Garde les propriétés inchangées et recalcule ce qui dépend des autres.", pairs.join(", "));
+        if hint.len() <= room {
+            hint
+        } else {
+            String::new()
+        }
+    }
+
     fn render(&self, query: &str, budget: usize) -> String {
         self.render_selected(query, budget, None, false)
     }
@@ -327,9 +469,27 @@ impl Register {
         let mut room = budget.saturating_sub(header.len());
         let mut order: Vec<_> = (0..self.facts.len()).collect();
         let mut index = String::new();
+        let mut links = Vec::new();
         if total > room || order.len() >= 6 || self.facts.iter().any(|f| f.kind != Kind::Statement)
         {
-            let scores = focus.unwrap_or_else(|| self.priority(query));
+            let mut scores = focus.unwrap_or_else(|| self.priority(query));
+            if focused {
+                links = self.revisions();
+                // Edges are sorted by change in source order. Follow later
+                // revisions of a relevant fact, then walk backwards to their
+                // prerequisites. Never spread a score back out from an
+                // ancestor to unrelated branches, or amplify a cycle.
+                for &Revision { source, change } in &links {
+                    scores[change] = scores[change].max(scores[source]);
+                }
+                for &Revision { source, change } in links.iter().rev() {
+                    scores[source] = scores[source].max(scores[change]);
+                }
+                links.retain(|link| scores[link.change] > 0);
+                // If many revisions survive, guide the reader to the most
+                // relevant ones first. The guide itself stays chronological.
+                links.sort_unstable_by_key(|link| (scores[link.change], link.change, link.source));
+            }
             let chains = self.chains(query, &scores);
             // Preserve a common reference's baseline and latest mention,
             // then its deltas. One extra keyword match on an intermediate
@@ -415,8 +575,9 @@ impl Register {
         }
         order.sort_unstable();
         if focused {
+            index = self.revision_guide(&links, &order, room);
             let hint = " Reconstitue les liens entre les faits. Pour chaque changement, recalcule les conséquences à partir des données corrigées.";
-            if hint.len() <= room {
+            if index.is_empty() && hint.len() <= room {
                 index.push_str(hint);
             }
         }
@@ -475,10 +636,9 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
         .unwrap_or(q);
     // An elided article or pronoun must not become a one-letter reference.
     // A standalone label such as “M” remains searchable.
-    static ELISION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\pL['’]\b").unwrap());
-    let (words, _) = keys(&ELISION.replace_all(query, " "));
+    let (words, _) = topic_keys(query);
     let cleaned: Vec<_> = h.iter().map(|text| subject(text)).collect();
-    let sources = Register::replay(&cleaned);
+    let sources = Register::index(&cleaned, true);
     if !sources.focus(&words, REPLY_BYTES) {
         let full = if cleaned.as_slice() == h {
             sources
@@ -500,6 +660,79 @@ mod tests {
             .skip(1)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn focused_reply_follows_revisions_beyond_the_topic_horizon_in_both_directions() {
+        let mut history =
+            vec!["Le bulletin régional est consultable dans toutes les bibliothèques."; 70];
+        history[1] = "La console porte le code K-12 depuis le 02/03/2025.";
+        history[16] = "K-12 devient Q-34.";
+        history[28] = "Correction. Q-34 devient B-56.";
+        history[37] = "Hypothèse. B-56 devient R-12.";
+        history[43] = "B-56 devient W-78.";
+        history[54] = "Je modifie W-78 en J-91 dans le répertoire.";
+        for question in [
+            "Quelle est la référence de la console K-12 ?",
+            "Quels sont les anciens codes de J-91 dans le répertoire ?",
+        ] {
+            let result = reply_timeline(&history, question, false);
+            assert!(result.len() <= REPLY_BYTES, "{result}");
+            let sources = rows(&result);
+            for n in [2, 17, 29, 44, 55] {
+                assert!(
+                    sources.contains(&(n, history[n - 1].to_owned())),
+                    "{result}"
+                );
+            }
+            assert!(
+                result
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .contains("2→17, 17→29, 29→44, 44→55"),
+                "{result}"
+            );
+            assert!(!result.contains("R-12"));
+        }
+    }
+
+    #[test]
+    fn revision_links_require_compatible_identifiers_and_visible_sources() {
+        let history = [
+            "AZ-1 contient un rubis.",
+            "Correction. AZ-2 contient un rubis.",
+            "Je change le contenu de AZ-1.",
+            "AZ-1 porte la mention « Je modifie ».",
+            "Je ne change pas AZ-1.",
+        ];
+        let register = Register::index(&history, true);
+        let links = register.revisions();
+        assert_eq!(
+            links,
+            [Revision {
+                source: 0,
+                change: 2
+            }]
+        );
+        assert!(register.revision_guide(&links, &[1, 2], 1024).is_empty());
+        assert!(register.revision_guide(&links, &[0, 2], 4).is_empty());
+        let guide = register.revision_guide(&links, &[0, 2], 1024);
+        assert!(guide.contains("1→3"));
+        assert!(!guide.contains("AZ-1"));
+    }
+
+    #[test]
+    fn topic_dates_are_literal_cues_without_shared_day_or_year_fragments() {
+        let source = "L’événement du 03/08/2030 est reporté au 2030-10-12.";
+        let (words, labels) = topic_keys(source);
+        assert!(words.contains("03/08/2030") && words.contains("2030-10-12"));
+        for part in ["03", "08", "2030", "10", "12", "l"] {
+            assert!(!words.contains(part), "{words:?}");
+        }
+        assert!(labels.is_empty());
+        assert!(topic_keys("Le repère L reste valable.").1.contains("l"));
+        assert!(topic_keys("Lot AB-2028-07-04").1.contains("ab-2028-07-04"));
     }
 
     #[test]

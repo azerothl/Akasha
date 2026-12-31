@@ -46,7 +46,7 @@ pub(super) async fn eligible(
     // Exclude just a stated actor's own activity, never the rest of the sentence.
     static ACTIVITY: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:(?:je|il|elle|on) (?:dessine|génère|crée)|",
+            r"(?i)\b(?:dessinent|génèrent|créent|(?:je|il|elle|on) (?:dessine|génère|crée)|",
             r"(?:je dois|je vais|nous devons|nous allons|(?:il|elle|on) (?:doit|va)|",
             r"dois-je|vais-je|(?:devons|allons)-nous|(?:doit|va-t)-(?:il|elle|on)) ",
             r"(?:dessiner|générer|créer)|(?:i|we) (?:must |have to |need to )?draw)\b"
@@ -367,7 +367,7 @@ fn evidence(
         if let Some(verb) = REWRITE.find(plain) {
             let (source, instruction) = plain.split_at(verb.start());
             if !source.trim().is_empty()
-                && !crate::api::compute_message_intent_flags(instruction).external_info
+                && transformation_is_local(source, instruction)
                 && matches!(reply_evidence(plain, false), Evidence::Supplied)
                 && matches!(reply_evidence(source, false), Evidence::Unknown)
             {
@@ -437,6 +437,44 @@ fn evidence(
         }
     }
     evidence
+}
+
+// An explicit rewrite can restate a source term in a conditional
+// formatting instruction. Only discount that *same* broad topic in the
+// condition. Keep the primary request, other clauses and resource checks.
+fn transformation_is_local(source: &str, instruction: &str) -> bool {
+    let topical = |s: &str| crate::api::compute_message_intent_flags(s).external_info;
+    if !topical(instruction) {
+        return true;
+    }
+    static CONDITION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:si|if)\b").unwrap());
+    let Some(boundary) = CONDITION.find(instruction) else {
+        return false;
+    };
+    let (main, clause) = instruction.split_at(boundary.start());
+    if topical(main)
+        || !inline_reply::explicit_output(main)
+        || clause
+            .trim_end_matches(['.', ' '])
+            .contains(['.', ';', '!', '\n'])
+    {
+        return false;
+    }
+    let source_words = source
+        .split(|c: char| !c.is_alphabetic())
+        .map(str::to_lowercase)
+        .collect::<std::collections::BTreeSet<_>>();
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\p{L}+\b").unwrap());
+    let mut discount = false;
+    let rest = WORD.replace_all(clause, |word: &regex::Captures<'_>| {
+        if topical(&word[0]) && source_words.contains(&word[0].to_lowercase()) {
+            discount = true;
+            "…".to_owned()
+        } else {
+            word[0].to_owned()
+        }
+    });
+    discount && !topical(&rest)
 }
 
 fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
@@ -788,6 +826,25 @@ mod tests {
             "Les prix sont affichés en yens. Réserve un billet. Résume en JSON brut.",
         ] {
             assert!(!eligible(request, "x", None).await, "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conditional_output_and_a_plural_statement_do_not_require_tools() {
+        for text in [
+            "Les horaires sont indiqués en heures pleines. Résume en JSON brut. Utilise null si les horaires manquent.",
+            "Sur 40 enfants, 21 dessinent. Combien restent dans le groupe ? Un entier seul.",
+        ] {
+            assert!(eligible(text, "x", None).await, "{text}");
+        }
+        for text in [
+            "Les horaires sont indiqués en heures pleines. Résume les horaires en JSON brut si besoin.",
+            "Les horaires sont fournis. Résume en JSON brut si les prix sont disponibles.",
+            "Les horaires sont indiqués. Résume en JSON brut si les horaires manquent et cherche les autres.",
+            "Sur 40 enfants, 21 dessinent. Dessine un portrait de chacun.",
+            "Les enfants dessinent. Dessinez un autre portrait. Un seul mot.",
+        ] {
+            assert!(!eligible(text, "x", None).await, "{text}");
         }
     }
 
