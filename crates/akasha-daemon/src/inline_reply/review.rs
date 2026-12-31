@@ -126,8 +126,16 @@ fn verified_integer(question: &str, check: &str, field: &str) -> Option<String> 
 }
 
 pub(crate) fn public_field(question: &str, output: &str) -> Option<String> {
+    // A buffered result label may be emphasized with or without its colon.
+    // Consume only paired markup on the label. Never eat the opening marker
+    // of the answer itself. Leave malformed and repeated envelopes to review.
     static MARKER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)^[ \t]*(?:\*\*)?résultat[ \t]*:[ \t]*(?:\*\*)?[ \t]*").unwrap()
+        Regex::new(concat!(
+            r"(?im)^[ \t]*(?:résultat[ \t]*:|",
+            r"\*\*résultat(?:\*\*[ \t]*:|[ \t]*:\*\*)|",
+            r"__résultat(?:__[ \t]*:|[ \t]*:__))"
+        ))
+        .unwrap()
     });
     let mut markers = MARKER.find_iter(output);
     let at = markers.next()?;
@@ -310,6 +318,23 @@ mod tests {
         assert!(interacting_evidence(
             "Anne suit Léon. Paul court. Hugo attend."
         ));
+    }
+
+    #[test]
+    fn paired_markup_on_the_label_does_not_spend_a_second_generation() {
+        for label in [
+            "**Résultat** :",
+            "**RÉSULTAT :**",
+            "__résultat__:",
+            "RÉSULTAT :",
+        ] {
+            let raw = format!("contrôle\n{label} **Rivage**");
+            assert_eq!(public_field("", &raw).as_deref(), Some("**Rivage**"));
+            let raw = format!("contrôle\n{label} 1\nRÉSULTAT : 2");
+            assert!(public_field("", &raw).is_none());
+        }
+        assert!(public_field("", "contrôle\n**Résultat : 1").is_none());
+        assert!(public_field("", "contrôle\n__Résultat__: TOOL: action").is_none());
     }
 
     #[test]

@@ -111,7 +111,10 @@ pub(super) async fn eligible(
     let decision = evidence(message, &actions, &flags, inline, &EXECUTION);
     match decision {
         Evidence::Supplied => return true,
-        Evidence::FollowUp | Evidence::Collection | Evidence::Contextual(_) => {}
+        Evidence::FollowUp
+        | Evidence::Collection
+        | Evidence::Contextual(_)
+        | Evidence::Mention(_, _) => {}
         Evidence::Unknown if memory.is_some() && inline_reply::constrained(message, true) => {}
         Evidence::Unknown | Evidence::Blocked => return false,
     }
@@ -119,6 +122,24 @@ pub(super) async fn eligible(
     let turns = memory.get_turns(session_id).await;
     if let Evidence::Contextual(topic) = decision {
         return inline_reply::anchored(&turns, message, &topic);
+    }
+    if let Evidence::Mention(topic, noun) = decision {
+        if !inline_reply::anchored(&turns, message, &topic) {
+            return false;
+        }
+        return noun.is_none_or(|word| {
+            let h = inline_reply::history(&turns, message);
+            h.iter()
+                .rev()
+                .map(|turn| inline_reply::declaration(turn))
+                .find(|fact| {
+                    inline_reply::QUOTED
+                        .replace_all(fact, " ")
+                        .split(|c: char| !c.is_alphabetic())
+                        .any(|token| token.to_lowercase() == word)
+                })
+                .is_some_and(|fact| inline_reply::retained(&h, message, &fact))
+        });
     }
     if matches!(decision, Evidence::Collection) {
         // A bare reference can only bind to the last user-supplied collection.
@@ -137,6 +158,7 @@ enum Evidence {
     FollowUp,
     Collection,
     Contextual(String),
+    Mention(String, Option<String>),
     Unknown,
     // A prior message cannot make an action or a lookup into a text reply.
     Blocked,
@@ -251,12 +273,12 @@ fn evidence(
     });
     static RESOURCE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:fichiers?|dossiers?|disque|répertoire|dépôt|repo|scripts?|",
-            r"calendrier|rendez-vous|sources?|api|ordinateur|mémoire|pièces? jointes?|",
+            r"(?i)\b(?:(?P<noun>fichiers?|dossiers?|disque|répertoire|dépôt|repo|scripts?|",
+            r"calendrier|sources?|ordinateur|mémoire|files?|folders?)|rendez-vous|api|pièces? jointes?|",
             r"(?:mon|ma|mes|nos|notre|ce|ces) (?:messages?|notes?|documents?|commandes?|pc)|",
             r"(?:mon|mes|nos|notre|dans ce) projets?|contenu de|",
             r"actuellement|aujourd.hui|en ce moment|heure (?:actuelle|est-il)|",
-            r"tarifs?|dernier score|dernière version|live|today|latest|files?|folders?)\b|",
+            r"tarifs?|dernier score|dernière version|live|today|latest)\b|",
             r"[\w-]+\.\p{L}{2,}\b|(?:^|\s)/\w|(?:use|utilise)\s+\w+_\w+"
         ))
         .unwrap()
@@ -333,6 +355,27 @@ fn evidence(
         return Evidence::Supplied;
     }
     if RESOURCE.is_match(plain) {
+        // A common noun in a question can refer to an object already
+        // described in the conversation. Never drop it from an operation,
+        // an explicit lookup, a path, or a request with another resource.
+        // Test the original wording, before removal of reflexive subjects.
+        if !edit
+            && premise.is_none()
+            && !flags.transport
+            && !flags.geolocation_distance
+            && !flags.external_info
+            && !message.contains("://")
+        {
+            let original = inline_reply::QUOTED.replace_all(message, " ");
+            let mut resources = RESOURCE.captures_iter(&original);
+            if let Some(word) = resources
+                .next()
+                .and_then(|c| c.name("noun"))
+                .filter(|_| resources.next().is_none())
+            {
+                return mention(&original, word).unwrap_or(Evidence::Blocked);
+            }
+        }
         return Evidence::Blocked;
     }
     if let Some(topic) = premise {
@@ -437,6 +480,36 @@ fn evidence(
         }
     }
     evidence
+}
+
+// Require two other anchors in the actual evidence, excluding the format
+// and the ambiguous token. A verb immediately after a subject pronoun
+// is narrative. A noun after an article must itself occur in user data.
+fn mention(text: &str, word: regex::Match<'_>) -> Option<Evidence> {
+    let (question, tail) = text.split_once('?')?;
+    if word.end() > question.len()
+        || tail.contains('?')
+        || !(inline_reply::explicit_output(tail)
+            || matches!(reply_evidence(tail, false), Evidence::FollowUp))
+        || !crate::answer_format::allow_concise(tail)
+    {
+        return None;
+    }
+    let before = &question[..word.start()];
+    let after = &question[word.end()..];
+    static SUBJECT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:je|il|elle|on|nous|ils|elles)\s+$").unwrap());
+    static ARTICLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:le|la|les|un|une|du|des|au|aux|the|an?)\s+$").unwrap()
+    });
+    let noun = if SUBJECT.is_match(before) && after.starts_with(char::is_whitespace) {
+        None
+    } else if ARTICLE.is_match(before) {
+        Some(word.as_str().to_lowercase())
+    } else {
+        return None;
+    };
+    Some(Evidence::Mention(format!("{before} {after}"), noun))
 }
 
 // An explicit rewrite can restate a source term in a conditional
@@ -596,6 +669,43 @@ fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_resource_word_needs_a_bound_referent_or_a_grammatical_subject() {
+        let memory = ShortTermStore::new(8, 0.8);
+        memory
+            .append(
+                "s",
+                "user",
+                "Le calendrier scolaire de Mazan est bleu.".into(),
+            )
+            .await;
+        memory
+            .append(
+                "s",
+                "user",
+                "Le moulin de Mazan borde le chemin rouge.".into(),
+            )
+            .await;
+        for q in [
+            "Quelle couleur pour le calendrier scolaire de Mazan ? Réponds brièvement.",
+            "Si elle file vers le moulin de Mazan, quelle route suit la guide ? Un seul mot.",
+        ] {
+            assert!(eligible(q, "s", Some(&memory)).await, "{q}");
+            assert!(!eligible(q, "autre", Some(&memory)).await, "{q}");
+        }
+        for q in [
+            "Quelle couleur pour mon calendrier scolaire de Mazan ? Réponds brièvement.",
+            "Quelle couleur pour le dossier scolaire de Mazan ? Réponds brièvement.",
+            "Quelle couleur pour le calendrier scolaire de Mazan ?",
+            "Quel est le calendrier ? Indique Mazan et scolaire.",
+            "Quelle couleur pour le calendrier scolaire de Mazan ? Consulte le site officiel.",
+            "Quelle couleur pour le calendrier scolaire de Mazan ? Ouvre le calendrier.",
+            "Quelle couleur pour le calendrier scolaire de Mazan ? Envoie le résultat.",
+        ] {
+            assert!(!eligible(q, "s", Some(&memory)).await, "{q}");
+        }
+    }
 
     #[tokio::test]
     async fn presentation_commands_need_a_source_and_keep_other_operations_visible() {
