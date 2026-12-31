@@ -68,6 +68,20 @@ impl Formula<'_> {
     }
 }
 
+/// Standalone expression for a numeric slot. No bindings, code or state.
+pub(super) fn integer(expr: &str) -> Option<i64> {
+    if expr.len() > 96 {
+        return None;
+    }
+    let names = BTreeMap::new();
+    let mut formula = Formula {
+        rest: expr,
+        names: &names,
+    };
+    let value = formula.parse(0, 0)?;
+    formula.rest.trim().is_empty().then_some(value)
+}
+
 /// All-or-nothing. A mixture of expressions and prose is just a model
 /// proposal, not a verified calculation. No partial values survive failure.
 pub(super) fn evaluate(note: &str) -> Option<String> {

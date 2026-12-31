@@ -14,6 +14,46 @@ Remplace chaque coordonnée et dimension par un nombre. Pour chaque texte donne 
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_ELEMENTS: usize = 128;
 
+pub(super) const CALC: &str = "@{";
+
+// Only compact shape rows have exclusively numeric fields before the
+// final paint. Keep the header, text rows (including labels), XML and
+// user-supplied strings completely outside the expression parser.
+// The full drawing must still pass expand(), including geometry bounds.
+pub(super) fn resolve_shapes(body: &str) -> Option<String> {
+    if body.len() > MAX_BYTES || !is_compact(body) {
+        return None;
+    }
+    let mut result = String::new();
+    for line in body.split_inclusive('\n') {
+        let mut tokens = line.split_whitespace();
+        if !matches!(tokens.next(), Some("rect" | "line" | "circle" | "ellipse"))
+            || !line.contains(CALC)
+        {
+            result.push_str(line);
+            continue;
+        }
+        let mut rest = line;
+        let mut fields = tokens.peekable();
+        while let Some(token) = fields.next() {
+            if fields.peek().is_none() {
+                break;
+            }
+            let (prefix, tail) = rest.split_once(token)?;
+            result.push_str(prefix);
+            if let Some(expr) = token.strip_prefix(CALC) {
+                let value = super::formula::integer(expr.strip_suffix('}')?)?;
+                write!(result, "{value}").ok()?;
+            } else {
+                result.push_str(token);
+            }
+            rest = tail;
+        }
+        result.push_str(rest);
+    }
+    Some(result)
+}
+
 // Keep the remainder intact for text, including repeated spaces and units.
 fn field<'a>(row: &mut &'a str) -> Option<&'a str> {
     let (value, rest) = row.split_at(row.find([' ', '\t']).unwrap_or(row.len()));

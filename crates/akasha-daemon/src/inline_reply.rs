@@ -534,7 +534,7 @@ impl Reply {
             prompt.push('\n');
             prompt.push_str(&rule);
         } else {
-            history = context(&h, q);
+            history = evidence::reply_timeline(&h, q);
         }
         let concise = crate::answer_format::allow_concise(q);
         let form = crate::answer_format::guidance(q).or_else(|| {

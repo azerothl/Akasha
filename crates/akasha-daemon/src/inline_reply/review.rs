@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 // For a long self-contained input, the local backend may check a
 // candidate in a single buffered generation. Keep the public contract
 // unchanged for the fallback, the user-visible stream and persisted history.
-const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs, sans phrase ni explication. La deuxième commence par RÉSULTAT : suivi de la réponse vérifiée seule au format exact demandé.";
 
 impl Reply {
     pub(crate) fn checked_input(
@@ -48,7 +48,52 @@ impl Reply {
     }
 }
 
-pub(crate) fn public_field(output: &str) -> Option<String> {
+// Check only a single equality whose value was copied verbatim to an
+// explicitly numeric answer. Do not interpret prose, units, a list of
+// identifiers, a chain of intermediate results or a formatted number.
+// This checks arithmetic, not the model's choice of operands.
+fn verified_integer(question: &str, check: &str, field: &str) -> Option<String> {
+    let n = field.parse::<i64>().ok()?;
+    if field != n.to_string() || check.len() > 160 || check.contains(['\n', '\r']) {
+        return None;
+    }
+    let check = check.strip_prefix("Vérification :").unwrap_or(check).trim();
+    let (expr, value) = check.split_once('=')?;
+    if value.trim() != field || !expr.contains(['+', '*', '×', '−', '-', '/']) || expr.contains('%')
+    {
+        return None;
+    }
+    let plain = super::QUOTED.replace_all(question, " ").to_lowercase();
+    if !plain
+        .split(|c: char| !c.is_alphabetic())
+        .any(|w| matches!(w, "entier" | "nombre" | "chiffres"))
+        || !crate::answer_format::allow_concise(question)
+    {
+        return None;
+    }
+    // Require canonical whole operands actually present in the input.
+    // Avoid reinterpreting digit strings with padding as quantities.
+    let values = plain
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | ',' | ':'))
+        .map(|w| w.trim_matches(['.', ',', ':']))
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut operands = 0;
+    for token in expr
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|t| !t.is_empty())
+    {
+        if token.parse::<i64>().ok()?.to_string() != token || !values.contains(token) {
+            return None;
+        }
+        operands += 1;
+    }
+    if operands < 2 {
+        return None;
+    }
+    super::formula::integer(&expr.replace('−', "-")).map(|v| v.to_string())
+}
+
+pub(crate) fn public_field(question: &str, output: &str) -> Option<String> {
     static MARKER: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?im)^[ \t]*(?:\*\*)?résultat[ \t]*:[ \t]*(?:\*\*)?[ \t]*").unwrap()
     });
@@ -63,7 +108,10 @@ pub(crate) fn public_field(output: &str) -> Option<String> {
     {
         return None;
     }
-    Some(field.to_owned())
+    Some(
+        verified_integer(question, output[..at.start()].trim(), field)
+            .unwrap_or_else(|| field.to_owned()),
+    )
 }
 
 impl Reply {
@@ -184,9 +232,37 @@ pub(crate) fn usable(answer: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn only_a_repeated_scalar_with_an_exact_source_expression_is_recomputed() {
+        let q = "J’ai 8 lots de 12 unités et j’en retire 3. Un seul entier.";
+        let calc = "Vérification : (8 × 12) − 3 = 92\nRÉSULTAT : 92";
+        assert_eq!(public_field(q, calc).as_deref(), Some("93"));
+        assert_eq!(
+            public_field("Copie l’identifiant 8-12-3.", calc).as_deref(),
+            Some("92")
+        );
+        for check in [
+            "8*10-3 = 92",
+            "08*12-3 = 92",
+            "8/3 = 92",
+            "8%3 = 92",
+            "8+3 = 11 = 92",
+            "8×12=92 mm",
+            "8×12=96",
+            "8-3 = 92\nSuite",
+        ] {
+            let raw = format!("{check}\nRÉSULTAT : 92");
+            assert_eq!(public_field(q, &raw).as_deref(), Some("92"), "{check}");
+        }
+        assert_eq!(
+            public_field(q, "8*12=092\nRÉSULTAT : 092").as_deref(),
+            Some("092")
+        );
+    }
+
+    #[test]
     fn public_result_requires_a_single_complete_safe_field() {
         assert_eq!(
-            public_field("A + B = 9\nRÉSULTAT : 9").as_deref(),
+            public_field("", "A + B = 9\nRÉSULTAT : 9").as_deref(),
             Some("9")
         );
         for malformed in [
@@ -197,7 +273,7 @@ mod tests {
             "TOOL: execute\nrésultat : 12",
             "RÉSULTAT : 12",
         ] {
-            assert_eq!(public_field(malformed), None, "{malformed}");
+            assert_eq!(public_field("", malformed), None, "{malformed}");
         }
     }
 

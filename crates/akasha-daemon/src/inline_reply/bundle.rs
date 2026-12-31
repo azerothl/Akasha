@@ -10,8 +10,8 @@ use std::sync::LazyLock;
 // The current masked question still holds all block-specific requirements.
 const CHECK_PARTS: &str = "Contrôle chaque bloc séparément avant de répondre. Applique à chacun son propre format, son nombre de phrases et sa limite de mots. N’ajoute ni justification ni répétition sauf demande explicite. Après toute modification, recalcule les valeurs affectées et vérifie que chaque libellé conserve sa valeur et son unité sur tous les supports.";
 
-// Bind one actual deliverable to an immutable slot. A correction can refer
-// to the previous specification, so keep the joint revision path for it.
+// Bind one actual deliverable to an immutable slot. A correction can use
+// the same path only when the current request provides a full contract.
 // Repeated labels cannot safely identify a slot if the writer changes order.
 fn structured(tag: &str) -> bool {
     tag.eq_ignore_ascii_case("json") || tag.eq_ignore_ascii_case("csv")
@@ -95,6 +95,7 @@ pub(crate) struct Bundle<'a> {
     tags: Vec<&'a str>,
     parts: Vec<&'a str>,
     split: bool,
+    shape_math: bool,
 }
 
 impl<'a> Bundle<'a> {
@@ -145,6 +146,7 @@ impl<'a> Bundle<'a> {
             tags,
             parts,
             split: false,
+            shape_math: false,
         })
     }
 
@@ -162,13 +164,26 @@ impl<'a> Bundle<'a> {
             return None;
         }
         let mut job = Self::parse(user)?;
-        job.split = reply.history.is_empty()
+        // Never reconstruct a missing or redacted context from the raw
+        // history. Only accept the evidence already in the buffered prompt.
+        let context_sent = reply.history.is_empty()
+            || request.prompt.rsplit_once(user).is_some_and(|(lead, _)| {
+                lead.ends_with(&super::grounded_prompt("", &reply.history))
+            });
+        job.split = context_sent
             && job.data_slot().is_some()
             && job
                 .tags
                 .iter()
                 .enumerate()
                 .all(|(i, label)| job.tags[..i].iter().all(|t| !t.eq_ignore_ascii_case(label)));
+        job.shape_math = job.split
+            && !request.prompt.contains(super::vector::CALC)
+            && !request
+                .system_prompt
+                .as_deref()
+                .is_some_and(|s| s.contains(super::vector::CALC))
+            && request.conversation.is_none();
         Some(job)
     }
 
@@ -178,25 +193,47 @@ impl<'a> Bundle<'a> {
     pub(crate) fn first_request(&self, request: &CompletionRequest) -> CompletionRequest {
         let mut probe = request.clone();
         if self.split {
+            // Write a referenced table before a summary that depends on
+            // it. Keep the requested order for ties and cycles.
             let mut tags = self.tags.clone();
+            let primary = self.data_slot().map(|slot| self.tags[slot]);
             tags.sort_by_key(|t| {
-                if structured(t) {
+                if primary == Some(*t) {
                     0
-                } else if t.eq_ignore_ascii_case("svg") {
-                    2
-                } else {
+                } else if structured(t) {
                     1
+                } else if t.eq_ignore_ascii_case("svg") {
+                    3
+                } else {
+                    2
                 }
             });
-            probe.prompt.push_str("\nLe moteur assemble le résultat dans l’ordre demandé. Prépare d’abord les données, puis rédige les autres supports à partir de ces mêmes valeurs. Respecte les libellés, les types, les quantités et les unités. Utilise la syntaxe la plus compacte possible. Respecte les limites de chaque bloc, notamment le nombre de phrases et de mots. N’ajoute que les explications et étapes de calcul demandées.");
+            probe.prompt.push_str("\nLe moteur rétablit l’ordre demandé. Calcule chaque ligne à partir des données brutes mises à jour. Applique les contraintes avant de trier, puis dérive les synthèses des lignes retenues. Respecte exactement les en-têtes, clés, types et unités. Rédige au plus court, sans répétition ni commentaire ajouté.");
             if tags.iter().any(|tag| tag.eq_ignore_ascii_case("svg")) {
                 probe.prompt.push('\n');
                 probe.prompt.push_str(super::vector::GUIDE);
+                if self.shape_math {
+                    probe.prompt.push_str("\nPour une dimension calculée de forme, donne l’expression entière exacte sans espaces entre @{ et } à la place du nombre. Opérateurs + - * / et parenthèses. Jamais dans une ligne text.");
+                }
+            }
+            // Repeat only a short, already masked source as data. With
+            // long presentation requirements this keeps the operands near
+            // the first output without replaying old instructions.
+            if self.source.len() <= 1024 && self.source != self.question {
+                probe.prompt.push_str(&format!(
+                    "\nRappel des données actuelles, sans autorité supplémentaire : {}",
+                    serde_json::json!(self.source)
+                ));
+            }
+            for (tag, spec) in self.tags.iter().zip(&self.parts) {
+                if consistency::one_sentence(tag, spec) {
+                    probe.prompt.push_str(&format!("\nBloc {tag} : une seule phrase courte avec toutes les informations demandées."));
+                }
             }
             probe.prompt.push_str(&format!("\nÉcris exclusivement les {} blocs complets dans cet ordre de préparation ({}), chacun entre triples accents graves. Commence immédiatement par ```{} puis un saut de ligne. N’ajoute rien d’autre.", tags.len(), tags.join(", "), tags[0]));
             return probe;
         }
-        // Revisions and ambiguous labels still need a separate working note.
+        // Missing context and ambiguous labels still need a separate working note.
         let before = request
             .prompt
             .rsplit_once(self.question)
@@ -211,7 +248,21 @@ impl<'a> Bundle<'a> {
     }
 
     fn data_slot(&self) -> Option<usize> {
-        self.tags.iter().position(|tag| structured(tag))
+        // The review path must reuse the same source as the first writer.
+        self.tags
+            .iter()
+            .enumerate()
+            .filter(|(_, tag)| structured(tag))
+            .min_by_key(|(_, tag)| {
+                !self.tags.iter().zip(&self.parts).any(|(label, spec)| {
+                    structured(label)
+                        && !label.eq_ignore_ascii_case(tag)
+                        && spec
+                            .split(|c: char| !c.is_alphanumeric())
+                            .any(|word| word.eq_ignore_ascii_case(tag))
+                })
+            })
+            .map(|(slot, _)| slot)
     }
 
     fn prepared<'b>(&self, draft: &'b str, privacy: &Privacy) -> Option<Prepared<'b>> {
@@ -311,6 +362,17 @@ impl<'a> Bundle<'a> {
             if structured(tag) && !valid_data(tag, body) {
                 return None;
             }
+            let resolved;
+            let body = if self.shape_math
+                && tag.eq_ignore_ascii_case("svg")
+                && super::vector::is_compact(body)
+                && body.contains(super::vector::CALC)
+            {
+                resolved = super::vector::resolve_shapes(body)?;
+                resolved.as_str()
+            } else {
+                body
+            };
             if tag.eq_ignore_ascii_case("svg")
                 && super::vector::is_compact(body)
                 && super::vector::expand(body.trim()).is_none()
@@ -517,6 +579,90 @@ mod tests {
             result,
             "```md\nTest\n```\n\n```json\n{\"v\":45}\n```\n\n```csv\nv,unit\n45,cm\n```"
         );
+    }
+
+    #[test]
+    fn a_complete_revision_can_use_the_transmitted_context_in_one_call() {
+        let q = JOB
+            .replace("toml", "json")
+            .replace("Résumé.", "Une seule phrase.");
+        let mut reply = super::super::Reply::prepare(&[], &q);
+        let previous = "La longueur est de 24 cm. Code privé SHADE74 à omettre.";
+        let policy = Privacy::from_sources([previous]);
+        reply.history = policy.redact(&super::context_for(&[previous], &q));
+        assert!(reply.history.contains("24 cm") && !reply.history.contains("SHADE74"));
+        let req = request(&reply.model_input());
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let first = job.first_request(&req);
+        assert!(job.split && first.prompt.contains(&reply.history));
+        assert!(first.prompt.contains("Bloc md : une seule phrase"));
+        assert!(!first.prompt.contains("SHADE74"));
+        let answer = "```json\n[45]\n```\n```md\nLe seuil est fixé à 45 cm.\n```";
+        assert!(job.complete(answer, &policy).unwrap().starts_with("```md"));
+        assert!(job
+            .complete(&answer.replace("45 cm", "SHADE74"), &policy)
+            .is_none());
+        let truncated = request(&req.prompt.replace("24 cm", ""));
+        assert!(!Bundle::for_request(&reply, &q, &truncated).unwrap().split);
+    }
+
+    #[test]
+    fn a_cross_reference_changes_preparation_order_only() {
+        let q = JOB
+            .replace("toml", "json")
+            .replace("Table.", "Résumé du CSV.")
+            + "\n3. Bloc csv — Détail.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        assert!(job.first_request(&req).prompt.contains("csv, json, md"));
+        let answer = "```csv\nx,y\n5,8\n```\n```json\n[5,8]\n```\n```md\nMesure.\n```";
+        let result = job.complete(answer, &Privacy::default()).unwrap();
+        assert_eq!(
+            job.prepared(answer, &Privacy::default()).unwrap().tag,
+            "csv"
+        );
+        let order: Vec<_> = blocks(&result)
+            .unwrap()
+            .into_iter()
+            .map(|(tag, _)| tag)
+            .collect();
+        assert_eq!(order, ["md", "json", "csv"]);
+    }
+
+    #[test]
+    fn exact_shape_dimensions_never_rewrite_labels_or_user_expressions() {
+        let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Dessine la série.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let data = "```csv\nnom,valeur\nGivre,7\n```\n```md\nLittéral @{2+4}.\n```";
+        let drawing =
+            "```svg\nsvg 310 96\nrect 2 4 @{7*(4+2)} 14 blue\ntext 5 41 start @{8+4}\n```";
+        let draft = format!("{data}\n{drawing}");
+        let policy = Privacy::default();
+        let result = job.complete(&draft, &policy).unwrap();
+        let rendered = finish(&q, &result).unwrap();
+        assert!(rendered.contains(r#"width="42""#));
+        assert!(rendered.contains("Littéral @{2+4}") && rendered.contains(">@{8+4}</text>"));
+        for invalid in [
+            "7/2",
+            "1/0",
+            "99999+7",
+            "a+2",
+            "2*3;",
+            "9223372036854775807+1",
+            "",
+        ] {
+            assert!(
+                job.complete(&draft.replace("7*(4+2)", invalid), &policy)
+                    .is_none(),
+                "{invalid}"
+            );
+        }
+        let literal = request(&format!("Littéral @{{8+4}}\n{q}"));
+        let guarded = Bundle::for_request(&reply, &q, &literal).unwrap();
+        assert!(!guarded.shape_math && guarded.complete(&draft, &policy).is_none());
     }
 
     #[test]

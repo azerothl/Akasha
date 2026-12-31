@@ -2087,7 +2087,7 @@ fn transport_respects_word_boundaries() {
 
 // This hint used to force a webcam capture for mentions of "micro" (even
 // "Microsoft"). Only suggest capture for a direct, affirmative request.
-fn requests_camera_photo(message: &str) -> bool {
+pub(crate) fn requests_camera_photo(message: &str) -> bool {
     static REQUEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let request = REQUEST.get_or_init(|| regex::Regex::new(
         r"(?ix)^\s*(?:(?:bonjour|salut|hey|please|merci\s+de)[,\s]+)?(?:(?:tu\s+peux|peux[-\s]tu|pourrais[-\s]tu|can\s+you|could\s+you)\s+)?(?:prend(?:s|re)?(?:[-\s]moi)?\s+(?:une|la|en)\s+photo|take\s+a\s+(?:photo|picture))\b"

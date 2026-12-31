@@ -24,10 +24,14 @@ fn single(spec: &str) -> bool {
     SINGLE.is_match(&spec) && !DISTRIBUTED.is_match(&spec)
 }
 
+pub(super) fn one_sentence(tag: &str, spec: &str) -> bool {
+    prose(tag) && single(spec)
+}
+
 // Only an entire, exactly repeated sentence is redundant. Never drop a
 // distinct explanation, an updated number, a negation or quoted material.
 pub(super) fn echo<'a>(tag: &str, spec: &str, body: &'a str) -> Option<&'a str> {
-    if !prose(tag) || body.len() > 4096 || !single(spec) {
+    if body.len() > 4096 || !one_sentence(tag, spec) {
         return None;
     }
     let body = body.trim();

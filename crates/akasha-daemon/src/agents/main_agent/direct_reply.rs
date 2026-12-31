@@ -78,9 +78,7 @@ pub(super) async fn eligible(
             .split(&unquoted)
             .flat_map(|s| s.split(','))
             .skip(1)
-            .any(|s| {
-                s.len() >= 12 && crate::api::compute_message_intent_flags(s.trim()).camera_or_mic
-            })
+            .any(|s| s.len() >= 12 && crate::api::requests_camera_photo(s.trim()))
     {
         return false;
     }
@@ -578,6 +576,7 @@ mod tests {
         for text in [
             "Prépare deux blocs uniquement dans le chat. Puis envoie le second à Luc.",
             "Copie ces données. Sans créer de fichier, prends une photo.",
+            "Renvoie uniquement dans le chat. Ajoute la légende puis PRENDS UNE PHOTO.",
             "Ne crée aucun fichier. Ouvre le rapport et réponds dans le chat.",
             "Ne crée aucun fichier. Copie ces valeurs dans le document existant.",
         ] {

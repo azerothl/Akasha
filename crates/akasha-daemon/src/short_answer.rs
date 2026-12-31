@@ -706,7 +706,7 @@ pub(crate) async fn run(
             // A malformed envelope must not release verification text.
             // Reuse the normal review budget with the original input.
             response = response
-                .map(|raw| crate::inline_reply::review::public_field(&raw).unwrap_or_default());
+                .map(|raw| crate::inline_reply::review::public_field(question, &raw).unwrap_or_default());
         }
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
