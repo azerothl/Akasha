@@ -3,13 +3,13 @@
 use std::fmt::Write;
 
 pub(super) const GUIDE: &str =
-    "Dans le bloc svg, utilise la notation compacte, convertie automatiquement en XML. Commence par svg W H (largeur et hauteur en chiffres), puis une forme par ligne selon les besoins.
-rect x y w h couleur
-circle cx cy r couleur
+    "Pour le bloc svg, fournis les primitives en texte brut sans XML. Le moteur produit les balises. Première ligne obligatoire : svg largeur hauteur. Puis une ligne par forme, dans l’ordre de dessin :
+rect x y largeur hauteur couleur
+circle cx cy rayon couleur
 ellipse cx cy rx ry couleur
 line x1 y1 x2 y2 couleur
-text x y start|middle|end [fill=couleur] texte libre
-Choisis un seul ancrage. Couleurs #hex ou noms CSS. Omets les crochets. Le texte est noir par défaut. Si cette notation ne suffit pas, écris directement le SVG complet.";
+text x=X y=Y ancrage texte libre
+Remplace chaque coordonnée et dimension par un nombre. Pour chaque texte donne les DEUX coordonnées x et y puis un seul ancrage (start, middle ou end). Couleur #hex ou nom CSS. Texte noir par défaut, couleur facultative via fill=couleur après l’ancrage. Réserve le XML direct aux éléments non représentables.";
 
 const MAX_BYTES: usize = 16 * 1024;
 const MAX_ELEMENTS: usize = 128;
@@ -21,9 +21,25 @@ fn field<'a>(row: &mut &'a str) -> Option<&'a str> {
     (!value.is_empty()).then_some(value)
 }
 
+// Coordinates can be positional or labelled. Keep the order fixed and
+// require the expected name so swapping, omitting or duplicating a field
+// cannot silently move an element.
+fn value<'a>(row: &mut &'a str, attr: &str) -> Option<&'a str> {
+    let token = field(row)?;
+    let named =
+        |name: &str| name == attr || matches!((name, attr), ("w", "width") | ("h", "height"));
+    if named(token) {
+        field(row)
+    } else if let Some((name, val)) = token.split_once('=') {
+        (named(name) && !val.is_empty()).then_some(val)
+    } else {
+        Some(token)
+    }
+}
+
 // Validate the unitless decimal but serialize the original spelling.
-fn number<'a>(row: &mut &'a str, min: f64, max: f64) -> Option<&'a str> {
-    let s = field(row)?;
+fn number<'a>(row: &mut &'a str, attr: &str, min: f64, max: f64) -> Option<&'a str> {
+    let s = value(row, attr)?;
     if s.len() > 16
         || !s
             .strip_prefix('-')
@@ -74,9 +90,13 @@ fn text(out: &mut String, mut row: &str) -> Option<()> {
         return None;
     }
     write!(out, r#" text-anchor="{anchor}""#).ok()?;
-    if let Some(rest) = row.strip_prefix("fill=") {
-        row = rest;
-        let fill = paint(field(&mut row)?)?;
+    if row.starts_with("fill=") || row.starts_with("[fill=") {
+        let token = field(&mut row)?;
+        let option = match token.strip_prefix('[') {
+            Some(inner) => inner.strip_suffix(']')?,
+            None => token,
+        };
+        let fill = paint(option.strip_prefix("fill=")?)?;
         write!(out, r#" fill="{fill}""#).ok()?;
     }
     if row.trim().is_empty() {
@@ -109,8 +129,8 @@ pub(super) fn expand(body: &str) -> Option<String> {
     if field(&mut header)? != "svg" {
         return None;
     }
-    let w = number(&mut header, f64::MIN_POSITIVE, 4096.)?;
-    let h = number(&mut header, f64::MIN_POSITIVE, 4096.)?;
+    let w = number(&mut header, "width", f64::MIN_POSITIVE, 4096.)?;
+    let h = number(&mut header, "height", f64::MIN_POSITIVE, 4096.)?;
     if !header.is_empty() {
         return None;
     }
@@ -142,14 +162,14 @@ pub(super) fn expand(body: &str) -> Option<String> {
                 "width" | "height" | "r" | "rx" | "ry" => 0.,
                 _ => -8192.,
             };
-            let value = number(&mut row, min, 8192.)?;
+            let value = number(&mut row, attr, min, 8192.)?;
             write!(svg, r#" {attr}="{value}""#).ok()?;
         }
         if tag == "text" {
             text(&mut svg, row)?;
         } else {
             let attr = if tag == "line" { "stroke" } else { "fill" };
-            let color = paint(field(&mut row)?)?;
+            let color = paint(value(&mut row, attr)?)?;
             if !row.is_empty() {
                 return None;
             }
@@ -186,6 +206,34 @@ mod tests {
 <text x="16" y="25" text-anchor="end" fill="red">Écart</text>
 </svg>"##
         );
+    }
+
+    #[test]
+    fn labels_do_not_change_geometry_or_text() {
+        let simple =
+            "svg 92 64\nrect 2 3 8 9 #fff\nline 0 0 8 6 red\ntext 8 42 end fill=navy [orange]  0";
+        let named = "svg width=92 h=64\nrect x=2 y=3 w=8 height=9 fill=#fff\nline x1 0 y1 0 x2 8 y2 6 stroke red\ntext x 8 y 42 end [fill=navy] [orange]  0";
+        assert_eq!(expand(named), Some(expand(simple).unwrap()));
+        assert!(expand("svg 40 20\ntext x=1 y=9 start fill a")
+            .unwrap()
+            .contains(">fill a<"));
+    }
+
+    #[test]
+    fn names_cannot_hide_missing_or_invalid_fields() {
+        for row in [
+            "text 42 middle label",
+            "text y=3 x=8 start label",
+            "text x 8 x 8 end label",
+            "text x=1 y=9 start [fill=red label",
+            "text x=1 y=9 start [fill=url(x)] label",
+            "text x=1 y=9 start [fill=red]",
+            "rect x=1 y=9 w=8 h=3 onclick=red",
+            "line 1 2 3 4 stroke=red extra",
+            "circle cx=8 cy=0 r=-1 blue",
+        ] {
+            assert!(expand(&format!("svg 32 64\n{row}")).is_none(), "{row}");
+        }
     }
 
     #[test]

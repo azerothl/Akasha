@@ -87,7 +87,7 @@ impl<'a> Bundle<'a> {
             .map(|p| p.0)
             .unwrap_or_default();
         probe.prompt = format!(
-            "{before}{}\n\nObjectif du premier support : {}\n\nFeuille de calcul interne. Décompose le problème en formules à partir des données brutes. Écris une affectation par ligne, nom = expression, sans donner la valeur de l’expression. Noms courts sans espaces, entiers, parenthèses et opérateurs + - * / % uniquement, références aux lignes précédentes possibles. Sinon indique les faits utiles en quelques mots. Sans balises.",
+            "{before}{}\n\nObjectif du premier support : {}\n\nFeuille de calcul interne. Décompose le problème en formules à partir des données brutes. Écris une affectation par ligne, nom = expression, sans donner la valeur de l’expression. Noms courts sans espaces, entiers, parenthèses et opérateurs + - * / % uniquement, références aux lignes précédentes possibles. Sinon indique les faits utiles en quelques mots. Six lignes maximum, sans balises ni explication.",
             self.source, self.brief
         );
         probe.max_tokens = request.max_tokens.map(|n| n.min(144));
@@ -120,7 +120,7 @@ impl<'a> Bundle<'a> {
         }
         let order = self.tags.join(", ");
         writer.prompt.push_str(&format!(
-            "\nRends exclusivement les {} blocs complets dans cet ordre ({order}). Commence immédiatement par ```{} suivi d’un saut de ligne. Ferme chaque bloc par ``` sur une ligne seule. Contenu concis, syntaxe compacte, sans séparateurs décoratifs ni propriétés facultatives. Respecte les libellés, les valeurs et les limites dans chaque bloc.",
+            "\nRends exclusivement les {} blocs complets dans cet ordre ({order}). Commence immédiatement par ```{} suivi d’un saut de ligne. Ferme chaque bloc par ``` sur une ligne seule. Utilise la syntaxe la plus compacte possible. Donne seulement les éléments demandés. Omets les explications et propriétés non demandées. Respecte exactement le nombre de phrases, les libellés, les valeurs et les limites de chaque bloc.",
             self.tags.len(),self.tags[0]));
         writer
     }
