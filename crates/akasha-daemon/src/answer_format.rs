@@ -21,6 +21,8 @@ fn unquoted_instruction(request: &str) -> Option<String> {
         "avec le calcul",
         "avec les étapes",
         "avec explication",
+        "avec une introduction",
+        "avec un préambule",
         "en markdown",
         "mot pour mot",
         "à l’identique",
@@ -50,7 +52,7 @@ pub(crate) fn allow_concise(request: &str) -> bool {
     unquoted_instruction(request).is_some()
 }
 
-pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.";
+pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.\n\nFormat imposé. Seul le résultat est autorisé.";
 
 pub(crate) fn guidance(request: &str) -> Option<String> {
     let q = instruction(request)?;

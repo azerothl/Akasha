@@ -77,8 +77,9 @@ pub(crate) fn inline_only(message: &str) -> bool {
     });
     !plain.contains(['«', '»', '“', '”', '"', '\x60'])
         && !needs_lookup(&plain)
-        && !FETCH.is_match(&plain)
         && NO_WRITE.is_match(&plain)
+        // Do not mistake the prohibited write itself for a resource to fetch.
+        && !FETCH.is_match(&NO_WRITE.replace_all(&plain, " "))
 }
 
 pub(crate) fn constrained(message: &str, followup: bool) -> bool {
@@ -300,11 +301,7 @@ pub(crate) fn retained(h: &[&str], q: &str, fact: &str) -> bool {
 fn context(h: &[&str], q: &str) -> String {
     // Limit unrelated text in the hot path. The register keeps whole source
     // rows and selects related revisions first when the window fills up.
-    if h.iter().map(|s| s.len()).sum::<usize>() <= 2048 {
-        timeline(h, q, 4096)
-    } else {
-        evidence::compact_context(h, q)
-    }
+    timeline(h, q, 4096)
 }
 
 // Split only on sentence boundaries outside literal data. Offsets refer to
@@ -470,7 +467,17 @@ impl Reply {
         }
         let concise = crate::answer_format::allow_concise(q);
         let form = crate::answer_format::guidance(q).or_else(|| {
-            (concise && FORMAT.is_match(&QUOTED.replace_all(q, " ")))
+            if !concise {
+                return None;
+            }
+            // A final answer directive often follows the question in a
+            // separate sentence. Don't add a vocabulary for each possible
+            // format, unit, field or kind of question.
+            let plain = QUOTED.replace_all(q, "…");
+            let parts = sentences(&plain);
+            let final_instruction =
+                parts.len() > 1 && parts.last().is_some_and(|(s, _)| !s.ends_with('?'));
+            (final_instruction || FORMAT.is_match(&plain))
                 .then(|| crate::answer_format::EXACT.to_owned())
         });
         if let Some(rule) = form {
@@ -483,7 +490,7 @@ impl Reply {
             prompt.push('\n');
             prompt.push_str(&rule);
         } else if concise && facts.is_none() && prompt == q {
-            prompt.push_str("\nRespecte les consignes de présentation. Donne seulement les éléments demandés, y compris les explications ou l’introduction si elles sont demandées.");
+            prompt.push_str("\nRéponds directement dans la forme demandée. Ajoute des explications seulement si la demande le prévoit.");
         }
         Self {
             prompt,
@@ -790,6 +797,8 @@ mod tests {
 
     #[test]
     fn concise_format_must_not_suppress_requested_detail() {
+        let request = "Résume « A ». Commence avec une introduction.";
+        assert_eq!(Reply::prepare(&[], request).prompt, request);
         let q = "Justifie ton choix. Termine par une seule ligne.";
         assert_eq!(Reply::prepare(&[], q).prompt, q);
         let q = "Résume « explique le texte » en une seule ligne.";
@@ -799,24 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn compact_history_retains_data_without_synthetic_numbers() {
+    fn literal_data_survives_history_selection() {
         let rows = [
-            "Série initiale : \"vert, bleu\". Un seul mot.",
+            "Série initiale : « vert, bleu ». Un seul mot.",
             "Correction : bleu devient blanc.",
         ];
-        let value = evidence::compact_context(&rows, "Quelles couleurs ?");
-        let facts: Vec<String> = value
-            .lines()
-            .skip(1)
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        assert_eq!(
-            facts,
-            [
-                "Série initiale : \"vert, bleu\"",
-                "Correction : bleu devient blanc."
-            ]
-        );
+        for row in rows {
+            assert!(retained(&rows, "Quelles couleurs ?", &declaration(row)));
+        }
+        assert!(!retained(&rows, "Quelles couleurs ?", "Un seul mot."));
     }
 
     #[test]

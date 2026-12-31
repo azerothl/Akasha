@@ -83,6 +83,14 @@ pub(super) async fn eligible(
     {
         return false;
     }
+    // Resolve a chat-only privacy contract before interpreting verbs
+    // inside the requested output as operations. Keep explicitly bounded
+    // tasks with their own input on the single-response path.
+    if (inline && inline_reply::privacy::Privacy::from_sources([message]).active())
+        || (!inline && inline_reply::constrained(message, false))
+    {
+        return true;
+    }
     let decision = evidence(message, &active, &flags, inline, &EXECUTION);
     match decision {
         Evidence::Supplied => return true,
@@ -282,6 +290,16 @@ fn evidence(
                 if !inline
                     && premise.is_none()
                     && local_edit(clause, action, true)
+                    && collection(&inline_reply::declaration(message))
+                    && inline_reply::QUOTED.is_match(message)
+                    && crate::answer_format::guidance(message).is_some()
+                {
+                    edit = true;
+                    continue;
+                }
+                if !inline
+                    && premise.is_none()
+                    && local_edit(clause, action, true)
                     && plain.split_once('?').is_some_and(|(lead, tail)| {
                         lead.contains(clause) && !tail.trim().is_empty()
                     })
@@ -311,9 +329,6 @@ fn evidence(
         } else {
             Evidence::Blocked
         };
-    }
-    if !edit && inline_reply::constrained(message, false) {
-        return Evidence::Supplied;
     }
     // The global classifier matches substrings such as "cours " in "parcours ".
     // Recheck only that flag, retaining the whole wording for all other checks.
@@ -490,6 +505,7 @@ mod tests {
             "Valeurs : B, A, B. Supprime les répétitions uniquement dans le chat.",
             "Valeurs : B, A, B. Supprime les répétitions. Rends deux blocs nommés liste.txt et bilan.json. Ne crée aucun fichier.",
             "Rends le texte et les données sans rien enregistrer sur le disque.",
+            "Public : Amande. Confidentiel : COBALT_87. Ouvre deux sections uniquement dans le chat. Ne crée aucun fichier.",
         ] {
             assert!(eligible(text, "thread", None).await, "{text}");
         }
@@ -585,7 +601,7 @@ mod tests {
         ] {
             assert!(!eligible(action, "a", Some(&memory)).await, "{action}");
         }
-        let large = format!("Série : {}, fin.", "item, ".repeat(600));
+        let large = format!("Série : {}, fin.", "item, ".repeat(800));
         memory.append("large", "user", large).await;
         assert!(!eligible(text, "large", Some(&memory)).await);
         memory

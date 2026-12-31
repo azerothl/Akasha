@@ -734,7 +734,10 @@ User message:\n{}",
         }
 
         let is_resolved_write = resolved_write.is_some();
-        let mut message_for_llm = resolved_write.unwrap_or_else(|| message.to_string());
+        // A public selector prompt is insufficient if delegation later
+        // forwards the original task to a different worker. Apply the same
+        // omission policy to the payload, including any resolved command.
+        let mut message_for_llm = dispatch_text(message, resolved_write, &omissions);
         // Keep the public, unprefixed user message for recall detection and the selector.
         // The studio prefix is only for the LLM prompt — routing logic should see the original intent.
         let original_user_message = public_text;
@@ -1208,12 +1211,39 @@ User message:\n{}",
     }
 }
 
+fn dispatch_text(
+    message: &str,
+    resolved: Option<String>,
+    omissions: &crate::inline_reply::privacy::Privacy,
+) -> String {
+    if omissions.active() {
+        omissions.redact(resolved.as_deref().unwrap_or(message))
+    } else {
+        resolved.unwrap_or_else(|| message.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         is_external_info_request, normalize_task_type, parse_selector_decision,
         strip_thinking_tokens, SelectorAnswerMode,
     };
+
+    #[test]
+    fn delegated_and_resolved_messages_share_the_public_omission_policy() {
+        let request = "Public : Amande. Confidentiel : COBALT_87. Ne publie pas COBALT_87.";
+        let policy = crate::inline_reply::privacy::Privacy::from_sources([request]);
+        for resolved in [None, Some("Amande — cobalt_87".to_owned())] {
+            let payload = super::dispatch_text(request, resolved, &policy);
+            assert!(payload.contains("Amande"));
+            assert!(payload.contains("[masqué]"));
+            assert!(!payload.to_lowercase().contains("cobalt_87"));
+        }
+        let empty = crate::inline_reply::privacy::Privacy::default();
+        assert_eq!(super::dispatch_text(request, None, &empty), request);
+        assert_eq!(super::dispatch_text(request, Some("text".into()), &empty), "text");
+    }
 
     #[tokio::test]
     async fn ambiguous_target_skips_selector_in_chat_and_ask() {
