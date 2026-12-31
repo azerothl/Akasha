@@ -58,42 +58,46 @@ pub(super) fn restore_canvas(spec: &str, body: &str) -> Option<String> {
     Some(drawing)
 }
 
-// Only compact shape rows have exclusively numeric fields before the
-// final paint. Keep the header, text rows (including labels), XML and
-// user-supplied strings completely outside the expression parser.
-// The full drawing must still pass expand(), including geometry bounds.
-pub(super) fn resolve_shapes(body: &str) -> Option<String> {
-    if body.len() > MAX_BYTES || !is_compact(body) {
+fn attributes(tag: &str) -> Option<&'static [&'static str]> {
+    Some(match tag {
+        "rect" => &["x", "y", "width", "height"],
+        "circle" => &["cx", "cy", "r"],
+        "ellipse" => &["cx", "cy", "rx", "ry"],
+        "line" => &["x1", "y1", "x2", "y2"],
+        "text" => &["x", "y"],
+        _ => return None,
+    })
+}
+
+// Validate the positions of all markers before substitution. Only an
+// entire numeric slot or ordinary caption text may refer to a cell. In
+// particular, the drawing language and its paint tokens are never templates.
+// The resolved drawing still passes expand(), including geometry bounds.
+pub(super) fn formula_slots(body: &str) -> Option<()> {
+    if body.len() > MAX_BYTES || !(is_compact(body) || primitive_rows(body)) {
         return None;
     }
-    let mut result = String::new();
-    for line in body.split_inclusive('\n') {
-        let mut tokens = line.split_whitespace();
-        if !matches!(tokens.next(), Some("rect" | "line" | "circle" | "ellipse"))
-            || !line.contains(CALC)
-        {
-            result.push_str(line);
-            continue;
-        }
-        let mut rest = line;
-        let mut fields = tokens.peekable();
-        while let Some(token) = fields.next() {
-            if fields.peek().is_none() {
-                break;
+    for line in body.lines().filter(|line| line.contains(CALC)) {
+        let mut row = line.trim_start_matches([' ', '\t']);
+        let tag = field(&mut row)?;
+        for attr in attributes(tag)? {
+            let token = value(&mut row, attr)?;
+            if token.contains(CALC) {
+                let expr = token.strip_prefix(CALC)?.strip_suffix('}')?;
+                if expr.contains(['{', '}']) {
+                    return None;
+                }
             }
-            let (prefix, tail) = rest.split_once(token)?;
-            result.push_str(prefix);
-            if let Some(expr) = token.strip_prefix(CALC) {
-                let value = super::formula::integer(expr.strip_suffix('}')?)?;
-                write!(result, "{value}").ok()?;
-            } else {
-                result.push_str(token);
-            }
-            rest = tail;
         }
-        result.push_str(rest);
+        if tag == "text" {
+            // Validate and consume the anchor and optional paint, leaving
+            // the caption, whose markers follow ordinary prose boundaries.
+            text_style(&mut row)?;
+        } else if row.contains(CALC) {
+            return None;
+        }
     }
-    Some(result)
+    Some(())
 }
 
 // Keep the remainder intact for text, including repeated spaces and units.
@@ -267,6 +271,24 @@ fn contrast(
     }
 }
 
+fn text_style<'a>(row: &mut &'a str) -> Option<(&'a str, Option<&'a str>)> {
+    let anchor = value(row, "text-anchor")?;
+    if !matches!(anchor, "start" | "middle" | "end") {
+        return None;
+    }
+    let fill = if row.starts_with("fill=") || row.starts_with("[fill=") {
+        let token = field(row)?;
+        let option = match token.strip_prefix('[') {
+            Some(inner) => inner.strip_suffix(']')?,
+            None => token,
+        };
+        Some(paint(option.strip_prefix("fill=")?)?)
+    } else {
+        None
+    };
+    Some((anchor, fill))
+}
+
 fn text(
     out: &mut String,
     mut row: &str,
@@ -274,18 +296,9 @@ fn text(
     shapes: &[Bounds],
     position: [f64; 4],
 ) -> Option<()> {
-    let anchor = value(&mut row, "text-anchor")?;
-    if !matches!(anchor, "start" | "middle" | "end") {
-        return None;
-    }
+    let (anchor, fill) = text_style(&mut row)?;
     write!(out, r#" text-anchor="{anchor}""#).ok()?;
-    if row.starts_with("fill=") || row.starts_with("[fill=") {
-        let token = field(&mut row)?;
-        let option = match token.strip_prefix('[') {
-            Some(inner) => inner.strip_suffix(']')?,
-            None => token,
-        };
-        let fill = paint(option.strip_prefix("fill=")?)?;
+    if let Some(fill) = fill {
         write!(out, r#" fill="{fill}""#).ok()?;
     } else {
         contrast(out, canvas, shapes, position[0], position[1], anchor, row);
@@ -362,14 +375,7 @@ pub(super) fn expand(body: &str) -> Option<String> {
             return None;
         }
         let tag = field(&mut row)?;
-        let attrs: &[&str] = match tag {
-            "rect" => &["x", "y", "width", "height"],
-            "circle" => &["cx", "cy", "r"],
-            "ellipse" => &["cx", "cy", "rx", "ry"],
-            "line" => &["x1", "y1", "x2", "y2"],
-            "text" => &["x", "y"],
-            _ => return None,
-        };
+        let attrs = attributes(tag)?;
         write!(svg, "\n<{tag}").ok()?;
         let mut geometry = [0.0; 4];
         for (index, &attr) in attrs.iter().enumerate() {

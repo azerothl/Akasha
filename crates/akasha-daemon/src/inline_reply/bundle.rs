@@ -415,17 +415,6 @@ impl<'a> Bundle<'a> {
                 return None;
             }
             let body = canvas.as_deref().unwrap_or(body);
-            let resolved;
-            let body = if self.formulas
-                && tag.eq_ignore_ascii_case("svg")
-                && super::vector::is_compact(body)
-                && body.contains(super::vector::CALC)
-            {
-                resolved = super::vector::resolve_shapes(body)?;
-                resolved.as_str()
-            } else {
-                body
-            };
             if tag.eq_ignore_ascii_case("svg")
                 && super::vector::is_compact(body)
                 && super::vector::expand(body.trim()).is_none()
@@ -779,7 +768,57 @@ mod tests {
     }
 
     #[test]
-    fn exact_shape_dimensions_never_rewrite_labels_or_user_expressions() {
+    fn arithmetic_does_not_shadow_an_ambiguous_json_key() {
+        let sheet = Sheet::read("json", r#"{"a-b":40,"a":8,"b":3,"delta":21}"#).unwrap();
+        for bad in ["@{a-b}", "@{a - b}", "@{2*(a-b)}"] {
+            assert!(sheet.project("md", bad).is_none());
+        }
+        assert!(sheet.project("svg", "rect 3 2 @{a-b} 7 red").is_none());
+        assert_eq!(sheet.project("md", "@{delta-b}").unwrap(), "18");
+        let plain = Sheet::read("json", r#"{"a":8,"b":3}"#).unwrap();
+        assert_eq!(plain.project("md", "@{a-b}").unwrap(), "5");
+    }
+
+    #[test]
+    fn drawing_references_respect_numeric_slots_and_preserve_paint() {
+        let sheet = Sheet::read("csv", "x;y\na;7\nb;123").unwrap();
+        for bad in [
+            "rect 0 0 1@{B2} 8 blue",
+            "rect 0 0 @{B2}0 8 blue",
+            "rect 0 0 width=0.@{B2} 8 blue",
+            "rect 0 0 @{B2}@{B2} 8 blue",
+            "rect 0 0 7 8 #@{B3}",
+            "line 0 0 10 5 stroke=#@{B3}",
+            "text 3 6 start fill=#@{B3} Suite",
+            "text 3 6 middle [fill=#@{B3}] Suite",
+            "text x=1@{B2} y=6 start Suite",
+            "text 3 6 start ID_@{B2}",
+            "text 3 6 start @{B2}X",
+        ] {
+            assert!(sheet.project("svg", bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            sheet
+                .project("svg", "rect x=0 y=3 width=@{B2*2} height=7 fill=red")
+                .unwrap(),
+            "rect x=0 y=3 width=14 height=7 fill=red"
+        );
+        assert_eq!(
+            sheet
+                .project(
+                    "svg",
+                    "text x=@{B2} y=23 middle fill=#123 Valeur (@{B2}) : @{4+5} kg"
+                )
+                .unwrap(),
+            "text x=7 y=23 middle fill=#123 Valeur (7) : 9 kg"
+        );
+        for bad in ["ID-@{B2}", "N_@{1+2}", "<span>@{B2}</span>", "@{B2}@{B2}"] {
+            assert!(sheet.project("md", bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn computed_projections_and_inputs_with_literal_markers_are_distinct() {
         let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Dessine la série.";
         let reply = super::super::Reply::prepare(&[], &q);
         let req = request(&q);
@@ -792,7 +831,14 @@ mod tests {
         let result = job.complete(&draft, &policy).unwrap();
         let rendered = finish(&q, &result).unwrap();
         assert!(rendered.contains(r#"width="42""#));
-        assert!(rendered.contains("Littéral @{2+4}") && rendered.contains(">@{8+4}</text>"));
+        assert!(rendered.contains("Littéral 6.") && rendered.contains(">12</text>"));
+        assert!(!rendered.contains("@{"));
+        assert!(job
+            .complete(&draft.replace("2+4", "1/0"), &policy)
+            .is_none());
+        assert!(job
+            .complete(&draft.replace("8+4", "3/2"), &policy)
+            .is_none());
         for invalid in [
             "7/2",
             "1/0",
@@ -811,6 +857,10 @@ mod tests {
         let literal = request(&format!("Littéral @{{8+4}}\n{q}"));
         let guarded = Bundle::for_request(&reply, &q, &literal).unwrap();
         assert!(!guarded.formulas && guarded.complete(&draft, &policy).is_none());
+        let plain = draft.replace("@{7*(4+2)}", "42");
+        let original = guarded.complete(&plain, &policy).unwrap();
+        let rendered = finish(&q, &original).unwrap();
+        assert!(rendered.contains("Littéral @{2+4}") && rendered.contains(">@{8+4}</text>"));
     }
 
     #[test]

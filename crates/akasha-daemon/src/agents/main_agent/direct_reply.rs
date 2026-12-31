@@ -460,21 +460,25 @@ fn transformation_is_local(source: &str, instruction: &str) -> bool {
     {
         return false;
     }
-    let source_words = source
-        .split(|c: char| !c.is_alphabetic())
-        .map(str::to_lowercase)
-        .collect::<std::collections::BTreeSet<_>>();
-    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\p{L}+\b").unwrap());
-    let mut discount = false;
-    let rest = WORD.replace_all(clause, |word: &regex::Captures<'_>| {
-        if topical(&word[0]) && source_words.contains(&word[0].to_lowercase()) {
-            discount = true;
-            "…".to_owned()
-        } else {
-            word[0].to_owned()
-        }
+    // Only an unqualified subject of a missing-value condition can
+    // inherit the topic. A complement or comparison may change its scope.
+    static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:si|if)\s+(?:le |la |les |l['’]|the )?(\p{L}+)\s+",
+            r"(?:manque(?:nt)?|(?:is|are) missing|(?:n['’]est|ne sont) pas \p{L}+)",
+            r"\s*[.]?\s*$"
+        ))
+        .unwrap()
     });
-    discount && !topical(&rest)
+    let Some(captures) = MISSING.captures(clause) else {
+        return false;
+    };
+    let subject = captures.get(1).unwrap();
+    topical(subject.as_str())
+        && !topical(&clause[subject.end()..])
+        && source
+            .split(|c: char| !c.is_alphabetic())
+            .any(|w| w.eq_ignore_ascii_case(subject.as_str()))
 }
 
 fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
@@ -840,6 +844,8 @@ mod tests {
         for text in [
             "Les horaires sont indiqués en heures pleines. Résume les horaires en JSON brut si besoin.",
             "Les horaires sont fournis. Résume en JSON brut si les prix sont disponibles.",
+            "Les horaires de la bibliothèque sont indiqués. Résume en JSON brut si les horaires de la piscine sont identiques.",
+            "Les horaires de la piscine sont affichés. Résume en JSON brut si les horaires de la bibliothèque manquent.",
             "Les horaires sont indiqués. Résume en JSON brut si les horaires manquent et cherche les autres.",
             "Sur 40 enfants, 21 dessinent. Dessine un portrait de chacun.",
             "Les enfants dessinent. Dessinez un autre portrait. Un seul mot.",

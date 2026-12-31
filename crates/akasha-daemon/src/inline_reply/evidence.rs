@@ -91,8 +91,11 @@ struct Revision {
 // must not turn a statement into a revision, and the wording of a change is
 // not itself evidence that two records refer to the same subject.
 static REVISION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:je change|je modifie|nous modifions|nous changeons|en réalité)\b")
-        .unwrap()
+    Regex::new(concat!(
+        r"(?i)\b(?:(?:je change|je modifie|nous modifions|nous changeons)",
+        r"(?:\s+(?P<negated>pas|plus|rien|jamais))?|en réalité)\b"
+    ))
+    .unwrap()
 });
 
 // Use the same retrieval view for earlier statements and the question. A date
@@ -181,7 +184,9 @@ impl Register {
             let mut kind = Kind::from_source(&fact);
             if topical
                 && kind == Kind::Statement
-                && REVISION.is_match(&QUOTED.replace_all(&fact, " "))
+                && REVISION
+                    .captures_iter(&QUOTED.replace_all(&fact, " "))
+                    .any(|m| m.name("negated").is_none())
             {
                 kind = Kind::Update;
             }
@@ -475,6 +480,10 @@ impl Register {
             let mut scores = focus.unwrap_or_else(|| self.priority(query));
             if focused {
                 links = self.revisions();
+                // Only surface links that can bring in a missing dependency.
+                // A redundant guide can misdirect attention between unrelated
+                // revisions and adds prompt tokens without changing evidence.
+                let already_visible: Vec<_> = scores.iter().map(|&s| s > 0).collect();
                 // Edges are sorted by change in source order. Follow later
                 // revisions of a relevant fact, then walk backwards to their
                 // prerequisites. Never spread a score back out from an
@@ -484,6 +493,14 @@ impl Register {
                 }
                 for &Revision { source, change } in links.iter().rev() {
                     scores[source] = scores[source].max(scores[change]);
+                }
+                if total <= room
+                    || !links.iter().any(|link| {
+                        scores[link.change] > 0
+                            && (!already_visible[link.source] || !already_visible[link.change])
+                    })
+                {
+                    links.clear();
                 }
                 links.retain(|link| scores[link.change] > 0);
                 // If many revisions survive, guide the reader to the most
@@ -705,6 +722,8 @@ mod tests {
             "Je change le contenu de AZ-1.",
             "AZ-1 porte la mention « Je modifie ».",
             "Je ne change pas AZ-1.",
+            "Je change pas AZ-1.",
+            "Nous modifions plus AZ-1.",
         ];
         let register = Register::index(&history, true);
         let links = register.revisions();

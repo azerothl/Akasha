@@ -8,6 +8,7 @@ use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 #[derive(Default)]
 pub(super) struct Sheet {
     cells: BTreeMap<String, i64>,
+    reserved: Vec<String>,
 }
 
 impl Sheet {
@@ -19,12 +20,20 @@ impl Sheet {
             let value = crate::orchestration_acceptance::parse_strict_json(body.as_bytes()).ok()?;
             if let Some(fields) = value.as_object() {
                 for (key, value) in fields {
+                    // Only a single identifier is a valid binding. Reserve
+                    // other keys even when their values are nonnumeric: an
+                    // apparent expression may actually be such a key.
                     if key.len() <= 48
                         && key.starts_with(char::is_alphabetic)
                         && key.chars().all(|c| c == '_' || c.is_alphanumeric())
                     {
                         if let Some(number) = value.as_i64() {
                             sheet.cells.insert(key.clone(), number);
+                        }
+                    } else {
+                        let name = key.replace(char::is_whitespace, "");
+                        if !name.is_empty() && name.len() <= 96 {
+                            sheet.reserved.push(name);
                         }
                     }
                 }
@@ -44,6 +53,21 @@ impl Sheet {
         Some(sheet)
     }
 
+    // A JSON key such as "a-b" may look like subtraction, including
+    // inside a larger formula. Refuse that reading at token boundaries.
+    fn ambiguous(&self, expr: &str) -> bool {
+        if self.reserved.is_empty() {
+            return false;
+        }
+        let compact = expr.replace(char::is_whitespace, "");
+        let word = |c: char| c == '_' || c.is_alphanumeric();
+        self.reserved.iter().any(|key| {
+            compact.match_indices(key.as_str()).any(|(idx, part)| {
+                !compact[..idx].ends_with(word) && !compact[idx + part.len()..].starts_with(word)
+            })
+        })
+    }
+
     // Only explicit markers emitted by the local writer are evaluated.
     // The caller disables this protocol if the input uses the same syntax.
     // No implicit coercion, arbitrary string interpolation or recursive
@@ -54,13 +78,14 @@ impl Sheet {
         }
         let csv = tag.eq_ignore_ascii_case("csv");
         let json = tag.eq_ignore_ascii_case("json");
-        if !(csv
-            || json
-            || consistency::prose(tag)
-            || (tag.eq_ignore_ascii_case("svg")
-                && (vector::is_compact(body) || vector::primitive_rows(body))))
-        {
-            // No expressions in raw XML, code blocks or unknown formats.
+        let svg = tag.eq_ignore_ascii_case("svg");
+        if svg {
+            vector::formula_slots(body)?;
+        } else if !(csv || json || consistency::prose(tag)) {
+            return None;
+        }
+        // Never interpret markup as a template, even in a prose fence.
+        if (svg || consistency::prose(tag)) && body.contains('<') && body.contains('>') {
             return None;
         }
         if csv {
@@ -105,14 +130,20 @@ impl Sheet {
                 if !left || !right || quoted(prefix, json) || expr.contains(['\n', '\r', '\t']) {
                     return None;
                 }
-            } else if !expr.chars().any(char::is_alphabetic) {
-                // Existing numeric shape syntax is processed separately.
-                // Pure arithmetic in prose or SVG text remains literal.
-                out.push_str(vector::CALC);
-                out.push_str(expr);
-                out.push('}');
-                rest = tail;
-                continue;
+            } else {
+                // In prose and captions a standalone number may touch
+                // punctuation, never another number, a code or an identifier.
+                let attached =
+                    |c: char| c.is_alphanumeric() || matches!(c, '_' | '#' | '-' | '@' | '`');
+                if prefix.ends_with(attached)
+                    || tail.starts_with(attached)
+                    || expr.contains(['\n', '\r', '\t'])
+                {
+                    return None;
+                }
+            }
+            if self.ambiguous(expr) {
+                return None;
             }
             write!(out, "{}", formula::bound_integer(expr, &fields)?).ok()?;
             rest = tail;
