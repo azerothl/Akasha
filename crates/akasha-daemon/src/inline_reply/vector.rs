@@ -1,6 +1,7 @@
 //! A compact spelling of SVG primitives. Only the author chooses the
 //! geometry, paint, text and drawing order. Never repair a partial drawing.
-use std::fmt::Write;
+use regex::Regex;
+use std::{fmt::Write, sync::LazyLock};
 
 pub(super) const GUIDE: &str =
     "Pour le bloc svg, fournis les primitives en texte brut sans XML. Le moteur produit les balises. Première ligne obligatoire : svg largeur hauteur. Puis une ligne par forme, dans l’ordre de dessin :
@@ -15,6 +16,45 @@ const MAX_BYTES: usize = 16 * 1024;
 const MAX_ELEMENTS: usize = 128;
 
 pub(super) const CALC: &str = "@{";
+
+// A compact drawing may omit its first row. Only a literal pair of
+// root attributes at the start of this block's own specification can
+// supply it. Never infer the canvas from primitive sizes or viewBox.
+pub(super) fn restore_canvas(spec: &str, body: &str) -> Option<String> {
+    if body.len() > MAX_BYTES
+        || !matches!(
+            body.split_whitespace().next(),
+            Some("rect" | "line" | "circle" | "ellipse" | "text")
+        )
+    {
+        return None;
+    }
+    static ROOT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^\s*[1-9][0-9]*[.)]\s+(?:bloc|block)\s+svg\b[\s:—–-]*",
+            r"(?:(?:image|svg|autonome|standalone|canvas|toile|avec|with)\s+)*",
+            r#"(?:xmlns\s*=\s*"http://www\.w3\.org/2000/svg"\s*,?\s*)?"#,
+            r#"(width|height)\s*=\s*"([1-9][0-9]{0,3})"(?:\s*,\s*|\s+(?:(?:et|and)\s+)?)"#,
+            r#"(width|height)\s*=\s*"([1-9][0-9]{0,3})"\s*(?:[,.;]|$)"#
+        ))
+        .unwrap()
+    });
+    static DIMENSION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:width|height)\b").unwrap());
+    let attrs = ROOT.captures(spec)?;
+    if attrs[1].eq_ignore_ascii_case(&attrs[3]) || DIMENSION.find_iter(spec).count() != 2 {
+        return None;
+    }
+    let (width, height) = if attrs[1].eq_ignore_ascii_case("width") {
+        (&attrs[2], &attrs[4])
+    } else {
+        (&attrs[4], &attrs[2])
+    };
+    let drawing = format!("svg {width} {height}\n{body}");
+    // Validate the entire candidate (including limits) before using it.
+    expand(&drawing)?;
+    Some(drawing)
+}
 
 // Only compact shape rows have exclusively numeric fields before the
 // final paint. Keep the header, text rows (including labels), XML and
@@ -360,6 +400,57 @@ pub(super) fn expand(body: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_attributes_are_local_complete_unique_and_unitless() {
+        let body = "circle 18 12 4 red\ntext x=21 y=27 middle Étoile";
+        for spec in [
+            r#"5. Bloc svg — Image SVG autonome avec xmlns="http://www.w3.org/2000/svg", width="368" et height="132", fond transparent."#,
+            r#"1) Block SVG: height="132" width="368""#,
+            r#"2. Bloc svg — width="368", height="132". Une couleur."#,
+        ] {
+            assert_eq!(
+                restore_canvas(spec, body),
+                Some(format!("svg 368 132\n{body}"))
+            );
+        }
+        for attrs in [
+            r#"width="38""#,
+            r#"height="22" height="14""#,
+            r#"width="7" height="22". Sinon width="18"."#,
+            r#"width="0" height="22""#,
+            r#"width="1" height="-2""#,
+            r#"width="16px" height="22""#,
+            r#"width="16.5" height="22""#,
+            r#"width="16" height="20%""#,
+            r#"width="4097" height="22""#,
+            r#"Rectangle avec width="25" et height="30"."#,
+            r#"width="40" ou height="50""#,
+            r#"width="40" height="50" ou 90 x 100."#,
+        ] {
+            assert!(
+                restore_canvas(&format!("2. Bloc svg — {attrs}"), body).is_none(),
+                "{attrs}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_repair_a_partial_shape_or_replace_an_existing_canvas() {
+        let spec = r#"2. Bloc svg — width="168" height="96"."#;
+        for body in [
+            "rect 1 4 20 30 red\ntext 5 7 middle",
+            "rect x=1 y=2 width=23 fill=black",
+            "line 1 1 2 2 blue\ncommentaire",
+            "svg 60 40\ncircle 9 8 4 blue",
+            "60 40\ncircle 9 8 4 blue",
+            "<svg width=\"33\" height=\"22\"></svg>",
+            "circle 9 8 4 orange\n<svg/>",
+            "",
+        ] {
+            assert!(restore_canvas(spec, body).is_none(), "{body}");
+        }
+    }
 
     #[test]
     fn implicit_label_avoids_dark_ink_without_changing_the_data() {

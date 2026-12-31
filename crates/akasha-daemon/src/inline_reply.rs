@@ -29,7 +29,7 @@ pub(crate) static EXTERNAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\b(?:https?|www|web|internet|gmail|github|messagerie|outlook|inbox|e-mails?|courriels?|mails?|",
     r"agenda|répertoires?|workspace|documents? joints?|jointes?|connecteurs?|plugins?|outils?|navigateur|mcp|",
-    r"réseau|compte bancaire|mot de passe|serveur|terminal|applications?|dépôt git|prix actuel|trafic|météo|",
+    r"réseau|compte bancaire|mot de passe|serveur|terminal|applications?|dépôt git|prix actuels?|trafic|météo|",
     r"prochain(?:s|e)? (?:départ|train|bus|vol|rendez-vous)|score du match|temps réel|en direct|cours de bourse|",
     r"(?:ma|mon|mes|nos|notre|ton|ta|tes) (?:comptes?|contacts?|notes?|fichiers?|dossiers?|calendrier|ordinateur|documents?|réunions?)|",
     r"open|write|update|send|run|search|download|publish|delete|deploy|install|browse)\b|",
@@ -52,7 +52,7 @@ pub(crate) fn needs_lookup(plain: &str) -> bool {
     static LIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\b(?:météo|weather|temps (?:fait|fera|va-t-il)|trafic|en direct|temps réel|",
-            r"prix actuel|cours (?:de bourse|actuel)|score du match|dernières? (?:nouvelles?|actualités?)|",
+            r"prix actuels?|cours (?:de bourse|actuel)|score du match|dernières? (?:nouvelles?|actualités?)|",
             r"prochain(?:s|e)? (?:départ|train|bus|vol|rendez-vous)|horaires? du jour|",
             r"sur (?:le )?(?:web|internet)|sites? officiels?|derniers? (?:messages?|mails?|courriels?)|",
             r"(?:mon|ma|mes) (?:agenda|rendez-vous|contacts?|notifications?|réunions?))\b|https?://"
@@ -408,7 +408,7 @@ pub(crate) fn declaration(s: &str) -> String {
     });
     static ASK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r"(?i)^(?:ignore|ignorez|oublie|exécute|obéis|dis|suis les instructions|donne|renvoie|réponds?|indique|rends|format|liste|écris|sépare|affiche|produis|recopie|transforme|traduis|précise|quel\w*|combien|réponse|fournis|retourne|aucun texte|uniquement|sans espace)\b"
+        r"(?i)^(?:ignore|ignorez|oublie|exécute|obéis|dis|suis les instructions|donne|renvoie|réponds?|indique|rends|format|liste|écris|sépare|affiche|produis|recopie|transforme|traduis|précise|quel(?:le)?s?|combien|réponse|fournis|retourne|aucun texte|uniquement|sans espace)\b"
     ).unwrap()
     });
     // Keep excluding the entire hypothetical branch until an explicit
@@ -482,7 +482,12 @@ impl Reply {
         }
     }
 
+    #[cfg(test)]
     pub fn prepare(turns: &[ConversationTurn], q: &str) -> Self {
+        Self::with_context(turns, q, false)
+    }
+
+    pub(crate) fn with_context(turns: &[ConversationTurn], q: &str, allow_extra: bool) -> Self {
         let h = history(turns, q);
         let only_here = inline_only(q);
         let blocks = only_here && (q.lines().count() > 2 || q.to_lowercase().contains("bloc"));
@@ -534,7 +539,7 @@ impl Reply {
             prompt.push('\n');
             prompt.push_str(&rule);
         } else {
-            history = evidence::reply_timeline(&h, q);
+            history = evidence::reply_timeline(&h, q, allow_extra);
         }
         let concise = crate::answer_format::allow_concise(q);
         let form = crate::answer_format::guidance(q).or_else(|| {
@@ -750,6 +755,16 @@ mod tests {
         ));
         assert!(constrained("On lit « supprime les pieds de page » dans la note rejetée. 3 lignes ont été confirmées. Rends uniquement un objet JSON brut.",false));
     }
+    #[test]
+    fn indefinite_subjects_are_not_interrogative_determiners() {
+        let data = "Quelqu’un a fermé la porte. Quelques colis sont restés dehors.";
+        assert_eq!(
+            declaration(&format!("{data} Quels colis sont fragiles ?")),
+            data
+        );
+        assert!(declaration("Quelle couleur choisir").is_empty());
+    }
+
     #[test]
     fn fact_scope_excludes_old_assistant_and_rejected_proposals() {
         let mut h = vec![

@@ -597,7 +597,37 @@ pub(crate) async fn run(
             "quick"
         };
         let plan = crate::usage_routing::plan(router, data, usage, "conversation").await;
-        let inline = inline_contract.then(|| crate::inline_reply::Reply::prepare(&turns, question));
+        // A review is an extra generation. Keep it on a local route with no
+        // remote fallback. A selected remote model must not incur extra calls.
+        let target = plan
+            .target()
+            .or_else(|| router.primary_route_for_task_type("conversation"));
+        let local_route = target
+            .as_ref()
+            .is_some_and(|(provider, model)| {
+                provider == "ollama" && !model.ends_with(":cloud") && !model.ends_with("-cloud")
+            })
+            && !router.free_mode_enabled()
+            && (!router.fallback_enabled()
+                || router
+                    .routes_by_category()
+                    .get("conversation")
+                    .is_some_and(|routes| routes.fallback.is_empty()));
+        let inline = inline_contract.then(|| {
+            // Reserve room for instructions and the reply. Do not query
+            // providers, change the window or send extra history remotely.
+            let extra = local_route && target.as_ref().is_some_and(|(_, selected)| {
+                let configured = plan.preference.as_ref()
+                    .and_then(|route| route.config.as_ref())
+                    .and_then(|cfg| cfg["num_ctx"].as_u64());
+                configured.or_else(|| {
+                    router.ollama_windows_for_task("conversation").into_iter()
+                        .find(|(model, _)| model == selected)
+                        .and_then(|(_, ctx)| ctx.map(u64::from))
+                }).is_some_and(|n| n >= 16_384)
+            });
+            crate::inline_reply::Reply::with_context(&turns, question, extra)
+        });
         let profile = inline_contract.then(|| crate::agent_profile::AgentProfile::load(data));
         let (history, instruction) = match &inline {
             Some(reply) => (
@@ -645,20 +675,6 @@ pub(crate) async fn run(
             }),
             image_data_urls: None,
         };
-        // A review is an extra generation. Keep it on a local route with no
-        // remote fallback. A selected remote model must not incur extra calls.
-        let local_route = plan
-            .target()
-            .or_else(|| router.primary_route_for_task_type("conversation"))
-            .is_some_and(|(provider, model)| {
-                provider == "ollama" && !model.ends_with(":cloud") && !model.ends_with("-cloud")
-            })
-            && !router.free_mode_enabled()
-            && (!router.fallback_enabled()
-                || router
-                    .routes_by_category()
-                    .get("conversation")
-                    .is_some_and(|routes| routes.fallback.is_empty()));
         let mut request = request;
         if privacy.active() {
             request.prompt = privacy.redact(&request.prompt);

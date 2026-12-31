@@ -242,7 +242,7 @@ fn evidence(
             r"(?i)\b(?:(?:je |j['’]|il |elle |on )\p{L}+|",
             r"(?:le |la |un |une |l['’])[\p{L}-]+ (?:achète|commande|réserve|ouvre|",
             r"partage|récupère|reçoit|ajoute|retire|déplace|transfère|supprime|annule)|",
-            r"(?:le|la|un|une|du|de|au|cette|chaque|son|sa) ",
+            r"(?:le|la|un|une|du|de|au|sous|cette|chaque|son|sa) ",
             r"(?:poste|commande|réserve|programme|sauvegarde|recherche|copie|partage)|",
             r"n['’]ajoute (?:rien|pas de (?:texte|commentaire|titre|ponctuation|précision)|aucun (?:mot|commentaire|titre))|",
             r"ne (?:(?:l['’]|les? |la ))?(?:envoie|publie|partage) (?:pas|jamais|rien)|sans (?:envoyer|publier|partager))\b"
@@ -346,6 +346,34 @@ fn evidence(
         } else {
             Evidence::Blocked
         };
+    }
+    // A broad topic in the supplied text is not itself a lookup. When
+    // the final instruction only transforms that text, check its own
+    // topic flags. All action, live-input and resource gates above still
+    // apply to the entire message.
+    static REWRITE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?im)(?:^|[.!;])\s*(?:résume|reformule|traduis|réécris|extrais|summari[sz]e)\b",
+        )
+        .unwrap()
+    });
+    if !edit
+        && !flags.transport
+        && !flags.geolocation_distance
+        && flags.external_info
+        && inline_reply::explicit_output(message)
+        && !plain.contains('?')
+    {
+        if let Some(verb) = REWRITE.find(plain) {
+            let (source, instruction) = plain.split_at(verb.start());
+            if !source.trim().is_empty()
+                && !crate::api::compute_message_intent_flags(instruction).external_info
+                && matches!(reply_evidence(plain, false), Evidence::Supplied)
+                && matches!(reply_evidence(source, false), Evidence::Unknown)
+            {
+                return Evidence::Supplied;
+            }
+        }
     }
     // The global classifier matches substrings such as "cours " in "parcours ".
     // Recheck only that flag, retaining the whole wording for all other checks.
@@ -743,6 +771,23 @@ mod tests {
             "Nom=Indigo. Quel temps fera-t-il demain ? Format : une ligne.",
         ] {
             assert!(!eligible(text, "a", Some(&memory)).await, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn supplied_text_can_be_transformed_without_authorizing_an_operation() {
+        for data in [
+            "Les prix sont affichés en yens. Le total est de 500. Résume en JSON brut.",
+            "La séance est maintenue sous réserve du vote. Résume en JSON brut.",
+        ] {
+            assert!(eligible(data, "x", None).await, "{data}");
+        }
+        for request in [
+            "Le total est de 500. Résume les prix actuels en JSON brut.",
+            "Les prix sont affichés en yens. Résume en JSON brut et sauvegarde le bilan.",
+            "Les prix sont affichés en yens. Réserve un billet. Résume en JSON brut.",
+        ] {
+            assert!(!eligible(request, "x", None).await, "{request}");
         }
     }
 

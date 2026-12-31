@@ -347,7 +347,7 @@ impl<'a> Bundle<'a> {
             return None;
         }
         let mut out = String::new();
-        for tag in &self.tags {
+        for (tag, spec) in self.tags.iter().zip(&self.parts) {
             let mut matching = parts
                 .iter()
                 .filter(|(label, _)| tag.eq_ignore_ascii_case(label));
@@ -362,6 +362,11 @@ impl<'a> Bundle<'a> {
             if structured(tag) && !valid_data(tag, body) {
                 return None;
             }
+            let canvas = tag
+                .eq_ignore_ascii_case("svg")
+                .then(|| super::vector::restore_canvas(spec, body))
+                .flatten();
+            let body = canvas.as_deref().unwrap_or(body);
             let resolved;
             let body = if self.shape_math
                 && tag.eq_ignore_ascii_case("svg")
@@ -472,6 +477,11 @@ impl<'a> Bundle<'a> {
             out.push_str("```");
             out.push_str(tag);
             out.push('\n');
+            let canvas = tag
+                .eq_ignore_ascii_case("svg")
+                .then(|| super::vector::restore_canvas(spec, body))
+                .flatten();
+            let body = canvas.as_deref().unwrap_or(body);
             if tag.eq_ignore_ascii_case("svg") && super::vector::is_compact(body) {
                 match super::vector::expand(body.trim()) {
                     Some(svg) => out.push_str(&svg),
@@ -897,6 +907,26 @@ mod tests {
         ] {
             assert!(finish(JOB, &bad).is_none());
         }
+    }
+
+    #[test]
+    fn missing_drawing_header_is_recovered_in_its_contract_without_another_writer() {
+        let q = JOB.replace("toml", "json")
+            + "\n3. Bloc svg — Image SVG avec width=\"256\" et height=\"128\".";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let body = "rect x=0 y=0 width=213 height=14 fill=#105040\ntext x=128 y=42 middle Rivage";
+        let draft = format!("```md\n{body}\n```\n\n```json\n[1]\n```\n\n```svg\n{body}\n```");
+        let answer = job.complete(&draft, &Privacy::default()).unwrap();
+        let rendered = finish(&q, &answer).unwrap();
+        assert!(rendered.contains(r#"width="256" height="128""#));
+        assert!(rendered.contains(r#"width="213" height="14""#));
+        assert!(rendered.contains(">Rivage</text>"));
+        assert_eq!(rendered.matches(body).count(), 1);
+        assert_eq!(finish(&q, &draft).unwrap(), rendered);
+        let ambiguous = format!("{q} Ou width=\"321\".");
+        assert_eq!(finish(&ambiguous, &draft).unwrap(), draft);
     }
 
     #[test]
