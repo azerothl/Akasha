@@ -90,11 +90,28 @@ pub struct TaskStore {
 }
 
 impl TaskStore {
-    pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+    fn connect(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
         let conn = crate::memory_protection::open_connection(path)?;
         // Multiple TaskStore connections hit the same file (API + persistence threads); wait on locks
         // instead of failing immediately with SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    /// Poll an already-persisted task without running schema setup or reading
+    /// its message. Each probe checks the protected connection and the current
+    /// committed status, even if a different worker cancelled the task.
+    pub fn is_running(path: impl AsRef<Path>, id: Uuid) -> anyhow::Result<bool> {
+        let conn = Self::connect(path)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = ?2)",
+            rusqlite::params![id.to_string(), TaskStatus::Running.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+        let conn = Self::connect(path)?;
         // WAL: readers (API) can proceed while the writer persists; reduces "database is locked" vs rollback journal.
         if let Err(err) = conn.execute_batch("PRAGMA journal_mode=WAL;") {
             eprintln!("warning: failed to enable SQLite WAL mode; continuing without WAL: {err}");
@@ -627,6 +644,38 @@ impl TaskStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_probe_reads_committed_changes_without_migrating_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let writer = TaskStore::connect(&db).unwrap();
+        let id = Uuid::new_v4();
+        assert!(TaskStore::is_running(&db, id).is_err());
+        writer
+            .execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            .unwrap();
+        assert!(!TaskStore::is_running(&db, id).unwrap());
+        writer
+            .execute("INSERT INTO tasks VALUES (?1, 'running')", [id.to_string()])
+            .unwrap();
+        assert!(TaskStore::is_running(&db, id).unwrap());
+        assert!(!TaskStore::is_running(&db, Uuid::new_v4()).unwrap());
+        for state in ["paused", "running", "cancelled", "unknown"] {
+            writer
+                .execute("UPDATE tasks SET status = ?1", [state])
+                .unwrap();
+            assert_eq!(TaskStore::is_running(&db, id).unwrap(), state == "running");
+        }
+        let columns: i64 = writer
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 2);
+    }
 
     #[test]
     fn human_input_extends_existing_lease_only() {

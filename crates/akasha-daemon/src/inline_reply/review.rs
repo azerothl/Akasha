@@ -8,7 +8,20 @@ use std::sync::LazyLock;
 // For a long self-contained input, the local backend may check a
 // candidate in a single buffered generation. Keep the public contract
 // unchanged for the fallback, the user-visible stream and persisted history.
-const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+// Constrain the verification text only. Lowering the generation limit
+// would also truncate the public field and force another full inference.
+const VALIDATION: &str = "Réponds en deux lignes. Vérifie sur la première avec une seule égalité ou les valeurs décisives en huit mots maximum, sans explication. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+
+// Keep a user-supplied label, including Markdown variants, out of the
+// private protocol. The ordinary answer path keeps the original wording.
+static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:résultat[ \t]*:|",
+        r"\*\*résultat(?:\*\*[ \t]*:|[ \t]*:\*\*)|",
+        r"__résultat(?:__[ \t]*:|[ \t]*:__))"
+    ))
+    .unwrap()
+});
 
 // Spending tokens on a private verification line is useful if there are
 // competing operands, linked statements or several independent premises.
@@ -54,7 +67,7 @@ impl Reply {
             || user.chars().count() < 320
             || user.len() > 1024
             || user.contains(['\n', '\r'])
-            || user.to_lowercase().contains("résultat :")
+            || LABEL.is_match(user)
             || request.tools.is_some()
             || request.require_tool
         {
@@ -129,14 +142,8 @@ pub(crate) fn public_field(question: &str, output: &str) -> Option<String> {
     // A buffered result label may be emphasized with or without its colon.
     // Consume only paired markup on the label. Never eat the opening marker
     // of the answer itself. Leave malformed and repeated envelopes to review.
-    static MARKER: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?im)^[ \t]*(?:résultat[ \t]*:|",
-            r"\*\*résultat(?:\*\*[ \t]*:|[ \t]*:\*\*)|",
-            r"__résultat(?:__[ \t]*:|[ \t]*:__))"
-        ))
-        .unwrap()
-    });
+    static MARKER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(&format!(r"(?m)^[ \t]*{}", LABEL.as_str())).unwrap());
     let mut markers = MARKER.find_iter(output);
     let at = markers.next()?;
     let field = output[at.end()..].trim();
@@ -390,8 +397,19 @@ mod tests {
         complete.prompt = reply.model_input();
         let buffered = reply.checked_input(&long, &complete).unwrap();
         assert_eq!(buffered.max_tokens, Some(192));
+        assert_eq!(buffered.temperature, complete.temperature);
+        assert_eq!(buffered.thinking_level, complete.thinking_level);
+        assert!(buffered.prompt.starts_with(&format!("{long}\n\n{long}\n")));
         assert!(buffered.prompt.ends_with(VALIDATION));
         assert!(complete.prompt.ends_with(crate::answer_format::STRICT));
+        for label in ["RÉSULTAT:", "**Résultat** :", "__résultat__:"] {
+            let quoted = format!("Le libellé est « {label} ». {long}");
+            let plan = Reply::prepare(&[], &quoted);
+            let mut original = complete.clone();
+            original.prompt = plan.model_input();
+            assert!(plan.checked_input(&quoted, &original).is_none());
+            assert!(original.prompt.contains(label));
+        }
         complete.prompt = complete.prompt.replace("solutions", "[masqué]");
         assert!(reply.checked_input(&long, &complete).is_none());
         let policy =

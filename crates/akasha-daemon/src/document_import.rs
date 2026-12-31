@@ -30,11 +30,7 @@ fn retain_page(mut page: Page, used: &mut usize) -> Page {
     page
 }
 pub fn active(store: &Path, id: Uuid) -> bool {
-    TaskStore::open(store)
-        .and_then(|store| store.get(id))
-        .ok()
-        .flatten()
-        .is_some_and(|task| task.status == TaskStatus::Running)
+    TaskStore::is_running(store, id).unwrap_or(false)
 }
 
 pub async fn child(input: WorkerInput, task: Option<(&Path, Uuid)>) -> Result<WorkerOutput> {
@@ -185,6 +181,16 @@ async fn index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_stops_on_a_failed_probe_or_missing_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        assert!(!active(dir.path(), id));
+        let db = dir.path().join("tasks.db");
+        let _store = TaskStore::open(&db).unwrap();
+        assert!(!active(&db, id));
+    }
+
     #[test]
     fn uppercase_text_files_are_read_without_a_native_runtime() {
         let dir=tempfile::tempdir().unwrap();let source=dir.path().join("source");
