@@ -609,12 +609,20 @@ User message:\n{}",
         // virtue of an output extension or a quoted instruction in the data.
         let mut inline_contract = false;
         if file_workflow_allowed && short_answer.is_none() && resolved_write.is_none()
-            && short_request == message && !chat_source && !is_session_recall_message(message)
+            && short_request == message && !chat_source
+            && (!is_session_recall_message(message)
+                || crate::inline_reply::constrained(message, true))
             && !crate::session_fact::is_query(message)
         {
-            inline_contract = direct_reply::eligible(
-                message, session_id, self.short_term.as_deref().filter(|_| !incognito),
-            ).await;
+            let memory = self.short_term.as_deref().filter(|_| !incognito);
+            inline_contract = direct_reply::eligible(message, session_id, memory).await;
+            // Keep general recaps and missing references on the recall path.
+            if inline_contract && is_session_recall_message(message) {
+                inline_contract = match memory {
+                    Some(m) => crate::inline_reply::related(&m.get_turns(session_id).await, message),
+                    None => false,
+                };
+            }
             if inline_contract { short_answer = Some("inline_response"); }
         }
         let explicit_file_json = file_workflow_allowed && !inline_contract

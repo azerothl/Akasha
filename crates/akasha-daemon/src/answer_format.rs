@@ -42,12 +42,14 @@ fn instruction(request: &str) -> Option<String> {
     Some(q)
 }
 
+pub(crate) const EXACT: &str = "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire.";
+
 pub(crate) fn guidance(request: &str) -> Option<String> {
     let q = instruction(request)?;
     let rule = if q.contains("json") {
         "Respecte les clés et types demandés. JSON brut valide, sans bloc Markdown ni commentaire."
     } else {
-        "Respecte strictement l’ordre, la casse et les séparateurs demandés. Réponds directement sans préambule ni explication supplémentaire."
+        EXACT
     };
     Some(rule.into())
 }

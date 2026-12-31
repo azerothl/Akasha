@@ -2095,6 +2095,13 @@ fn requests_camera_photo(message: &str) -> bool {
     request.is_match(message)
 }
 
+#[test]
+fn persistence_intent_requires_a_whole_phrase() {
+    assert!(!compute_message_intent_flags("Combien dure cet enregistrement ?").save_file);
+    assert!(compute_message_intent_flags("Enregistre-le dans un dossier.").save_file);
+    assert!(compute_message_intent_flags("L’enregistrement est prêt, sauvegarde-le.").save_file);
+}
+
 pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags {
     let m = message.to_lowercase();
     MessageIntentFlags {
@@ -2117,7 +2124,11 @@ pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags 
             "to the file",
         ]
         .iter()
-        .any(|k| m.contains(k)),
+        .any(|k| m.match_indices(k).any(|(i, _)| {
+            // A word inside a longer noun is not a request to persist data.
+            !m[..i].ends_with(char::is_alphanumeric)
+                && !m[i + k.len()..].starts_with(char::is_alphanumeric)
+        })),
         external_info: [
             "météo",
             "meteo",

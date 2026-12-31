@@ -16,7 +16,7 @@ use crate::api::{
     normalize_tool_path_hint, notify_task_completion, parse_tool_name_from_toolcall_delta,
     policy_allows_primary_disk_write, progress_message_for_tool,
     response_looks_off_topic_for_small_talk, schedule_code_studio_index_for_root,
-    should_skip_capture_content, should_use_compact_local_prompt, small_talk_fast_lane,
+    should_use_compact_local_prompt, small_talk_fast_lane,
     small_talk_fast_reply, spawn_progress_watchdog, spawn_task_stall_watchdog,
     studio_semantic_acceptance_review, studio_verify_analyzing_progress_line,
     studio_verify_build_excerpt_label, studio_verify_detect_user_language,
@@ -26,14 +26,14 @@ use crate::api::{
     workspace_lineage_root_task_id, AgentProfile, AgentProfileCache, DelegationRequest, HumanInputStore,
     MemoryProfile, PendingHumanInput, ProcessRegistry,
     SessionRecallRange, SmallTalkLanguage, SteeringQueueStore,
-    TaskCompletionRegistry, TaskUsageStore, TaskWorkspaceStore, APP_CONTEXT, CAPTURE_MAX_CHARS,
-    CAPTURE_MAX_PER_TURN, CODE_DEV_SANDBOX_REMINDER, CODE_STUDIO_APP_CONTEXT,
+    TaskCompletionRegistry, TaskUsageStore, TaskWorkspaceStore, APP_CONTEXT,
+    CODE_DEV_SANDBOX_REMINDER, CODE_STUDIO_APP_CONTEXT,
     DEVICE_CAMERA_REMINDER, EMBEDDED_APP_CONTEXT, GEO_DISTANCE_REMINDER_NO_TOOL,
     GEO_DISTANCE_REMINDER_WITH_TOOLS, GITHUB_VAULT_REMINDER, IMAGE_GENERATION_REMINDER,
     ORCH_DISK_DELIVERABLES_MARKER, SOCIAL_FEED_REMINDER, STUDIO_AGENT_QUALITY_REMINDER,
     STUDIO_DISK_REMINDER, TRANSPORT_REMINDER, TRANSPORT_REMINDER_NO_SEARCH, WEB_SEARCH_FOLLOWUP_REMINDER,
     WEB_SEARCH_REMINDER, WEB_SEARCH_UNAVAILABLE_REMINDER, WRITE_FILE_REMINDER,
-    get_or_load_agent_profile, set_agent_profile_cache,
+    get_or_load_agent_profile,
 };
 use crate::api_path_utils::{parse_read_file_args, READ_FILE_PARTIAL_DEFAULT_MARKER};
 use crate::api_tool_parser::parse_tool_calls;
@@ -7886,8 +7886,6 @@ pub(crate) async fn run_message_via_llm(
             let heuristic_set: std::collections::HashSet<String> =
                 heuristic_facts.iter().cloned().collect();
             let sem = extract_semaphore();
-            let data_dir_for_extract = data_dir.to_path_buf();
-            let agent_profile_cache_for_extract = agent_profile_cache.clone();
             let extraction_scope = akasha_core::privacy::current();
             tokio::spawn(akasha_core::privacy::scoped_optional(extraction_scope, async move {
                 if !super::background_memory::useful(&msg, is_session_recall) {
@@ -7901,16 +7899,11 @@ pub(crate) async fn run_message_via_llm(
                     }
                 };
                 let extract_prompt = format!(
-                "Extract items to remember. One line per item, each line starts with exactly one of these prefixes:\n\
+                "Extract facts for this session. One line per item, each line starts with exactly one of these prefixes:\n\
 FACT: personal facts (name, preferences, decisions)\n\
 PROJECT: projects created or mentioned\n\
 INTEREST: interests\n\
 IMPORTANT: important information to remember\n\
-AGENT_NAME: the name the user gives the agent (e.g. You are called X)\n\
-AGENT_PERSONALITY: personality or tone requested for the agent\n\
-AGENT_RULE: a rule the agent must follow\n\
-AGENT_CAN: what the agent can do (allowed)\n\
-AGENT_CANNOT: what the agent must not do (forbidden)\n\
 Write only lines with these prefixes, or NOTHING if none. No other text.\n\
 Extract only facts explicitly mentioned (by the user or the assistant). Do not invent anything.\n\nUser: {}\n\nAssistant: {}",
                 crate::llm_prompt_cap::truncate_utf8_bytes(
@@ -7944,75 +7937,13 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                     num_gpu: None,
                     thinking_level: Some("off".into()),
                 };
-                let mut to_promote: Vec<(String, String)> = Vec::new();
-                let mut agent_updates: Vec<(String, String)> = Vec::new();
-                if let Some(Ok(resp)) =
+                let Some(Ok(resp)) =
                     super::background_memory::when_idle(activity, task_id, router.complete(&req))
                         .await
-                {
-                    for line in resp.text.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("AGENT_NAME:") {
-                            agent_updates.push(("AGENT_NAME".to_string(), rest.trim().to_string()));
-                        } else if let Some(rest) = line.strip_prefix("AGENT_PERSONALITY:") {
-                            agent_updates
-                                .push(("AGENT_PERSONALITY".to_string(), rest.trim().to_string()));
-                        } else if let Some(rest) = line.strip_prefix("AGENT_RULE:") {
-                            agent_updates.push(("AGENT_RULE".to_string(), rest.trim().to_string()));
-                        } else if let Some(rest) = line.strip_prefix("AGENT_CAN:") {
-                            agent_updates.push(("AGENT_CAN".to_string(), rest.trim().to_string()));
-                        } else if let Some(rest) = line.strip_prefix("AGENT_CANNOT:") {
-                            agent_updates
-                                .push(("AGENT_CANNOT".to_string(), rest.trim().to_string()));
-                        } else {
-                            let (content, source) = if let Some(rest) = line.strip_prefix("FACT:") {
-                                (rest.trim().to_string(), "user_fact".to_string())
-                            } else if let Some(rest) = line.strip_prefix("PROJECT:") {
-                                (rest.trim().to_string(), "project".to_string())
-                            } else if let Some(rest) = line.strip_prefix("INTEREST:") {
-                                (rest.trim().to_string(), "interest".to_string())
-                            } else if let Some(rest) = line.strip_prefix("IMPORTANT:") {
-                                (rest.trim().to_string(), "important".to_string())
-                            } else {
-                                continue;
-                            };
-                            if !content.is_empty()
-                                && !heuristic_set.contains(&content)
-                                && !should_skip_capture_content(&content)
-                            {
-                                let content_trimmed = if content.len() > CAPTURE_MAX_CHARS {
-                                    content.chars().take(CAPTURE_MAX_CHARS).collect::<String>()
-                                } else {
-                                    content
-                                };
-                                to_promote.push((content_trimmed, source));
-                            }
-                        }
-                    }
-                }
-                // Cap number of items promoted per turn (plan court terme 7).
-                if to_promote.len() > CAPTURE_MAX_PER_TURN {
-                    to_promote.truncate(CAPTURE_MAX_PER_TURN);
-                }
-                if !agent_updates.is_empty() {
-                    let data_dir_extract = data_dir_for_extract.clone();
-                    let cache = agent_profile_cache_for_extract.clone();
-                    let mut profile = match &cache {
-                        Some(c) => get_or_load_agent_profile(&data_dir_extract, c).await,
-                        None => AgentProfile::load(&data_dir_for_extract),
-                    };
-                    for (kind, value) in agent_updates {
-                        profile.apply_extracted(&kind, value);
-                    }
-                    if let Err(e) = profile.save(&data_dir_for_extract) {
-                        tracing::warn!(error = %e, "Failed to save agent profile");
-                    } else {
-                        if let Some(c) = &cache {
-                            set_agent_profile_cache(c, profile).await;
-                        }
-                        tracing::info!("Agent profile updated from conversation");
-                    }
-                }
+                else {
+                    return;
+                };
+                let to_promote = super::background_memory::session_facts(&resp.text, &heuristic_set);
                 if !to_promote.is_empty() {
                     tracing::debug!(
                         count = to_promote.len(),
@@ -8021,11 +7952,9 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                 }
                 for (content, source) in to_promote {
                     let client = client.clone();
-                    let c = content.clone();
-                    let s = source.clone();
                     let session = capture_session.clone();
                     match tokio::task::spawn_blocking(move || {
-                        client.promote(c, s, None, None, Some(session), None, Some("session".into()), None, None)
+                        client.promote(content, source, None, None, Some(session), None, Some("session".into()), None, None)
                     })
                     .await
                     {

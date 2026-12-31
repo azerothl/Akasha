@@ -42,7 +42,12 @@ pub(super) async fn eligible(
         ))
         .unwrap()
     });
-    let active = ACTIVITY.replace_all(&plain, " ");
+    // A reflexive clause describes its subject. Mask only the verb,
+    // leaving coordinated operations and their objects visible.
+    static REFLEXIVE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(?:s['’]|se )\p{L}+\b").unwrap());
+    let subject = REFLEXIVE.replace_all(&plain, " ");
+    let active = ACTIVITY.replace_all(&subject, " ");
     let flags = crate::api::compute_message_intent_flags(&active);
     if flags.code_generation
         || flags.image_generation
@@ -61,7 +66,7 @@ pub(super) async fn eligible(
         Evidence::Supplied => return true,
         Evidence::FollowUp => {}
         Evidence::Unknown if memory.is_some() && inline_reply::constrained(message, true) => {}
-        Evidence::Unknown => return false,
+        Evidence::Unknown | Evidence::Blocked => return false,
     }
     let Some(memory) = memory else { return false };
     let turns = memory.get_turns(session_id).await;
@@ -72,6 +77,8 @@ enum Evidence {
     Supplied,
     FollowUp,
     Unknown,
+    // A prior message cannot make an action or a lookup into a text reply.
+    Blocked,
 }
 
 // Normalize only the request verb and its explicit presentation complement.
@@ -94,15 +101,6 @@ fn reply_wording(plain: &str) -> Cow<'_, str> {
 }
 
 fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) -> Evidence {
-    static REPLY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)\b(?:combien|quels?|quelles?|lequel|laquelle|pourquoi|",
-            r"réponds|(?:re)?donne(?:-moi)?|indique|précise|déduis|(?:re)?calcule|",
-            r"résume|reformule|explique|rédige|extrais|détermine|réécris|présente|traduis|",
-            r"what|which|who|why|how many|how much|calculate|explain|summari[sz]e)\b"
-        ))
-        .unwrap()
-    });
     if plain.contains(['«', '»', '“', '”', '"'])
         || inline_reply::needs_lookup(plain)
         || inline_reply::EXTERNAL.is_match(message)
@@ -111,7 +109,7 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
         || crate::consumer_workflow::runtime_version_request(message)
         || crate::consumer_workflow::recipe_prompt(message).is_some()
     {
-        return Evidence::Unknown;
+        return Evidence::Blocked;
     }
     // Exempt only the local phrase. A later clause can still ask to execute
     // an operation on the calculated result or publish the public version.
@@ -154,7 +152,7 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
         || inline_reply::OPERATE.is_match(&actions)
         || OPERATION.is_match(&actions)
     {
-        return Evidence::Unknown;
+        return Evidence::Blocked;
     }
     // The global classifier matches substrings such as "cours " in "parcours ".
     // Recheck only that flag, retaining the whole wording for all other checks.
@@ -167,14 +165,45 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
                 || crate::api::compute_message_intent_flags(&EMBEDDED.replace_all(plain, " "))
                     .external_info))
     {
-        return Evidence::Unknown;
+        // A broad topic flag in the premise is weaker than a request for
+        // live input. Only allow the follow-up with evidence in this session,
+        // after checking actions and live input across the entire message.
+        if let Some((_, tail)) = plain.split_once(',') {
+            let query = tail.trim_start();
+            let intent = crate::api::compute_message_intent_flags(query);
+            if query.contains('?')
+                && !intent.geolocation_distance
+                && !intent.transport
+                && !intent.external_info
+                && matches!(reply_evidence(query, false), Evidence::FollowUp)
+            {
+                return Evidence::FollowUp;
+            }
+        }
+        return Evidence::Blocked;
     }
+    if inline_reply::privacy::Privacy::from_sources([message]).active() {
+        return Evidence::Supplied;
+    }
+    reply_evidence(plain, inline_reply::QUOTED.is_match(message))
+}
+
+fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
+    static REPLY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:combien|quels?|quelles?|lequel|laquelle|pourquoi|",
+            r"réponds|(?:re)?donne(?:-moi)?|indique|précise|déduis|(?:re)?calcule|",
+            r"résume|reformule|explique|rédige|extrais|détermine|réécris|présente|traduis|",
+            r"what|which|who|why|how many|how much|calculate|explain|summari[sz]e)\b"
+        ))
+        .unwrap()
+    });
     // Numbers in a question or an output-length constraint are not inputs.
     // A project keyword in a statement is harmless, but an instruction to
     // undertake that project must retain its normal route.
     static ASSERTION: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)[:=]\s*\S|\b(?:est|sont|a|ont|vaut|contient|devient|",
+            r"(?i)\b(?:est|sont|a|ont|vaut|contient|devient|",
             r"reste|correspond|comporte|comprend|dure|commence|finit|is|are|has)\b"
         ))
         .unwrap()
@@ -185,35 +214,72 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
     static TRANSFORM: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:résume|reformule|traduis|réécris|extrais|summari[sz]e)\b").unwrap()
     });
-    let mut supplied = (plain.contains('?') || TRANSFORM.is_match(plain))
-        && inline_reply::QUOTED.is_match(message);
+    static PRESENTATION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:(?:réponse|sortie|format|answer|output)\b",
+            r"(?:\s+[\p{L}-]+){0,3}\s*[:=]|",
+            r"(?:réponse|sortie|answer|output)\s+(?:en|sur|au|sous|in|as)\b|",
+            r"(?:au format|sous forme de)\b|^(?:uniquement|seulement|only)\b)"
+        ))
+        .unwrap()
+    });
+    let labelled = |text: &str| {
+        text.split_once([':', '=']).is_some_and(|(key, value)| {
+            key.chars().any(char::is_alphabetic) && !value.trim().is_empty()
+        })
+    };
+    let enumerated = |text: &str| {
+        text.split_once(',').is_some_and(|(first, rest)| {
+            first.chars().any(char::is_alphanumeric) && rest.chars().any(char::is_alphanumeric)
+        })
+    };
+    let mut supplied = quoted && (plain.contains('?') || TRANSFORM.is_match(plain));
     let mut asked = false;
     for clause in plain.split_inclusive(['.', '?', '!', '\n', ';']) {
-        // A premise and its question can share a sentence. Count only the
-        // declarative part before the comma, never numbers in the question.
-        let statement = if let Some(reply) = REPLY.find(clause) {
-            asked = true;
-            clause[..reply.start()]
-                .trim_end()
-                .strip_suffix(',')
-                .unwrap_or("")
-        } else if clause.ends_with('?') {
+        let clause = clause.trim().trim_end_matches(['.', '!', ';']).trim_end();
+        let output = PRESENTATION.find(clause);
+        if output.is_some_and(|m| m.start() == 0) {
             asked = true;
             continue;
+        }
+        // Punctuation alone can mark a question. Avoid requiring a separate
+        // vocabulary for each possible task when the input is delimited.
+        let request = REPLY
+            .find(clause)
+            .or(output)
+            .map(|m| m.start())
+            .or_else(|| clause.ends_with('?').then_some(0));
+        let statement = if let Some(start) = request {
+            asked = true;
+            let (prefix, request) = clause.split_at(start);
+            if let Some((head, data)) = request.split_once(':') {
+                supplied |= output.is_none()
+                    && (labelled(data)
+                        || enumerated(data)
+                        || (TRANSFORM.is_match(head) && data.chars().any(char::is_alphabetic)));
+            }
+            let prefix = prefix.trim_end();
+            if let Some(data) = prefix.strip_suffix(':') {
+                supplied |= enumerated(data);
+                data
+            } else {
+                prefix.strip_suffix([',', '—', '–']).unwrap_or("")
+            }
         } else {
             clause
         };
-        if statement.split_whitespace().count() >= 2
-            && (ASSERTION.is_match(statement)
-                || DIMENSION
-                    .replace_all(statement, " ")
-                    .chars()
-                    .any(|c| c.is_ascii_digit()))
+        if labelled(statement)
+            || (statement.split_whitespace().count() >= 2
+                && (ASSERTION.is_match(statement)
+                    || DIMENSION
+                        .replace_all(statement, " ")
+                        .chars()
+                        .any(|c| c.is_ascii_digit())))
         {
             supplied = true;
         }
     }
-    if (asked && supplied) || inline_reply::privacy::Privacy::from_sources([message]).active() {
+    if asked && supplied {
         Evidence::Supplied
     } else if asked {
         Evidence::FollowUp
@@ -225,6 +291,77 @@ fn evidence(message: &str, plain: &str, flags: &crate::api::MessageIntentFlags) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_data_can_precede_or_follow_a_request() {
+        for text in [
+            "Quelle valeur se répète : vert, bleu, vert ?",
+            "Vert, bleu, vert : quelle valeur se répète ?",
+            "Quelle entrée vient en premier : A=bleu, B=vert ?",
+            "Qui est cité deux fois : Paul, Luc, Paul ?",
+            "Reformule cette phrase : Les volets restent fermés.",
+            "Nom=Opale\nRéponse en un mot.",
+            "The audit has six phases. Output format: one line.",
+            "Le projet dure six mois — combien de mois ?",
+        ] {
+            assert!(eligible(text, "thread", None).await, "{text}");
+        }
+        for text in [
+            "Donne la réponse au format : nom, prénom.",
+            "Quelle valeur manque ? Réponse attendue : 1 mot.",
+            "Quel est le titre ? Format : titre, auteur.",
+            "Réponse en 2 lignes.",
+        ] {
+            assert!(
+                matches!(reply_evidence(text, false), Evidence::FollowUp),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn incidental_topics_require_local_context_and_cannot_override_a_live_request() {
+        let memory = ShortTermStore::new(8, 0.8);
+        memory
+            .append(
+                "a",
+                "user",
+                "La formation Alpha compte neuf membres.".into(),
+            )
+            .await;
+        for text in [
+            "Avec la nouvelle répartition, combien de membres compte Alpha ?",
+            "Comment s’appelle la formation Alpha ? Un mot seul.",
+        ] {
+            assert!(eligible(text, "a", Some(&memory)).await, "{text}");
+            assert!(!eligible(text, "b", Some(&memory)).await, "{text}");
+        }
+        for text in [
+            "Avec la nouvelle répartition, quel est le prix actuel du cuivre pour Alpha ?",
+            "Comment s’appelle la formation Alpha ? Appelle le responsable.",
+        ] {
+            assert!(!eligible(text, "a", Some(&memory)).await, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_format_can_refer_to_a_thread_but_cannot_cancel_an_operation() {
+        let memory = ShortTermStore::new(8, 0.8);
+        memory
+            .append("a", "user", "Le projet Indigo dure six mois.".into())
+            .await;
+        let format = "Durée du projet Indigo, réponse en une ligne.";
+        assert!(eligible(format, "a", Some(&memory)).await);
+        assert!(!eligible(format, "b", Some(&memory)).await);
+        for text in [
+            "Durée du projet Indigo, réponse en une ligne. Ouvre le rapport.",
+            "Consulte le site officiel du projet Indigo. Réponse en une ligne.",
+            "Durée du projet Indigo, réponse en une ligne. Envoie le résultat à Luc.",
+            "Nom=Indigo. Quel temps fera-t-il demain ? Format : une ligne.",
+        ] {
+            assert!(!eligible(text, "a", Some(&memory)).await, "{text}");
+        }
+    }
 
     #[tokio::test]
     async fn statements_supply_data_even_when_the_subject_sounds_like_a_project() {
