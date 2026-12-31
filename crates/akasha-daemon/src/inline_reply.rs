@@ -2,8 +2,10 @@
 //! Keep the model, usage limits and profile of the ordinary conversation.
 pub(crate) mod bundle;
 mod evidence;
+mod formula;
 pub(crate) mod privacy;
 pub(crate) mod review;
+mod vector;
 use crate::memory::ConversationTurn;
 use evidence::timeline;
 use regex::Regex;
