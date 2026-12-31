@@ -70,6 +70,9 @@ struct Mentions {
     // just one property, or describe a different subject with the same name.
     rows: Vec<usize>,
     reference: bool,
+    // A word capitalized only at the start of one sentence should not
+    // silently become a name throughout a long discussion.
+    literal_rows: usize,
 }
 
 #[derive(Default)]
@@ -179,6 +182,7 @@ impl Register {
                 let group = register.groups.entry(word).or_default();
                 group.rows.push(register.facts.len());
                 group.reference |= reference;
+                group.literal_rows += usize::from(reference);
             }
             let turn = i + 1;
             let mut kind = Kind::from_source(&fact);
@@ -353,8 +357,72 @@ impl Register {
             })
             .take(2)
             .count();
-        // Weakly anchored follow-ups need the wider chronological window.
+        // A complete, literal identifier is also a usable anchor on its
+        // own. Plain quantities and fragments never meet this condition.
         anchors >= 2
+            || words.iter().any(|key| {
+                key.chars().any(char::is_numeric)
+                    && self.groups.get(key).is_some_and(|group| group.reference)
+            })
+    }
+
+    // The usual search stops after two hops to avoid spreading through
+    // generic descriptors. A precise name or identifier introduced by a
+    // late correction may itself lead to an earlier definition. Follow
+    // only sparse literal mentions beyond that horizon. Retain the source
+    // rows as written, without assuming that two names denote one entity.
+    fn follow_dependencies(&self, scores: &mut [usize]) {
+        let bridges: Vec<_> = self
+            .groups
+            .iter()
+            .filter(|(word, group)| {
+                (2..=4).contains(&group.rows.len())
+                    && group.literal_rows == group.rows.len()
+                    && (word.chars().any(char::is_numeric) || word.chars().count() >= 3)
+            })
+            .map(|(_, group)| &group.rows)
+            .collect();
+        for _ in 0..3 {
+            let previous = scores.to_vec();
+            for rows in &bridges {
+                let strength = rows.iter().map(|&row| previous[row]).max().unwrap_or(0) / 2;
+                for &row in rows.iter() {
+                    if previous[row] == 0 {
+                        scores[row] = scores[row].max(strength);
+                    }
+                }
+            }
+            if scores == previous.as_slice() {
+                break;
+            }
+        }
+    }
+
+    // Under pressure, a frequently repeated subject can consume the whole
+    // window. Reserve a baseline and the latest explicit delta for each
+    // distinct query anchor before admitting redundant mentions. This is
+    // a selection priority only. The output stays chronological.
+    fn anchor_rows(&self, query: &str) -> BTreeSet<usize> {
+        let mut rows = BTreeSet::new();
+        for word in self.query_words(query) {
+            let Some(group) = self.groups.get(&word) else {
+                continue;
+            };
+            if !group.reference && !self.distinctive(&word, group) {
+                continue;
+            }
+            rows.insert(group.rows[0]);
+            rows.insert(*group.rows.last().unwrap());
+            if let Some(&row) = group
+                .rows
+                .iter()
+                .rev()
+                .find(|&&row| self.facts[row].kind != Kind::Statement)
+            {
+                rows.insert(row);
+            }
+        }
+        rows
     }
 
     // A chain is a reading aid. It lists literal mentions in source order,
@@ -494,6 +562,7 @@ impl Register {
                 for &Revision { source, change } in links.iter().rev() {
                     scores[source] = scores[source].max(scores[change]);
                 }
+                self.follow_dependencies(&mut scores);
                 if total <= room
                     || !links.iter().any(|link| {
                         scores[link.change] > 0
@@ -565,19 +634,20 @@ impl Register {
         // Only a local reply with known context headroom may use a second
         // page. Decide after ranking and topic selection, before dropping
         // any rows. Unrelated material and optional hints cannot trigger it.
-        if allow_extra
-            && self.facts.len() >= MIN_FOCUS_ROWS
-            && order
-                .iter()
-                .map(|&row| self.facts[row].line.len() + 1)
-                .sum::<usize>()
-                > room
-        {
+        let selected_bytes = order
+            .iter()
+            .map(|&row| self.facts[row].line.len() + 1)
+            .sum::<usize>();
+        if allow_extra && self.facts.len() >= MIN_FOCUS_ROWS && selected_bytes > room {
             let expanded = budget + REPLY_BYTES;
             if !focused && total + HEADER.len() <= expanded {
                 header = HEADER;
             }
             room = expanded - header.len();
+        }
+        if focused && selected_bytes > room {
+            let anchors = self.anchor_rows(query);
+            order.sort_by_key(|row| !anchors.contains(row));
         }
         order.retain(|&row| {
             let size = self.facts[row].line.len() + 1;
@@ -677,6 +747,61 @@ mod tests {
             .skip(1)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn dense_reply_recovers_a_definition_beyond_two_bridges_and_its_correction() {
+        let mut h = vec!["Le bulletin est disponible dans les bibliothèques de la région."; 70];
+        h[1] = "Le boîtier T-15 dépend de M-13.";
+        h[13] = "M-13 dessert la chaîne K-11.";
+        h[27] = "K-11 reçoit le signal de A-99.";
+        h[42] = "A-99 utilise le câble N-9.";
+        h[47] = "N-9 est noir.";
+        h[54] = "Hypothèse. N-9 est mauve.";
+        h[60] = "Correction. N-9 est gris.";
+        h[66] = "Le câble N-8 est mauve.";
+        let q = "Et T-15 ?";
+        let result = reply_timeline(&h, q, false);
+        assert!(result.len() < 1024, "{result}");
+        let visible = rows(&result);
+        for i in [1, 13, 27, 42, 47, 60] {
+            assert!(visible.contains(&(i + 1, h[i].into())), "{result}");
+        }
+        assert!(!result.contains("mauve"), "{result}");
+    }
+
+    #[test]
+    fn a_repeated_subject_cannot_crowd_out_another_subjects_first_and_revised_values() {
+        let mut h = vec!["Orion dispose de nombreux compartiments de rangement en chêne."; 110];
+        h[2] = "H-37 possède une porte vitrée.";
+        h[4] = "Orion s'ouvre par le haut.";
+        h[75] = "Correction. Orion s'ouvre par le côté.";
+        h[81] = "Correction. H-37 possède une porte pleine.";
+        let q = "Compare H-37 et Orion.";
+        let result = reply_timeline(&h, q, false);
+        let visible = rows(&result);
+        assert!(result.len() <= REPLY_BYTES && visible.len() < h.len());
+        for i in [0, 2, 75, 81, 109] {
+            assert!(visible.contains(&(i + 1, h[i].into())), "{result}");
+        }
+        assert!(visible.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    }
+
+    #[test]
+    fn sparse_bridges_must_be_literals_in_each_source() {
+        let register = Register::index(
+            &[
+                "Caramel désigne le réseau V-11.",
+                "Le caramel est brun.",
+                "Le 11 est pair.",
+                "Le réseau V-11 dessert Boréal.",
+                "Boréal envoie une copie à l'atelier.",
+            ],
+            true,
+        );
+        let mut scores = vec![64, 0, 0, 0, 0];
+        register.follow_dependencies(&mut scores);
+        assert_eq!(scores, [64, 0, 0, 32, 16]);
     }
 
     #[test]
