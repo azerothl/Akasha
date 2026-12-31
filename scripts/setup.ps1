@@ -44,7 +44,7 @@ if ($InstallUi) { $doInstallUi = $true }
 elseif ($NoInstallUi) { $doInstallUi = $false }
 elseif ($NonInteractive) { $doInstallUi = $false }
 if ($null -eq $doInstallUi) {
-    $uiBundle = $false
+    $uiBundle = Test-Path -LiteralPath (Join-Path $RootDir 'akasha-ui.exe') -PathType Leaf
     foreach ($base in @($RootDir, (Join-Path $RootDir "ui"))) {
         if (Get-ChildItem -Path $base -Filter "*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1) { $uiBundle = $true; break }
         if (Get-ChildItem -Path $base -Filter "*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1) { $uiBundle = $true; break }
@@ -85,5 +85,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host ""
 Write-Host "Setup complete." -ForegroundColor Green
 Write-Host "  CLI: $InstallDir\akasha.exe (restart the terminal for PATH changes)"
-if ($doInstallUi) { Write-Host "  Desktop app: use the Start menu." }
+if ($doInstallUi) {
+    if (Test-Path -LiteralPath (Join-Path $InstallDir 'akasha-ui.exe') -PathType Leaf) {
+        Write-Host "  Desktop app: $InstallDir\akasha-ui.exe"
+    } else {
+        Write-Host "  Desktop app: use the Start menu."
+    }
+}
 exit 0

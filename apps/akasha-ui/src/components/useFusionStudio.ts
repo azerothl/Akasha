@@ -99,6 +99,7 @@ export function useFusionStudio(sessionId: string | null) {
   }, []);
 
   return {
+    hasDocuments: Array.from(library.values()).some(item => !!item.draft.markdown || !!item.undo.length),
     draft, open, view, setView, expanded, setExpanded, show, toggle, apply, undo, remove, resetView, adopt,
     proposal: proposal?.sessionId === sessionId ? proposal.draft : null,
     dismiss: () => setProposal(null),

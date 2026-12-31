@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 sha2 = "0.10"
+semver = "1"
 tempfile = "3"
 akasha-core = { path = "../akasha-core" }
 akasha-plugin-api = { path = "../akasha-plugin-api" }

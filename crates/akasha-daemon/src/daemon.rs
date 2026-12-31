@@ -1398,7 +1398,7 @@ impl Daemon {
                 }
             });
 
-            // Metadata and selective background downloads; application always requires confirmation.
+            // The desktop helper owns the integrated feed. Never combine it with the site version.
             const UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
             if !cfg!(feature="consumer-beta") {tokio::spawn({
                 let cache = update_check_cache.clone();
@@ -1410,8 +1410,11 @@ impl Daemon {
                         tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
                     loop {
                         interval.tick().await;
-                        run_update_check_once(&cache, &base_url).await;
-                        crate::runtime_update::prepare(&update_data_dir).await;
+                        if crate::runtime_update::use_site_feed(&update_data_dir) {
+                            run_update_check_once(&cache, &base_url).await;
+                        } else {
+                            crate::runtime_update::prepare(&update_data_dir).await;
+                        }
                     }
                 }
             });}

@@ -646,6 +646,7 @@ pub struct UpdateStatus {
     pub remote_version: String,
     pub download_url: String,
     pub release_notes_url: Option<String>,
+    pub notes: Option<String>,
     pub last_checked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub error: Option<String>,
 }
@@ -697,16 +698,15 @@ pub async fn run_update_check_once(cache: &UpdateCheckCache, base_url: &str) {
         }
     };
     let mut g = cache.write().await;
-    g.remote_version = data
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.0.0")
-        .to_string();
-    g.download_url = data
-        .get("download_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let version = data["version"].as_str().unwrap_or_default();
+    let Some(page) = akasha_core::updates::release_page(version) else {
+        g.error = Some("Invalid stable version".into());
+        g.last_checked_at = Some(chrono::Utc::now());
+        return;
+    };
+    g.remote_version = version.to_owned();
+    g.download_url = page;
+    g.notes = data["changelog"].as_str().map(|text| text.chars().take(4096).collect());
     g.release_notes_url = data
         .get("release_notes_url")
         .and_then(|v| v.as_str())

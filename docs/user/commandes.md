@@ -79,24 +79,29 @@ Si vous avez installé l'**application desktop** (Akasha UI), lancez-la ; elle s
 
 ### Mise à jour
 
+Sur Windows, ouvrez **Paramètres → Système → Général → Mises à jour**.
+Choisissez le canal **Stable** ou **Preview**. Vous pouvez aussi cliquer sur
+**Vérifier maintenant**. Sur les installations complètes CPU et CUDA, le moteur
+cherche une nouvelle version au démarrage puis toutes les 24 heures. Par défaut,
+il télécharge uniquement les composants modifiés et attend votre confirmation.
+**Plus tard** masque la notification pendant cette session.
+
+Pour installer sans confirmation à chaque fois, cochez **Installer et redémarrer
+automatiquement au lancement si aucune activité n’a commencé**. Akasha peut
+alors redémarrer pendant la première minute d’un lancement sans interaction.
+Une tâche en cours, un brouillon ou une autre fenêtre ouverte reporte l’opération.
+En cas d’erreur, vérifiez le message dans les paramètres avant de réessayer.
+Vos modèles, vos plugins et vos documents restent dans votre profil.
+
 | Commande | Description |
 |----------|-------------|
-| `akasha update check` | Windows installé avec le nouveau setup : vérifie et prépare les seuls composants modifiés. Autres installations : vérifie la version sur le site. |
-| `akasha update install` | Windows : demande confirmation, applique la mise à jour préparée et redémarre le daemon s’il était actif. Linux/macOS : ouvre la page de téléchargement. |
+| `akasha update check` | Sous Windows, vérifie le canal choisi et prépare les fichiers si le téléchargement automatique est activé. Sur les autres plateformes, vérifie la version stable sur le site. |
+| `akasha update install` | Sous Windows, fermez d’abord l’interface. La commande demande confirmation et redémarre le moteur s’il était actif. Sous Linux et macOS, elle ouvre la page de la nouvelle version. |
 
-Sur les nouvelles installations Windows CPU/CUDA, le daemon vérifie les mises à
-jour au plus une fois par jour et télécharge les composants modifiés en arrière-plan.
-La bannière **Mise à jour du moteur Akasha** propose ensuite **Installer et
-redémarrer le moteur**. La confirmation est obligatoire ; attendez la fin des tâches
-en cours avant de l’accepter. La mise à jour conserve vos modèles, bases et réglages.
-L’application desktop elle-même conserve ses installateurs séparés.
-
-Une installation plus ancienne doit être remplacée une fois par une distribution
-incluant `scripts/update.ps1` et `akasha-install.json`. Ensuite, aucun ZIP complet
-n’est nécessaire pour mettre à jour le moteur. Les fichiers inchangés, notamment
-les DLL CUDA, sont réutilisés. Un exécutable modifié est téléchargé en entier.
-
-L'URL de l'API est configurable via la variable d'environnement `AKASHA_APP_BASE_URL` (défaut : `https://azerothl.github.io/Akasha_app`).
+Si vous avez installé l’interface séparément avec un MSI ou un programme
+d’installation plus ancien, installez une fois l’archive complète Windows
+avec l’option Desktop. Lancez ensuite **Akasha Desktop** depuis le menu Démarrer.
+Le fichier `akasha-ui.exe` doit se trouver à côté de `akasha-daemon.exe`.
 
 ---
 
@@ -184,7 +189,7 @@ Prérequis : daemon démarré ; capacités via `GET /api/terminal/capabilities` 
 | Redémarrer le daemon | `/restart` dans le chat |
 | Configurer un fournisseur LLM (sans init) | `akasha config provider set-ollama` / `add-openai` / `add-openrouter` |
 | Vérifier une mise à jour | `akasha update check` |
-| Installer une mise à jour du moteur Windows | `akasha update install` |
+| Installer une mise à jour Windows | `akasha update install` |
 
 Cette documentation est également affichée dans l'**onglet Doc** des interfaces lorsque le daemon est démarré depuis le dossier d'extraction contenant le dossier `docs`.
 

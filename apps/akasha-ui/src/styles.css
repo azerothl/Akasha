@@ -515,7 +515,38 @@ pre,
 }
 
 /* Update banner (new version available) */
+.update-settings {
+  display: grid;
+  justify-items: start;
+  gap: .75rem;
+  padding-block: 1rem;
+  border-bottom: 1px solid var(--akasha-border);
+  overflow-wrap: anywhere;
+}
+.update-settings :is(p, h3) { margin: 0; }
+.update-settings fieldset {
+  display: grid;
+  gap: .65rem;
+  margin: 0;
+  padding: 0;
+  border: none;
+  min-width: 0;
+}
+.update-settings legend { color: var(--akasha-text-muted); margin-bottom: .5rem; }
+.update-settings :is(label, input) { cursor: pointer; }
+.update-settings input { accent-color: var(--akasha-accent); }
+.update-banner progress {
+  display: block;
+  width: min(100%, 22rem);
+  margin-bottom: .75rem;
+  accent-color: var(--akasha-accent);
+}
+.update-banner-steps p { white-space: pre-wrap; }
+.update-banner button:disabled { opacity: .65; cursor: default; }
 .update-banner {
+  max-height: 45vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
   flex-shrink: 0;
   padding: 0.75rem 1.5rem;
   background: var(--akasha-bg-surface);
@@ -532,6 +563,7 @@ pre,
 }
 .update-banner-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.75rem;
 }
