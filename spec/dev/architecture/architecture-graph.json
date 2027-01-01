@@ -1,7 +1,7 @@
 {
   "meta": {
     "product": "Akasha",
-    "version": "0.13.3",
+    "version": "0.13.4",
     "description": "Akasha local-first : contrôles de tâches et approbations, validation des résultats intermédiaires, intégration locale optionnelle avec Akasha Brain, documents sourcés, OCR et sauvegardes chiffrées.",
     "defaultPort": 3876,
     "dataDir": "~/akasha (or AKASHA_DATA_DIR)",
@@ -50,7 +50,16 @@
       "crates/akasha-daemon/src/runtime_update.rs",
       "apps/akasha-ui/src-tauri/src/desktop_update.rs",
       "scripts/update.ps1",
-      "spec/dev/releases/incremental_updates.md"
+      "spec/dev/releases/incremental_updates.md",
+      "crates/akasha-daemon/src/api_llm_loop/studio_phase_review.rs",
+      "crates/akasha-daemon/src/studio_ticket_budget.rs",
+      "crates/akasha-daemon/src/chat_attachments.rs",
+      "crates/akasha-daemon/src/api_llm_loop/chat_context.rs",
+      "crates/akasha-embedded-llm/src/profiles.rs",
+      "apps/akasha-ui/src-tauri/src/portable_update.rs",
+      "apps/akasha-ui/src-tauri/src/desktop_update_core.rs",
+      "apps/akasha-ui/src-tauri/src/desktop_update_transfer.rs",
+      "apps/akasha-ui/src/components/usePortableArchive.ts"
     ]
   },
   "nodes": [
@@ -202,7 +211,7 @@
       "label": "Conversation Worker",
       "layer": "agents",
       "crate": "akasha-daemon/agents",
-      "description": "Direct-mode worker: LLM chat loop with tool calls (TOOL: lines), memory recall, final reply. Implementation: run_message_via_llm in api_llm_loop + api_tool_dispatch. Session continuity retains confirmed revisions and formatting constraints across digressions."
+      "description": "Direct-mode worker: LLM chat loop with tool calls (TOOL: lines), memory recall, final reply. Implementation: run_message_via_llm in api_llm_loop + api_tool_dispatch. Session continuity retains confirmed revisions and formatting constraints across digressions. The daemon keeps supported text and PDF attachments separate from instructions and scopes follow-up access to the conversation. The desktop client receives reminders."
     },
     {
       "id": "specialists",
@@ -293,7 +302,7 @@
       "label": "Embedded LLM",
       "layer": "llm",
       "crate": "akasha-embedded-llm",
-      "description": "Bundled Candle (Qwen3 0.6B) or llama.cpp GGUF (CUDA default Qwen2.5-1.5B Q4_K_M). Evidence via GET /api/capabilities + embedded-status; Rbitnet/DLM no-go v0.11."
+      "description": "Bundled Candle (Qwen3 0.6B) or llama.cpp GGUF (CUDA default Qwen2.5-1.5B Q4_K_M). Evidence via GET /api/capabilities + embedded-status; Rbitnet/DLM no-go v0.11. First-run calibration uses the profiles embedded in the binary unless AKASHA_SPEC_DIR supplies an override."
     },
     {
       "id": "tools",
@@ -404,7 +413,7 @@
       "label": "Studio Projects & Kanban",
       "layer": "data",
       "crate": "akasha-daemon/api_studio",
-      "description": "Project-scoped metadata, ticket relationships, prerequisites, acceptance evidence, release checks for HTTP and SQLite projects, and task links persisted by the daemon."
+      "description": "Project-scoped metadata, ticket relationships, prerequisites, acceptance evidence, release checks for HTTP and SQLite projects, and task links persisted by the daemon. Reviewers check source files independently. Author reports and file paths use only the space remaining after requirements and acceptance criteria."
     },
     {
       "id": "module-catalog",
@@ -552,11 +561,13 @@
       "label": "Desktop updates",
       "layer": "ops",
       "crate": "akasha-daemon / akasha-ui / scripts/update.ps1",
-      "description": "The daemon checks for updates. Windows CPU and CUDA clients share a channel and preferences with the CLI. The updater verifies files, waits for idle, safeguards the profile and checks both processes after restart.",
+      "description": "The daemon checks for updates. Windows CPU and CUDA clients share a channel and preferences with the CLI. The updater verifies files, waits for idle, safeguards the profile and checks both processes after restart. On Linux x86-64 and Intel or Apple Silicon Macs, Tauri checks official archives, verifies size and SHA-256, then opens the cache folder on request. Installation is manual.",
       "apis": [
         "GET /api/update/status",
         "POST /api/update/check (portable)",
-        "POST /api/update/preferences (portable)"
+        "POST /api/update/preferences (portable)",
+        "Tauri check_portable_release",
+        "Tauri download_portable_update"
       ]
     }
   ],
@@ -1088,7 +1099,7 @@
     {
       "id": "flow-direct-chat",
       "name": "Direct chat (UI → reply)",
-      "description": "User sends a simple message from Tauri/TUI. Gateway creates an envelope; Main Agent acks, Supervisor chooses Direct, Conversation worker recalls memory, calls LLM Router, optionally runs tools, then returns the answer.",
+      "description": "User sends a simple message from Tauri/TUI. Gateway creates an envelope; Main Agent acks, Supervisor chooses Direct, Conversation worker recalls memory, calls LLM Router, optionally runs tools, then returns the answer. Follow-up turns use session corrections and scoped attachment data.",
       "steps": [
         "ui-tauri",
         "http-api",
@@ -1324,7 +1335,7 @@
     {
       "id": "flow-code-studio",
       "name": "Code Studio project planning and execution",
-      "description": "Code Studio registers a project and its Kanban backlog with the daemon, submits a task, and follows the ticket scheduler, scoped tools, verification outcomes, and recovery through the same project workspace.",
+      "description": "Code Studio registers a project and its Kanban backlog with the daemon, submits a task, and follows the ticket scheduler, scoped tools, verification outcomes, and recovery through the same project workspace. The daemon tracks review and correction budgets separately and preserves verification evidence between attempts.",
       "steps": [
         "ui-code-studio",
         "http-api",
@@ -1441,13 +1452,24 @@
     },
     {
       "id": "flow-desktop-update",
-      "name": "Desktop update and recovery",
+      "name": "Windows desktop update and recovery",
       "description": "Check the configured feed and prepare verified files. On consent at an idle start, update the Windows client and daemon together. Restore the previous version if either fails verification.",
       "steps": [
         "ui-tauri",
         "http-api",
         "desktop-updates",
         "local-processes",
+        "http-api",
+        "desktop-updates",
+        "ui-tauri"
+      ]
+    },
+    {
+      "id": "flow-portable-update",
+      "name": "Linux and macOS archive download",
+      "description": "Read the update preferences from the daemon. Tauri selects a release for the installed channel and architecture. On request or after explicit opt-in, verify the archive before making it available for manual installation.",
+      "steps": [
+        "ui-tauri",
         "http-api",
         "desktop-updates",
         "ui-tauri"
