@@ -254,9 +254,27 @@ impl Event {
         ) {
             self.duration = Some(n);
         }
-        if let Some(h) = rx!(r"\b(?:pour|dure(?:ra)?|durée de|pendant) ([\p{L}\d-]+) (?:heures?|h)\b(?: (?:et )?([\p{L}\d-]+))?").captures(q) {
-            let minutes=h.get(2).and_then(|v|integer(v.as_str())).unwrap_or(0);
-            self.duration = Some(integer(&h[1])? * 60 + minutes);
+        if let Some(h) =
+            rx!(r"\b(?:pour|dure(?:ra)?|durée de|pendant) ([\p{L}\d-]+) (?:heures?|h)\b")
+                .captures(q)
+        {
+            // Validate the entire modifier. An unsupported correction must
+            // invalidate the old duration, never silently round to whole hours.
+            let tail = q[h.get(0)?.end()..].split(',').next()?.trim();
+            let minutes = match tail.strip_prefix("et ").unwrap_or(tail) {
+                "" => Some(0),
+                "quart" | "un quart" => Some(15),
+                "demie" | "demi" => Some(30),
+                "trois quarts" => Some(45),
+                value => integer(
+                    value
+                        .strip_suffix(" minutes")
+                        .or_else(|| value.strip_suffix(" minute"))
+                        .unwrap_or(value),
+                )
+                .filter(|&m| m < 60),
+            };
+            self.duration = integer(&h[1]).zip(minutes).map(|(h, m)| h * 60 + m);
         }
         Some(())
     }

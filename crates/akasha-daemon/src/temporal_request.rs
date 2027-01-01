@@ -90,8 +90,16 @@ fn recurrence_limit() -> &'static Regex {
         |jours?\s+(?:ouvr[ée]s?|ouvrables?|f[ée]ri[ée]s?)
         |week[-\s]?ends?|en\s+semaine
         |(?:pendant|durant|jusqu['’]|sauf|except[ée]|hors\s+jours?)
-        |(?:(?:pour|sur|les)\s+[\pL\d-]+|\d+)\s+(?:prochaines?\s+)?(?:jours?|semaines?|mois|ans?|ann[ée]es?|fois|occurrences?)
+        |(?:pour|sur|les)\s+[\pL\d-]+\s+(?:prochaine?s?\s+)?(?:jours?|semaines?|mois|ans?|ann[ée]es?|fois|occurrences?)
+        |\d+\s+(?:prochaine?s?\s+(?:jours?|semaines?)|mois|ans?|ann[ée]es?|fois|occurrences?)
     )\b")
+}
+
+// Look for bare durations only after masking the source title. Finding
+// them earlier consumes the unit in overlapping phrases like "2 jours ouvrés".
+fn limited_recurrence(timing: &str) -> bool {
+    recurrence_limit().is_match(timing)
+        || rx!(r"(?i)\b\d+\s+(?:jours?|semaines?)\b").is_match(timing)
 }
 
 fn tomorrow() -> &'static Regex {
@@ -264,7 +272,7 @@ fn source_title(text: &str) -> Option<std::ops::Range<usize>> {
         // source when a qualifier introduces a separate restriction.
         recurrence_limit()
             .find_iter(tail)
-            .find(|m| m.start() > 0 && !delay().find(m.as_str()).is_some_and(|d| d.start() == 0))
+            .find(|m| m.start() > 0)
             .map(|m| m.start()),
     ]
     .into_iter()
@@ -640,7 +648,9 @@ pub fn parse(text: &str) -> Option<Intent> {
             let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || ",;:-".contains(c));
             let joined = rx!(r"(?i)^(?:et|ou|[àa])\b\s*").replace(rest, "");
             let tail = rx!(r"(?i)^(?:plus|moins)\b\s*(?:de\s+|d['’])?").replace(&joined, "");
-            let open_range = rx!(r"(?i)^(?:et|ou)\s+(?:plus|moins)(?:$|[\s,]+(?:de\b|d['’])|[,;])")
+            // A trailing comparison followed by the reminder infinitive
+            // leaves the time open. A noun phrase is still part of the task.
+            let open_range = rx!(r"(?i)^(?:et|ou)\s+(?:plus|moins)(?:$|[,;]|\s+(?:de\s+|d['’])[\pL-]+(?:er|ir|re|oir)\b)")
                 .is_match(rest);
             let additional = open_range
                 || (tail.is_empty() && !joined.is_empty())
@@ -665,7 +675,7 @@ pub fn parse(text: &str) -> Option<Intent> {
             "À quelle heure locale faut-il prévoir cette tâche chaque jour ?".into(),
         ));
     };
-    if recurrence_limit().is_match(s) {
+    if limited_recurrence(s) {
         return Some(Intent::Clarify("Seule une recherche tous les jours sans date de fin est prise en charge. Si cela te convient, reformule ta demande en ce sens.".into()));
     }
     if times.next().is_some()
@@ -760,7 +770,7 @@ pub fn confirms(text: &str, original: &str) -> bool {
             if kind(s) == Some(Kind::Reminder) && !rx!(r"(?i)\brappel\b").is_match(original) {
                 return false;
             }
-            if recurrence_limit().is_match(s) || (tomorrow().is_match(s) && !starts_tomorrow) {
+            if limited_recurrence(s) || (tomorrow().is_match(s) && !starts_tomorrow) {
                 return false;
             }
             // A reply may change the period without repeating the clock.
@@ -835,6 +845,8 @@ mod tests {
             "plus de précisions sur le devis",
             "plus précisément la date de départ",
             "moins de sucre dans le café",
+            "et plus de précisions sur le devis",
+            "ou moins de détails sur le voyage",
         ] {
             let text = format!("Rappelle-moi dans une heure {subject}.");
             assert_eq!(parse(&text), Some(Intent::Create(When::After(3600))));
@@ -993,6 +1005,9 @@ mod tests {
             "pendant 3 jours",
             "en semaine",
             "les jours ouvrés",
+            "2 jours ouvrés",
+            "3 jours ouvrables",
+            "2 prochains jours",
             "pour deux semaines",
             "jusqu’au 15 mai",
         ] {

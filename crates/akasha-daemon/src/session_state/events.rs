@@ -280,6 +280,48 @@ mod tests {
     }
 
     #[test]
+    fn end_times_use_the_complete_duration() {
+        let question = "Quelle est l'heure de fin de Jazz ?";
+        for (duration, expected) in [
+            ("une heure et demie", Some("11:30")),
+            ("deux heures et quart", Some("12:15")),
+            ("une heure et trois quarts", Some("11:45")),
+            ("deux heures et vingt minutes", Some("12:20")),
+            ("une heure et un tiers", None),
+        ] {
+            let declaration = format!("Jazz commence à 10:00 et dure {duration}.");
+            assert_eq!(
+                evidence(&[MUSIC, &declaration], question).as_deref(),
+                expected,
+                "{duration}"
+            );
+        }
+    }
+
+    #[test]
+    fn tables_use_only_the_requested_population() {
+        let history = [MUSIC, ART, SPORT];
+        for (scope, expected) in [
+            ("les inscrits de Jazz", Some("4")),
+            ("les inscrits de Peinture", Some("2")),
+            ("les inscrits de Jazz et de Peinture", Some("5")),
+            ("tous les inscrits", Some("7")),
+            ("les inscrits des trois événements", Some("7")),
+            ("les inscrits des deux événements", None),
+            ("les inscrits de Danse", None),
+            ("tous les inscrits de Danse", None),
+            ("les inscrits", None),
+        ] {
+            let question = format!("Combien de tables de 8 places faut-il pour {scope} ?");
+            assert_eq!(
+                evidence(&history, &question).as_deref(),
+                expected,
+                "{scope}"
+            );
+        }
+    }
+
+    #[test]
     fn corrections_keep_duration_and_use_latest_budget() {
         let history = [MUSIC,ART,
             "Peinture commence à 16:00 pour 45 minutes.",

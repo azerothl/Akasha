@@ -162,12 +162,25 @@ impl Ledger {
                 .checked_add(self.variable?.checked_mul(count)?)?;
             return Some((self.cap? - costs).to_string());
         }
-        if q.contains("tables") && q.contains("places") && q.contains("inscrits") {
-            let n = first_number(q, rx!(r"tables? de ([\p{L}\d-]+) places?"))?;
+        if request.contains("tables") && request.contains("places") && request.contains("inscrits")
+        {
+            let n = first_number(request, rx!(r"tables? de ([\p{L}\d-]+) places?"))?;
             if n == 0 {
                 return None;
             }
-            return Some(((self.sum(&all, |e| e.total)? + n - 1) / n).to_string());
+            // A declaration before the question cannot add another population.
+            // Only an explicit combined population can replace missing IDs.
+            let mut selected = self.mentions(request);
+            if selected.is_empty() {
+                let population = rx!(r"\b(?:(?:tous les|l'ensemble des) inscrits(?: ensemble)?$|inscrits (?:ensemble|au total)|(?:des|les|ces) (?:([\p{L}\d-]+) )?(?:ateliers|événements|sessions|séances|concerts))\b").captures(request)?;
+                if let Some(size) = population.get(1) {
+                    if integer(size.as_str())? != all.len() as i64 {
+                        return None;
+                    }
+                }
+                selected = all;
+            }
+            return Some(((self.sum(&selected, |e| e.total)? + n - 1) / n).to_string());
         }
 
         let group = any(
