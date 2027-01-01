@@ -2551,8 +2551,12 @@ pub(crate) async fn run_message_via_llm(
             // persisted ticket, project, assignment and phase were checked above.
             && (restored_ticket.is_some() || clean_message.contains("[Revue automatique Code Studio]")))
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
-        .map(|t| serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
-            "criteria":t.acceptance_criteria,"author_report":t.evidence.verification_report.or(t.evidence.summary).map(|s|s.chars().take(640).collect::<String>()),"reported_sources":reported_files}).to_string());
+        .map(|t| super::studio_turn::phase::ticket_with_evidence(
+            serde_json::json!({"ticket_id":t.id,"title":t.title,"description":t.description,
+                "criteria":t.acceptance_criteria}),
+            &reported_files,
+            t.evidence.verification_report.or(t.evidence.summary),
+        ));
     let server_ticket = phase_ticket.as_ref().and(scheduled_review.as_deref())
         .and_then(|id| crate::api_studio::studio_get_ticket(&tool_disk_workspace_root,id))
         .is_some_and(|t| t.creation_key.as_deref()==Some("bootstrap:node-sqlite"));
