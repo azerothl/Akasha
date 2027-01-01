@@ -244,6 +244,24 @@ mod tests {
     }
 
     #[test]
+    fn transfers_use_explicit_roles_in_either_order() {
+        let question = "Quelle est la recette de Peinture ?";
+        for transfer in [
+            "Peinture reçoit cinq personnes payantes transférées de Jazz.",
+            "Jazz transfère cinq personnes payantes à Peinture.",
+        ] {
+            let history = [MUSIC, ART, transfer];
+            assert_eq!(evidence(&history, question).as_deref(), Some("168"));
+            assert_eq!(
+                evidence(&history, "Quelle est la recette de Jazz ?").as_deref(),
+                Some("154")
+            );
+        }
+        let unclear = "Cinq personnes payantes sont transférées entre Peinture et Jazz.";
+        assert_eq!(evidence(&[MUSIC, ART, unclear], question), None);
+    }
+
+    #[test]
     fn transfers_reprice_tickets_while_conserving_admissions() {
         let history = [
             MUSIC,
@@ -289,6 +307,9 @@ mod tests {
             ("deux heures et 15 min", Some("12:15")),
             ("deux heures en salle E-2", Some("12:00")),
             ("une heure et un tiers en salle E-2", None),
+            ("une heure en moyenne", None),
+            ("une heure et demie à peu près", None),
+            ("environ 30 minutes", None),
             ("deux heures et quart", Some("12:15")),
             ("une heure et trois quarts", Some("11:45")),
             ("deux heures et vingt minutes", Some("12:20")),
@@ -334,11 +355,35 @@ mod tests {
     }
 
     #[test]
+    fn grouped_counts_are_not_reduced_to_the_last_three_digits() {
+        for (population, expected) in [
+            ("1 000 inscrits, tous payants à 7 €", Some("7000")),
+            (
+                "2 040 inscrits dont 1 000 invités. Les autres paient 7 €",
+                Some("7280"),
+            ),
+            ("1,5 inscrits, tous payants à 7 €", None),
+            ("1 00 inscrits, tous payants à 7 €", None),
+        ] {
+            let facts = format!("Le concert Jazz est animé par Mila. Jazz compte {population}.");
+            assert_eq!(
+                evidence(&[MUSIC, &facts], "Quelle est la recette de Jazz ?").as_deref(),
+                expected,
+                "{facts}"
+            );
+        }
+    }
+
+    #[test]
     fn budgets_use_whole_amounts_and_preserve_cents() {
         let question = "Quelle marge reste-t-il sous le plafond ?";
         let initial = "Budget de 500 €. Frais fixes de 300 € et chaque participant coûte 6 €.";
         for (change, expected) in [
             ("Le plafond passe à 1 000 €.", Some("460")),
+            ("Le budget pour 40 personnes passe à 1 000 €.", Some("460")),
+            ("Les frais fixes pour 2 salles passent à 200 €.", Some("60")),
+            ("Le coût variable pour 2027 passe à 10 €.", Some("-200")),
+            ("Le plafond passe de 500 € à 900 €.", None),
             ("Le budget passe à 1000,50 €.", Some("460,50")),
             ("Le budget passe à 1 000,5 euros.", Some("460,50")),
             ("Frais fixes de 1 300,25 €.", Some("-1040,25")),

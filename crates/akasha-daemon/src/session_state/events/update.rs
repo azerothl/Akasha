@@ -14,6 +14,29 @@ fn cents(amount: &str) -> Option<i64> {
     euros.checked_mul(100)?.checked_add(fraction)
 }
 
+// Validate the full count before splitting sentences or matching single
+// words. A detached group of digits must never become a separate headcount.
+fn normalize_counts(text: &str) -> Option<String> {
+    let count = rx!(
+        r"(?i)([+\d-][\d.,'/_ +\-]*) ((?:sont |est )?(?:inscrits?|participants?|spectateurs?|personnes?|places?|payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?))\b"
+    );
+    let mut result = String::new();
+    let mut offset = 0;
+    for matched in count.captures_iter(text) {
+        let number = matched.get(1)?;
+        if !rx!(r"^(?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)$").is_match(number.as_str()) {
+            return None;
+        }
+        let digits = number.as_str().replace(' ', "");
+        integer(&digits)?;
+        result.push_str(&text[offset..number.start()]);
+        result.push_str(&digits);
+        offset = number.end();
+    }
+    result.push_str(&text[offset..]);
+    Some(result)
+}
+
 impl Ledger {
     fn register(&mut self, name: &str) -> Option<usize> {
         if let Some(id) = self.event_id(&name.to_lowercase()) {
@@ -67,10 +90,14 @@ impl Ledger {
                 .peek()
                 .and_then(|next| next.get(0))
                 .map_or(q.len(), |m| m.start());
-            let text = &q[start..end];
-            let Some(amount) =
-                rx!(r"^[^\d.!?;€+-]{0,64}([+\d-][^!?;€\pL]*)(?:€|euros?\b)").captures(text)
-            else {
+            // Work back from the currency, not the first number in the
+            // description. A year or a headcount may precede the amount.
+            let field = rx!(r"[.!?;](?:\s|$)")
+                .split(&q[start..end])
+                .next()
+                .unwrap_or("");
+            let mut currencies = rx!(r"€|euros?\b").find_iter(field);
+            let Some(unit) = currencies.next() else {
                 continue;
             };
             let target = if label.get(1).is_some() {
@@ -80,7 +107,15 @@ impl Ledger {
             } else {
                 &mut self.variable
             };
-            *target = cents(&amount[1]);
+            // Multiple amounts or malformed corrections invalidate the
+            // previous value. They cannot silently restore the old budget.
+            *target = if currencies.next().is_some() {
+                None
+            } else {
+                rx!(r"(?:^|[\s:=])([+\d-][\d.,'/_ +\-]*)$")
+                    .captures(&field[..unit.start()])
+                    .and_then(|amount| cents(&amount[1]))
+            };
         }
         self.set_gap(q);
     }
@@ -119,8 +154,11 @@ impl Ledger {
             }
             return Some(());
         }
-        let facts = q.split('?').next()?;
-        self.discover(text.split('?').next()?)?;
+        let normalized = normalize_counts(text.split('?').next()?)?;
+        let text = normalized.as_str();
+        let lower = text.to_lowercase();
+        let facts = lower.as_str();
+        self.discover(text)?;
         if self.events.is_empty() {
             return Some(());
         }
@@ -162,16 +200,40 @@ impl Ledger {
         }
 
         if any(facts, &["transféré", "transfère"]) && facts.contains("payant") {
-            let n = first_number(
-                facts,
-                rx!(r"\b([\p{L}\d-]+) (?:personnes? |places? )?payant"),
-            )?;
-            let next = *ids.get(1)?;
-            if self.events[first].paying()? < n {
+            // Resolve both roles in the transfer itself, independently of
+            // mention order or a question in the next sentence.
+            let mut transfers = facts
+                .split(['.', '!', ';'])
+                .filter(|s| any(s, &["transféré", "transfère"]));
+            let transfer = transfers.next()?;
+            if transfers.next().is_some() || self.mentions(transfer).len() != 2 {
                 return None;
             }
-            self.events[first].total = Some(self.events[first].total? - n);
-            self.events[next].total = Some(self.events[next].total? + n);
+            let role = |pattern: &Regex| {
+                let mut matches = pattern.captures_iter(transfer);
+                let found = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                self.event_id(found.get(1).or_else(|| found.get(2))?.as_str())
+            };
+            let from = role(rx!(
+                r"\b(?:(?:de |d')([\p{L}\d_-]+)|([\p{L}\d_-]+) transfère)\b"
+            ))?;
+            let to = role(rx!(
+                r"\b(?:(?:vers |à )([\p{L}\d_-]+)|([\p{L}\d_-]+) reçoit)\b"
+            ))?;
+            let n = first_number(
+                transfer,
+                rx!(r"\b([\p{L}\d-]+) (?:personnes? |places? )?payant"),
+            )?;
+            if from == to || self.events[from].paying()? < n {
+                return None;
+            }
+            let remaining = self.events[from].total?.checked_sub(n)?;
+            let received = self.events[to].total?.checked_add(n)?;
+            self.events[from].total = Some(remaining);
+            self.events[to].total = Some(received);
             return Some(());
         }
         let room = rx!(
@@ -268,6 +330,11 @@ impl Event {
                 return None;
             }
             self.start = Some(h * 60 + m);
+        }
+        if rx!(r"\b(?:dure(?:ra)?|durée|pendant|pour)\b").is_match(q)
+            && rx!(r"\b(?:en moyenne|à peu près|environ|approximativement|au (?:moins|plus)|près de|plus ou moins|maximum|minimum)\b").is_match(q) {
+            self.duration = None;
+            return Some(());
         }
         if let Some(n) = first_number(
             q,
