@@ -121,7 +121,8 @@ impl Ledger {
     }
 
     pub(super) fn apply(&mut self, text: &str, q: &str) -> Option<()> {
-        if let Some(found) = rx!(r"(?:absent|manquant|inconnu)[^.!?]{0,48}(?:écris|indique|réponds|utilise) ([\p{Lu}\d_-]+)\b").captures(text) {
+        if let Some(found) = rx!(r"(?i:absent|manquant|inconnu)[^.!?]{0,48}(?i:écris|indique|réponds|utilise) ([\p{Lu}\d_-]+)\b").captures(text)
+            .or_else(|| rx!(r"(?i:écris|indique|réponds|utilise) ([\p{Lu}\d_-]+)\b[^.!?]{0,48}(?i:absent|manquant|inconnu)").captures(text)) {
             if found[1].len() <= 16 { self.missing = Some(found[1].to_owned()); }
         }
         if q.starts_with("si ")
@@ -274,7 +275,28 @@ impl Ledger {
 
 impl Event {
     fn update_people(&mut self, q: &str) -> Option<()> {
-        if let Some(n) = first_number(
+        let departure = any(q, &["désist", "annulent", "annule ", "retire"]);
+        let people = rx!(
+            r"\b([\p{L}\d-]+) (?:(?:personnes?|places?|participants?|inscrits?|spectateurs?) )?(payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?|participants?|inscrits?|spectateurs?|personnes?|places?)\b"
+        );
+        if let Some(change) = people.captures(q).filter(|_| departure) {
+            let count = integer(&change[1])?;
+            let remaining = self.total?.checked_sub(count)?;
+            if remaining < 0 {
+                return None;
+            }
+            if change[2].starts_with("payant") {
+                if self.paying()? < count {
+                    return None;
+                }
+            } else if change[2].starts_with("invit") || change[2].starts_with("gratuit") {
+                self.free = Some(self.free?.checked_sub(count)?);
+            } else if self.free != Some(0) {
+                // Allocation between free and paid seats is not known.
+                self.free = None;
+            }
+            self.total = Some(remaining);
+        } else if let Some(n) = first_number(
             q,
             rx!(r"\b([\p{L}\d-]+) (?:inscrits?|participants?|spectateurs?)\b"),
         ) {
@@ -294,12 +316,6 @@ impl Event {
                 self.total = Some(self.total? + n);
                 self.free = Some(self.free? + n);
             }
-        } else if let Some(n) =
-            first_number(q, rx!(r"\b([\p{L}\d-]+) (?:personnes? |places? )?payant"))
-        {
-            if any(q, &["désist", "annulent", "annule ", "retire"]) {
-                self.total = Some(self.total? - n);
-            }
         }
         if self
             .free
@@ -307,17 +323,17 @@ impl Event {
         {
             return None;
         }
-        if !q.contains("par inscrit") {
-            // No cent rounding: if a decimal price is supplied, the previous
-            // integer value is no longer evidence for a new receipt.
-            if rx!(r"\d+,\d+ *(?:€|euros?)").is_match(q) {
-                self.price = None;
-            } else if let Some(n) = first_number(
-                q,
-                rx!(r"(?:paient|paie|coûte|à|tarif de|tarif est de) (\d+) *(?:€|euros?)"),
-            ) {
-                self.price = Some(n);
-            }
+        // A monetary amount in the event's clause is not enough to
+        // change its ticket price. Require an explicit payment or price.
+        let payment = rx!(
+            r"\b(?:paient|paie|payant(?:e|es|s)? à|(?:tarif|billet|ticket|entrée|prix)(?: [\pL'-]+){0,6}) ([\d., ]+) *(?:€|euros?\b)"
+        );
+        let unit_price =
+            rx!(r"\b(?:à|de) ([\d., ]+) *(?:€|euros?) par (?:place payante|billet|entrée)\b");
+        if let Some(amount) = payment.captures(q).or_else(|| unit_price.captures(q)) {
+            // The ticket ledger uses whole euros. Never keep a stale
+            // integer if a later price has a fractional component.
+            self.price = cents(&amount[1]).filter(|n| n % 100 == 0).map(|n| n / 100);
         }
         Some(())
     }

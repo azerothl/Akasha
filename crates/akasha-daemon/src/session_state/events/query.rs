@@ -61,12 +61,15 @@ enum Field {
 }
 
 impl Field {
+    fn columns() -> &'static Regex {
+        rx!(
+            r"\b(codes? de salle|salle|prénoms?|responsable|heure de début|heure de fin|nombre de payants|nombre de gratuits|effectif|recette)\b"
+        )
+    }
+
     fn requested(text: &str) -> Vec<Self> {
         let mut fields = Vec::new();
-        let columns = rx!(
-            r"\b(codes? de salle|salle|prénoms?|responsable|heure de début|heure de fin|nombre de payants|nombre de gratuits|effectif|recette)\b"
-        );
-        for token in columns.find_iter(text) {
+        for token in Self::columns().find_iter(text) {
             let field = match token.as_str() {
                 "code de salle" | "codes de salle" | "salle" => Self::Room,
                 "prénom" | "prénoms" | "responsable" => Self::Lead,
@@ -113,24 +116,28 @@ impl Ledger {
     // dropped during lookup. Check the original spelling, including names
     // joined by commas, before accepting any aggregate or ordered result.
     fn complete_event_lists(&self, request: &str) -> bool {
-        let words = rx!(r"[\p{L}\d_-]+");
-        let joint = rx!(r"(?i)^(?:\s*(?:,|&)\s*(?:et\s+)?|\s+(?:et|ou)\s+)(?:de\s+|d['’])?$");
+        // Treat each introductory article and its noun as one reference.
+        // A projected field is not an event, even after the same connector.
+        let words = rx!(
+            r"(?i)(?:de\s+|d['’]|du\s+|des\s+)?(?:(?:le|la|les)\s+|l['’])?(?:(?:atelier|événement|concert|session|séance)\s+)?([\p{L}\d_-]+)"
+        );
+        let joint = rx!(r"(?i)^(?:\s*(?:,|&)\s*(?:et\s+)?|\s+(?:et|ou)\s+)$");
+        let field = |token: regex::Match<'_>| {
+            Field::columns()
+                .find(&request[token.start()..].to_lowercase())
+                .is_some_and(|m| m.start() == 0)
+        };
         let mut previous: Option<regex::Match<'_>> = None;
-        for word in words.find_iter(request) {
-            if matches!(word.as_str(), "et" | "ou" | "de" | "d") {
+        for found in words.captures_iter(request) {
+            let word = found.get(1).expect("reference noun");
+            if matches!(word.as_str().to_lowercase().as_str(), "et" | "ou") {
                 continue;
             }
             if let Some(left) = previous {
-                let between = &request[left.end()..word.start()];
+                let between = &request[left.end()..found.get(0).expect("reference").start()];
                 if joint.is_match(between) {
                     let first = self.event_id(&left.as_str().to_lowercase());
                     let second = self.event_id(&word.as_str().to_lowercase());
-                    // A determiner starts another noun phrase ("et de
-                    // la salle"). A direct conjunction can coordinate two
-                    // names even when neither one has a capital letter.
-                    let determiner = rx!(
-                        r"(?i)^(?:les?|la|l|des|du|un|une|ma|mon|mes|ta|ton|tes|sa|son|ses|nos|vos|leur|leurs|ce|cette|ces)$"
-                    );
                     let next = request[word.end()..].trim_start();
                     let list = between.trim() != ","
                         || word.as_str().starts_with(char::is_uppercase)
@@ -138,8 +145,7 @@ impl Ledger {
                         || next.starts_with([',', '.', '!', ';']);
                     if list
                         && first.is_some() != second.is_some()
-                        && !determiner.is_match(word.as_str())
-                        && !determiner.is_match(left.as_str())
+                        && !field(if first.is_none() { left } else { word })
                     {
                         return false;
                     }
@@ -243,11 +249,25 @@ impl Ledger {
                 "intervalle",
             ],
         );
-        let order = q
-            .rsplit_once("dans l'ordre")
-            .map_or(if pair { q } else { request }, |(_, rest)| rest);
-        let mut ids = self.mentions(order);
-        if ids.is_empty() && order != q {
+        // Preserve the spelling of an ordering clause, including a separate
+        // sentence after the question. Validate every span used for lookup.
+        let order = rx!(r"(?i)\bdans l'ordre\b")
+            .find_iter(&original)
+            .last()
+            .map_or(if pair { original.as_str() } else { reporting }, |m| {
+                &original[m.end()..]
+            });
+        if order != reporting && !self.complete_event_lists(order) {
+            return None;
+        }
+        let mut ids = self.mentions(&order.to_lowercase());
+        if ids.is_empty() && order != reporting {
+            ids = self.mentions(request);
+        }
+        if ids.is_empty() && order != original && request != q {
+            if !self.complete_event_lists(&original) {
+                return None;
+            }
             ids = self.mentions(q);
         }
         let all: Vec<_> = (0..self.events.len()).collect();
@@ -505,5 +525,57 @@ impl Ledger {
             return Some(event.paying()?.to_string());
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn articles_do_not_hide_missing_event_names_or_turn_fields_into_names() {
+        let turns = [
+            "Mila dirige Jazz en salle A. Il y a 31 inscrits.",
+            "Raoul dirige Peinture en salle B. Il y a 9 inscrits.",
+        ];
+        for names in [
+            "Jazz et de la Danse",
+            "Jazz et de l’atelier Danse",
+            "la danse et du jazz",
+        ] {
+            let question = format!("Nombre d'inscrits de {names} ?");
+            assert_eq!(evidence(&turns, &question), None, "{question}");
+        }
+        assert_eq!(
+            evidence(&turns, "Nombre d'inscrits de Jazz et de la Peinture ?").as_deref(),
+            Some("40")
+        );
+        assert!(Ledger {
+            events: vec![Event {
+                key: "jazz".into(),
+                ..Event::default()
+            }],
+            ..Ledger::default()
+        }
+        .complete_event_lists("Jazz et de la salle"));
+    }
+
+    #[test]
+    fn trailing_order_must_resolve_all_its_names() {
+        let turns = [
+            "Mila dirige Jazz en salle A. Il y a 31 inscrits.",
+            "Raoul dirige Peinture en salle B. Il y a 9 inscrits.",
+        ];
+        for separator in [".", "?"] {
+            for (names, expected) in [("Jazz et Danse", None), ("peinture et jazz", Some("9/31"))] {
+                let question =
+                    format!("Donne le nombre d'inscrits{separator} Dans l’ordre {names}.");
+                assert_eq!(
+                    evidence(&turns, &question).as_deref(),
+                    expected,
+                    "{question}"
+                );
+            }
+        }
     }
 }

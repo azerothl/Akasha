@@ -143,6 +143,21 @@ fn clean(message: &str) -> Option<String> {
     )
 }
 
+// Answers to questions are not evidence. Keep explicit corrections and
+// missing-value instructions, including those written as imperatives.
+fn event_statements(text: &str) -> String {
+    crate::inline_reply::sentences(text)
+        .into_iter()
+        .map(|(part, _)| part.trim())
+        .filter(|part| {
+            !part.ends_with('?')
+                && !rx!(r"(?i)^(?:est-ce que|qui|quels?|quelles?|combien|quand|où)\b")
+                    .is_match(part)
+        })
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
 pub(super) fn evidence(turns: &[&str], question: &str) -> Option<String> {
     if turns.len() > 256
         || question.len() > 8192
@@ -159,11 +174,11 @@ pub(super) fn evidence(turns: &[&str], question: &str) -> Option<String> {
     let mut state = Ledger::default();
     for message in turns {
         if let Some(text) = clean(message) {
-            let facts = crate::inline_reply::declaration(&text);
+            let facts = event_statements(&text);
             state.apply(&facts, &facts.to_lowercase())?;
         }
     }
-    let facts = crate::inline_reply::declaration(&current);
+    let facts = event_statements(&current);
     state.apply(&facts, &facts.to_lowercase())?;
     if state.events.is_empty() {
         return None;
@@ -178,6 +193,53 @@ mod tests {
     const MUSIC: &str = "Le concert Jazz est animé par Mila en salle E-2. Il y a 31 inscrits dont 4 invités. Les autres paient 7 €.";
     const ART: &str = "Raoul pilote Peinture en salle B-9. Il y a 9 inscrits, tous payants à 12 €.";
     const SPORT: &str = "Max dirige Sport en salle A-3. Il a 15 participants dont 6 gratuits à 21 € par place payante.";
+
+    #[test]
+    fn instructions_can_record_corrections_without_turning_questions_into_facts() {
+        let turns = [
+            MUSIC,
+            "Précise que Jazz est désormais en salle R-2.",
+            "Jazz est encore en salle E-2 ?",
+        ];
+        assert_eq!(
+            evidence(&turns, "Quel est le code de salle de Jazz ?").as_deref(),
+            Some("R-2")
+        );
+        let missing = [
+            "Le concert Jazz est animé par Mila.",
+            "Réponds MANQUE si le tarif est absent.",
+        ];
+        assert_eq!(
+            evidence(&missing, "Quel tarif pour Jazz ?").as_deref(),
+            Some("MANQUE")
+        );
+    }
+
+    #[test]
+    fn attendance_changes_and_budgets_are_not_total_or_price_assignments() {
+        let q = "Quelle est la recette de Jazz ?";
+        for budget in [
+            "Le budget de Jazz est limité à 1000 €.",
+            "Le budget de Jazz est limité à 99,50 €.",
+            "Pour Jazz, la sono coûte 500 €.",
+        ] {
+            assert_eq!(evidence(&[MUSIC, budget], q).as_deref(), Some("189"));
+        }
+        let history = [MUSIC, "Cinq participants payants de Jazz se désistent."];
+        assert_eq!(
+            evidence(&history, "Combien d'inscrits pour Jazz ?").as_deref(),
+            Some("26")
+        );
+        assert_eq!(evidence(&history, q).as_deref(), Some("154"));
+        assert_eq!(
+            evidence(&[MUSIC, "Deux invités de Jazz annulent."], q).as_deref(),
+            Some("189")
+        );
+        assert_eq!(
+            evidence(&[MUSIC, "Cinq participants de Jazz se désistent."], q),
+            None
+        );
+    }
 
     #[test]
     fn old_rooms_and_paid_seats_survive_long_gaps_and_unapproved_changes() {

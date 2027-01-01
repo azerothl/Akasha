@@ -372,7 +372,7 @@ fn context(h: &[&str], q: &str) -> String {
 // Split only on sentence boundaries outside literal data. Offsets refer to
 // the original input, so accents, whitespace and punctuation inside a value
 // are retained even when the value contains a question or directive.
-fn sentences(s: &str) -> Vec<(&str, &'static str)> {
+pub(crate) fn sentences(s: &str) -> Vec<(&str, &'static str)> {
     let mut separator = "";
     let mut spans = Vec::new();
     let mut begin = 0;
