@@ -340,40 +340,52 @@ fn columns(q: &str, text: &str) -> Option<String> {
     Some(fields.join(sep))
 }
 
+/// Only offer a private expression for a single, unformatted integer.
+pub(crate) fn single_integer(request: &str) -> bool {
+    instruction(request).is_some_and(|q| !q.contains("json") && integer_shape(&q))
+}
+
+fn integer_shape(q: &str) -> bool {
+    q.contains("un seul entier") || q.contains("entier seul")
+}
+
 /// Only explicit, mechanically checkable contradictions justify another
 /// generation. A lack of a repair, or a negative answer, is not a defect.
 pub(crate) fn conflicts(request: &str, answer: &str, contextual: bool) -> bool {
-    let Some(q) = instruction(request) else {
-        return false;
-    };
+    defect(request, answer, contextual).is_some()
+}
+
+pub(crate) fn defect(request: &str, answer: &str, contextual: bool) -> Option<&'static str> {
+    let q = instruction(request)?;
     let value = answer.trim();
-    if q.contains("json") && value.starts_with(['[', '{']) {
-        return serde_json::from_str::<serde_json::Value>(value).is_err();
+    let json = q.contains("json");
+    if !(json && value.starts_with(['[', '{'])) && ABSTAIN.is_match(value) {
+        return None;
     }
-    if ABSTAIN.is_match(value) {
-        return false;
-    }
-    if q.contains("json") {
-        return serde_json::from_str::<serde_json::Value>(value).is_err();
+    if json {
+        return serde_json::from_str::<serde_json::Value>(value)
+            .is_err()
+            .then_some("json");
     }
     if q.contains("sans espace")
         && value.contains(char::is_whitespace)
         && (!contextual || delimited_fields(request, value).as_deref() != Some(value))
     {
-        return true;
+        return Some("spaces");
     }
     if (q.contains("un seul mot") || q.contains("mot seul")) && value.split_whitespace().count() > 1
     {
-        return true;
+        return Some("word");
     }
-    if q.contains("un seul entier") || q.contains("entier seul") {
+    if integer_shape(&q) {
         let digits = value.strip_prefix(['+', '-', '−']).unwrap_or(value);
-        return digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit());
+        return (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
+            .then_some("integer");
     }
     if (q.contains("une seule ligne") || q.contains("une ligne")) && value.lines().count() > 1 {
-        return true;
+        return Some("lines");
     }
-    false
+    None
 }
 
 pub(crate) fn render(request: &str, reply: &str) -> Option<String> {

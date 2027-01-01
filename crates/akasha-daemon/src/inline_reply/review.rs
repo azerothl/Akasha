@@ -1,7 +1,9 @@
 //! One complete tool-free answer, optionally rechecked on observable defects.
 //! History length alone is not evidence that the first answer is unreliable.
+mod grounded;
 use super::{privacy::Privacy, Reply};
 use akasha_llm::CompletionRequest;
+pub(crate) use grounded::Calculation;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -11,7 +13,7 @@ use std::sync::LazyLock;
 // Constrain the verification text only. Lowering the generation limit
 // would also truncate the public field and force another full inference.
 const COMPACT: &str = "Réponds en deux lignes. Vérifie sur la première avec une seule égalité ou les valeurs décisives en huit mots maximum, sans explication. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
-const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+const VALIDATION: &str = "Deux lignes uniquement. Première ligne : une égalité ou les valeurs décisives, huit mots maximum, sans phrase ni explication. Deuxième ligne : RÉSULTAT : puis la réponse seule dans le format demandé.";
 
 // Keep a user-supplied label, including Markdown variants, out of the
 // private protocol. The ordinary answer path keeps the original wording.
@@ -175,6 +177,13 @@ pub(crate) fn public_field(question: &str, output: &str) -> Option<String> {
 impl Reply {
     pub(crate) fn reviewable(&self) -> bool {
         self.calculated.is_none() && self.packet.is_none()
+    }
+
+    pub(crate) fn same_format_defect(&self, user: &str, first: &str, second: &str) -> bool {
+        let defect = |text: &str| {
+            crate::answer_format::defect(user, &self.finish(user, text), !self.history.is_empty())
+        };
+        !self.blocks && defect(first).is_some_and(|kind| defect(second) == Some(kind))
     }
 
     /// The first generation already uses the normal final-answer contract.
@@ -396,6 +405,15 @@ mod tests {
         ] {
             assert_eq!(public_field("", malformed), None, "{malformed}");
         }
+    }
+
+    #[test]
+    fn a_repeated_shape_failure_is_independent_of_wording() {
+        let q = "Choisis une valeur. Un seul entier.";
+        let reply = Reply::prepare(&[], q);
+        assert!(reply.same_format_defect(q, "deux ou trois", "cinq ou six"));
+        assert!(!reply.same_format_defect(q, "deux ou trois", "3"));
+        assert!(!reply.same_format_defect(q, "2", "cinq ou six"));
     }
 
     #[test]
