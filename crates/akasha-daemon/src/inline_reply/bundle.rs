@@ -1349,6 +1349,132 @@ mod tests {
     }
 
     #[test]
+    fn changed_measure_cannot_reuse_an_unbound_summary() {
+        let q = JOB
+            .replace("toml", "csv")
+            .replace("45 cm", "45 cm, puis 21 cm")
+            + "\n3. Bloc svg — Graphique du CSV.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let p = Privacy::from_sources(["Code privé RUNE82 à ne reproduire nulle part."]);
+        let draft = concat!(
+            "```csv\nnom;valeur\nOrme;23\nPin;21\n```\n",
+            "```md\nTotal 44.\n```\n",
+            "```plot\n332 104 hbar A B scale=8 start=8 step=51 size=24\n```"
+        );
+        let (retry, data) = job.writer(&req, draft, &p);
+        assert_eq!(
+            data.as_ref().unwrap().repair_reason(),
+            Some("missing_expression")
+        );
+        let attempt = |s: &str| job.reviewed(&job.decode(s.to_owned()), data.clone());
+
+        // A cell-only patch would leave 24 + 21 alongside the old 44.
+        let patch = r#"["f1-f2"]"#;
+        assert!(attempt(patch).is_none());
+        assert!(!retry.prompt.contains("Total 44."));
+        assert!(retry.prompt.contains("bloc md") && retry.prompt.contains("2 éléments"));
+
+        let fresh = r#"["f1-f2","Total @{B2+B3}."]"#;
+        let corrected = attempt(fresh).unwrap();
+        let rendered = finish(&q, &corrected).unwrap();
+        assert!(rendered.contains("Total 45."));
+        assert!(rendered.contains("Orme;24\nPin;21"));
+        assert!(rendered.contains(">Orme 24</text>") && rendered.contains(">Pin 21</text>"));
+        assert!(!rendered.contains("44.") && !rendered.contains("@{"));
+        assert_eq!(
+            attempt(&format!("```json\n{fresh}\n```")).unwrap(),
+            corrected
+        );
+        let citation = attempt(r#"["f1-f2","Écart @{B2-B3}. Référence @{f2}."]"#).unwrap();
+        assert!(citation.contains("Écart 3. Référence 21."));
+
+        for bad in [
+            r#"["f1-f2","Total 44."]"#,
+            r#"["f1-f2","Total @{44}."]"#,
+            r#"["f1-f2","Total @{B2*0+44}."]"#,
+            r#"["f1-f2","Total @{B2+B3}, avant 44."]"#,
+            r#"["f1-f2","Total @{B2+B3}, avant 44cm."]"#,
+            r#"["f1-f2","Total @{B2+B3}, avant @{f9}."]"#,
+            r#"["f1-f2","Total @{f1}."]"#,
+            r#"["f1-f2","Total @{B2+Z9}."]"#,
+            r#"["f1-f2","Total @{B2+B3}. RUNE82"]"#,
+            r#"["f1-f2","Total @{B2+B3}. R\u0055NE82"]"#,
+            r#"["f1-f2","Total @{B2+B3}.\n```\n```txt\nAutre"]"#,
+            r#"["f1-f2","Total @{B2+B3}.", "Autre"]"#,
+            r#"["f1-f2",null]"#,
+            r#"["f1-f2","Données."]"#,
+            r#"["f1-f9","Total @{B2+B3}."]"#,
+            "```csv\nnom;valeur\nOrme;@{f1-f2}\nPin;21\n```",
+        ] {
+            assert!(attempt(bad).is_none(), "{bad}");
+        }
+
+        // A linked template remains valid. An identifier is not an integer
+        // claim. Neither case requires the model to rewrite the prose.
+        for (original, expected) in [
+            ("Total @{B2+B3}.", "Total 45."),
+            ("Lot Y8.", "Lot Y8."),
+            ("Mesure vérifiée.", "Mesure vérifiée."),
+        ] {
+            let alternative = draft.replace("Total 44.", original);
+            let (_, retained) = job.writer(&req, &alternative, &p);
+            let answer = job.reviewed(patch, retained).unwrap();
+            assert!(answer.contains(expected), "{answer}");
+        }
+        // A formula confirming every previous value needs no prose change.
+        let same = draft
+            .replace("Orme;23", "Orme;24")
+            .replace("Total 44.", "Total 45.");
+        let (_, stable) = job.writer(&req, &same, &p);
+        assert!(job.reviewed(patch, stable).unwrap().contains("Total 45."));
+        // Coincidence with a source number or a different row does not
+        // make the sentence authoritative when the repaired value changes.
+        for prose in ["Montant 21.", "Montant 45.", "Masse 44mg."] {
+            let alternative = draft.replace("Total 44.", prose);
+            let (_, retained) = job.writer(&req, &alternative, &p);
+            assert!(job.reviewed(patch, retained).is_none());
+        }
+    }
+
+    #[test]
+    fn joint_repair_preserves_bound_views_and_never_switches_row_identity() {
+        let q = JOB
+            .replace("toml", "csv")
+            .replace("45 cm", "45 cm, puis 21 cm")
+            + "\n3. Bloc svg — Graphique du CSV.\n4. Bloc txt — Complément.";
+        let req = request(&q);
+        let reply = super::super::Reply::prepare(&[], &q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let original = concat!(
+            "```csv\nobjet;valeur\nQuartz;23\nNacre;21\n```\n",
+            "```txt\nDifférence 2.\n```\n",
+            "```md\nTotal 44.\n```\n",
+            "```plot\n448 120 hbar A B scale=5 start=8 step=36 size=20\n```"
+        );
+        let policy = Privacy::default();
+        let (retry, data) = job.writer(&req, original, &policy);
+        assert!(retry.prompt.contains("3 éléments"));
+        let repair = r#"["f1-f2","Total @{B2+B3}.","Différence @{B2-B3}."]"#;
+        let reviewed = job.reviewed(repair, data.clone()).unwrap();
+        let public = finish(&q, &reviewed).unwrap();
+        assert!(public.contains("```md\nTotal 45.\n```"));
+        assert!(public.contains("```txt\nDifférence 3.\n```"));
+        assert!(public.contains(">Quartz 24</text>") && public.contains(">Nacre 21</text>"));
+        assert!(job
+            .reviewed(r#"["f1-f2","Total @{B2+B3}."]"#, data.clone())
+            .is_none());
+        let echo = "```csv\nobjet;valeur\nNacre;@{f1-f2}\nQuartz;21\n```";
+        assert!(job.reviewed(echo, data).is_none());
+        let mixed = original.replace("Différence 2.", "Différence @{B2-B3}.");
+        let (_, data) = job.writer(&req, &mixed, &policy);
+        let patch = r#"["f1-f2","Total @{B2+B3}."]"#;
+        let reviewed = job.reviewed(patch, data).unwrap();
+        assert_eq!(finish(&q, &reviewed).unwrap(), public);
+    }
+
+    #[test]
     fn targeted_source_repair_rechecks_dependent_views_and_privacy() {
         let q = JOB
             .replace("toml", "csv")

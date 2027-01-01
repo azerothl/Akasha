@@ -66,7 +66,7 @@ pub(crate) fn guidance(request: &str) -> Option<String> {
 }
 
 // Never extract an isolated number from an error, a qualification or a denial.
-static ABSTAIN: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static ABSTAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\b(?:sauf|attention|blocage|accès|confirmer|confirmation|protection|bloqué\w*|réservé\w*|prudence|danger|limite|échec|refuse|warning|incorrect\w*|pas|aucun\w*|non|jamais|impossible|inconnu\w*|indétermin\w*|incomplet\w*|",
     r"insuffisant\w*|manqu\w*|incertain\w*|ambigu\w*|environ|approximatif\w*|peut-être|",

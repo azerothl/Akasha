@@ -261,7 +261,28 @@ impl Cells {
         self.0.iter().any(|issue| !literal(issue))
     }
 
-    pub(super) fn request(&self, csv: bool, prompt: &mut String) {
+    pub(super) fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    // A compact correction without a fresh summary is safe only when every
+    // target was a literal integer and the final values are exactly the same.
+    // Compare parsed fields so quoting changes cannot move the comparison.
+    pub(super) fn confirms_csv(&self, original: &str, corrected: &str) -> bool {
+        let (Some(mut before), Some(mut after)) =
+            (Table::read(true, original), Table::read(true, corrected))
+        else {
+            return false;
+        };
+        let value = |table: &mut Table, issue: &Fault| {
+            canonical_integer(table.cell(&issue.position)?.as_str()?.trim())
+        };
+        self.0.iter().all(|issue| {
+            value(&mut before, issue).is_some_and(|n| value(&mut after, issue) == Some(n))
+        })
+    }
+
+    pub(super) fn request(&self, csv: bool, prompt: &mut String, summaries: &[&str]) {
         if self.has_literals() {
             for (i, fault) in self.0.iter().enumerate() {
                 let kind = if literal(fault) {
@@ -277,11 +298,22 @@ impl Cells {
                 )
                 .unwrap();
             }
-            write!(prompt, "\nRetourne seulement un tableau JSON de {} éléments dans cet ordre. Aucune adresse de cellule ni autre contenu.",self.0.len()).unwrap();
+        } else {
+            for (i, fault) in self.0.iter().enumerate() {
+                write!(prompt, "\n{}. {}", i + 1, fault.describe(csv)).unwrap();
+            }
+        }
+        if !summaries.is_empty() {
+            write!(prompt, "\nNombre de corrections de cellules en tête de liste = {}. Pour une opération, fournis une chaîne sur les références fN, sans résultat ni égalité.", self.count()).unwrap();
+            for (offset, tag) in summaries.iter().enumerate() {
+                write!(prompt, "\n{}. Nouvelle synthèse du bloc {tag}, en une chaîne. Repars de la table corrigée. Utilise au moins une formule sur ses cellules CSV (ligne 1 = en-tête), par exemple @{{B2+B3}}. Dans cette liste, une citation brute indépendante s’écrit @{{fN}}. Aucun nombre en clair.", self.count() + offset + 1).unwrap();
+            }
+            write!(prompt, "\nRetourne seulement un tableau JSON de {} éléments dans cet ordre, sans balises ni autres blocs.", self.count() + summaries.len()).unwrap();
             return;
         }
-        for (i, fault) in self.0.iter().enumerate() {
-            write!(prompt, "\n{}. {}", i + 1, fault.describe(csv)).unwrap();
+        if self.has_literals() {
+            write!(prompt, "\nRetourne seulement un tableau JSON de {} éléments dans cet ordre. Aucune adresse de cellule ni autre contenu.",self.0.len()).unwrap();
+            return;
         }
         write!(prompt, "\nRetourne seulement un tableau JSON de {} chaînes dans cet ordre. Chaque chaîne est l’opération à effectuer sur les références fN, sans résultat ni égalité. Syntaxe possible : \"f1+f2\" ou \"max(f1|f2)\". N’écris ni la table ni les autres blocs.", self.0.len()).unwrap();
     }

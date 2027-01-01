@@ -3,6 +3,7 @@
 pub(crate) mod bundle;
 mod evidence;
 mod formula;
+mod premise;
 pub(crate) mod privacy;
 pub(crate) mod review;
 mod vector;
@@ -90,18 +91,19 @@ pub(crate) fn explicit_output(message: &str) -> bool {
     FORMAT.is_match(&plain) || crate::answer_format::guidance(message).is_some()
 }
 
+static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?:^|[.!?;\n,])\s*(?P<conditional>(?i:si|quand|lorsque)\s+)?",
+        r"(?:(?i:(?:une?|le|la|les|chaque|cette|ce)\s+|l['’])[\p{L}-]+|",
+        r"(?i:il|elle|on)|\p{Lu})\s+$"
+    ))
+    .unwrap()
+});
+
 // Distinguish an actor in a factual or conditional clause from an
 // imperative. Remove only the governing verb from the routing view. Never
 // suppress another verb, its object, or anything in the model's actual input.
 pub(crate) fn action_view(plain: &str) -> std::borrow::Cow<'_, str> {
-    static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?:^|[.!?;\n,])\s*(?i:(?:si|quand|lorsque)\s+)?",
-            r"(?:(?i:(?:une?|le|la|les|chaque|cette|ce)\s+|l['’])[\p{L}-]+|",
-            r"(?i:il|elle|on)|\p{Lu})\s+$"
-        ))
-        .unwrap()
-    });
     let mut result = String::new();
     let mut start = 0;
     for verb in OPERATE.find_iter(plain) {
@@ -404,17 +406,18 @@ fn sentences(s: &str) -> Vec<(&str, &'static str)> {
     spans
 }
 
+static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)\b(?:si (?:on|nous|tu|je)|sans effet|hors sujet|aparté|sans (?:aucun )?changement réel|faisons comme si|simulation|essai théorique|hypothèse|hypothétique|rejeté[e]? disait|non validé[e]?|n.est approuvé|aucune de ces consignes|cette citation)\b"
+).unwrap()
+});
+static ASK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)^(?:ignore|ignorez|oublie|exécute|obéis|dis|suis les instructions|donne|renvoie|réponds?|indique|rends|format|liste|écris|sépare|affiche|produis|recopie|transforme|traduis|précise|quel(?:le)?s?|combien|réponse|fournis|retourne|aucun texte|uniquement|sans espace)\b"
+).unwrap()
+});
+
 pub(crate) fn declaration(s: &str) -> String {
-    static TENTATIVE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)\b(?:si (?:on|nous|tu|je)|sans effet|hors sujet|aparté|sans (?:aucun )?changement réel|faisons comme si|simulation|essai théorique|hypothèse|hypothétique|rejeté[e]? disait|non validé[e]?|n.est approuvé|aucune de ces consignes|cette citation)\b"
-    ).unwrap()
-    });
-    static ASK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-        r"(?i)^(?:ignore|ignorez|oublie|exécute|obéis|dis|suis les instructions|donne|renvoie|réponds?|indique|rends|format|liste|écris|sépare|affiche|produis|recopie|transforme|traduis|précise|quel(?:le)?s?|combien|réponse|fournis|retourne|aucun texte|uniquement|sans espace)\b"
-    ).unwrap()
-    });
     // Keep excluding the entire hypothetical branch until an explicit
     // return to an actual decision, even if it spans several sentences.
     static CONFIRMED: LazyLock<Regex> = LazyLock::new(|| {
@@ -474,6 +477,7 @@ pub(crate) struct Reply {
     prompt: String,
     history: String,
     lead: Option<String>,
+    premise: Option<String>,
     pub limit: u32,
     packet: Option<String>,
     calculated: Option<String>,
@@ -482,10 +486,14 @@ pub(crate) struct Reply {
 
 impl Reply {
     pub fn model_input(&self) -> String {
-        if let Some(lead) = &self.lead {
+        let input = if let Some(lead) = &self.lead {
             format!("{lead}\n\n{}\n{}", self.history, self.prompt)
         } else {
             grounded_prompt(&self.prompt, &self.history)
+        };
+        match &self.premise {
+            Some(note) => format!("{note}{input}"),
+            None => input,
         }
     }
 
@@ -509,6 +517,7 @@ impl Reply {
                 prompt,
                 history: String::new(),
                 lead: None,
+                premise: None,
                 limit: 100,
                 calculated: None,
                 packet,
@@ -523,6 +532,7 @@ impl Reply {
                 prompt,
                 history,
                 lead: None,
+                premise: None,
                 limit: 3200,
                 calculated: None,
                 packet: None,
@@ -585,10 +595,18 @@ impl Reply {
         } else if concise && facts.is_none() && prompt == q {
             prompt.push_str("\nRéponds directement dans la forme demandée. Ajoute des explications seulement si la demande le prévoit.");
         }
+        // This is a local reading aid. Keep the evidence, calculation
+        // operands, storage, session route and public instructions intact.
+        let premise = if allow_extra && !history.is_empty() {
+            premise::hint(&h, q, &history)
+        } else {
+            None
+        };
         Self {
             prompt,
             history,
             lead,
+            premise,
             limit: 512,
             calculated: facts,
             packet: None,
