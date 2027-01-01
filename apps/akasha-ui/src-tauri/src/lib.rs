@@ -9,6 +9,9 @@ mod create_image_core;
 #[path = "../../../../crates/akasha-core/src/updates.rs"]
 mod updates;
 mod desktop_update;
+mod desktop_update_core;
+mod desktop_update_transfer;
+mod portable_update;
 
 const DAEMON_PORT: u16 = 3876;
 const TASK_POLL_INTERVAL_MS: u64 = 1500;
@@ -817,6 +820,10 @@ async fn get_update_status(port: Option<u16>) -> Result<serde_json::Value, Strin
     } else if json["runtime_update"]["desktop"] != true || desktop_update::installation(&json["runtime_update"]).is_err() {
         json["runtime_update"]["desktop"] = serde_json::json!(false);
     }
+    // Only the installed client knows its archive format and architecture.
+    // Always replace any similarly named field returned by an older daemon.
+    json["portable_package"] = serde_json::json!(portable_update::package(&json));
+    json["portable_automatic"] = serde_json::json!(std::env::var("AKASHA_AUTO_UPDATE").as_deref() != Ok("0"));
     desktop_update::acknowledge(&json["runtime_update"]);
     Ok(json)
 }
@@ -2940,6 +2947,8 @@ pub fn run() {
             get_update_status,
             desktop_update::install_runtime_update,
             desktop_update::check_runtime_update,
+            portable_update::check_portable_release,
+            portable_update::download_portable_update,
             desktop_update::set_update_preferences,
             get_app_version,
             open_url,

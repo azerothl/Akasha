@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { DAEMON_PORT as port } from "../daemonPort";
+import { usePortableArchive } from "./usePortableArchive";
 import { useI18n } from "../useI18n";
 
 interface Preferences {
@@ -27,6 +28,8 @@ interface Runtime {
 }
 
 interface Status {
+  portable_package?: string | null;
+  portable_automatic?: boolean;
   remote_version?: string;
   download_url?: string;
   notes?: string;
@@ -104,16 +107,19 @@ export function useDesktopUpdates(activity: Activity) {
   const native = runtime?.supported;
   const separate = native && runtime.desktop === false;
   const local = native ? runtime.installed_version : version;
-  const remote = (native ? runtime.remote_version : status?.remote_version) || "";
-  const channel = prefs?.channel ?? "stable";
+  const packageName = native === false ? status?.portable_package ?? undefined : undefined;
+  const automatic = status?.portable_automatic === true && prefs?.auto_check === true;
+  const portable = usePortableArchive(packageName, automatic, dismissed, status?.remote_version ?? "", newerStable);
+  const remote = (native ? runtime.remote_version : portable.release?.version ?? status?.remote_version) || "";
+  const channel = portable.release?.channel ?? prefs?.channel ?? "stable";
   const matches = !runtime?.channel || runtime.channel === channel;
   const key = channel + "/" + remote;
   const state = native ? runtime.state : undefined;
   const show = native
     ? matches && !!remote && (runtime.recovery_required || state === "applying"
       || (remote !== local && ["ready", "downloading", "available", "failed"].includes(state ?? "")))
-    : !status?.error && newerStable(remote, version);
-  const notes = native ? runtime.notes : status?.notes;
+    : !!portable.release || (!status?.error && newerStable(remote, version));
+  const notes = native ? runtime.notes : remote === status?.remote_version ? status?.notes : undefined;
   const reason = activity.busy ? t("update.busy") : activity.unsaved ? t("update.unsaved") : "";
 
   // The daemon can predate the window by hours. Recheck a cached offer before
@@ -191,8 +197,10 @@ export function useDesktopUpdates(activity: Activity) {
   function check() {
     setDismissed("");
     void run("check", async () => {
-      await invoke("check_runtime_update", { port, download: false });
-      await refresh();
+      await Promise.all([
+        invoke("check_runtime_update", { port, download: false }).then(refresh),
+        portable.check(false),
+      ]);
     });
   }
   function save(changes: Partial<Preferences>) {
@@ -206,7 +214,15 @@ export function useDesktopUpdates(activity: Activity) {
   }
 
   function accept() {
-    if (!native) {
+    if (portable.archive) {
+      const path = portable.archive.directory;
+      void run("open", () => invoke("open_path", { path }));
+    } else if (portable.offer) {
+      void portable.download(false);
+    } else if (portable.release) {
+      const url = portable.release.releaseUrl;
+      void run("open", () => invoke("open_url", { url }));
+    } else if (!native) {
       // Older daemons pass through a feed-provided URL. Only use the stable
       // version number, validated by newerStable, on our fixed public origin.
       if (!newerStable(remote, version)) return;
@@ -219,9 +235,9 @@ export function useDesktopUpdates(activity: Activity) {
     }
   }
 
-  const alert = error || runtime?.error || (!native && status?.error);
+  const alert = error || runtime?.error || (packageName && portable.error) || (!native && !portable.release && status?.error);
   const blocked = native && state !== "failed" && !!reason;
-  const label = !native ? "download" : state === "failed" ? "retry" : state === "available"
+  const label = portable.archive ? "folder" : portable.offer && portable.error ? "retry" : !native ? "download" : state === "failed" ? "retry" : state === "available"
     ? "prepare" : runtime.desktop ? "desktop_install" : "runtime_install";
   const banner = show && dismissed !== key && (
     <section className="update-banner" aria-label={t("update.banner_label")}>
@@ -229,14 +245,22 @@ export function useDesktopUpdates(activity: Activity) {
         <p className="update-banner-text" role="status">
           {t(native && !runtime.desktop ? "update.runtime_available" : "update.available")}{" "}
           <strong>{remote}</strong> ({t("update.you_have")} {local}).{" "}
-          {!native ? t("update.banner_install") : runtime.recovery_required ? t("update.recovery")
+          {portable.archive ? <>{t("update.verified")} {portable.archive.filename} · {t("update.manual")}</>
+            : portable.offer ? <>{channel} · {portable.offer.package} ({Math.ceil(portable.offer.size / 1048576)} MiB) · {t("update.manual")}</>
+            : !native ? t("update.banner_install") : runtime.recovery_required ? t("update.recovery")
             : state !== "available" && t("update.runtime_" + state)}
         </p>
+        {portable.progress && <progress max={portable.progress.total} value={portable.progress.downloaded}
+          aria-label={t("update.download")} />}
         {state === "downloading" && <progress max={100} value={runtime?.progress} aria-label={t("update.download")} />}
         <div className="update-banner-actions">
           {separate ? <p>{t("update.separate")}</p> : <button type="button" className="update-banner-download-btn" onClick={accept}
-            disabled={!!action || blocked || state === "downloading" || state === "applying"}>
+            disabled={!!action || !!portable.progress || blocked || state === "downloading" || state === "applying"}>
             {t("update." + label)}
+          </button>}
+          {portable.offer && <button type="button" className="update-banner-dismiss-btn"
+            onClick={() => void run("open", () => invoke("open_url", { url: portable.offer?.releaseUrl }))}>
+            {t("update.release_page")}
           </button>}
           <button type="button" className="update-banner-dismiss-btn"
             disabled={action === "install" || state === "applying"}
@@ -274,12 +298,14 @@ export function useDesktopUpdates(activity: Activity) {
           onChange={e => save({ auto_check: e.target.checked })} /> {t("update.auto_check")}</label>
         {native && <label><input type="checkbox" checked={prefs.auto_download} disabled={!prefs.auto_check}
           onChange={e => save({ auto_download: e.target.checked })} /> {t("update.auto_download")}</label>}
+        {packageName && <label><input type="checkbox" checked={automatic && portable.background}
+          disabled={!automatic} onChange={e => portable.optIn(e.target.checked)} /> {t("update.auto_download")}</label>}
         {runtime?.desktop && <label><input type="checkbox" checked={prefs.auto_install}
           disabled={!prefs.auto_check || !prefs.auto_download}
           onChange={e => save({ auto_install: e.target.checked })} /> {t("update.auto_install")}</label>}
       </fieldset>}
       {separate ? <p>{t("update.separate")}</p> :
-        <button type="button" className="btn-secondary" disabled={!!action || state === "downloading" || state === "applying"}
+        <button type="button" className="btn-secondary" disabled={!!action || !!portable.progress || state === "downloading" || state === "applying"}
           onClick={check}>{t("update.check")}</button>}
       {alert && !banner && <p role="alert">{alert}</p>}
     </section>

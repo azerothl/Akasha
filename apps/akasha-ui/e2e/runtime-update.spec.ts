@@ -1,9 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
 
 type Options = { desktop?: boolean; auto?: boolean; updateChanged?: boolean; active?: boolean;
+  archive?: string; notice?: boolean; noAuto?: boolean; disabled?: boolean; optedIn?: boolean;
   installed?: string; remote?: string; previousFailure?: boolean;
   mismatch?: boolean; recovery?: boolean; portable?: boolean; failOnce?: boolean; stale?: boolean };
 type Fixture = {
+  catalogue: boolean[]; transfers: boolean[];
   state: string; installCalls: number; automatic: boolean; checks: boolean[]; version: string; opens: string[]; polls: number;
   preferences: { auto_check: boolean; auto_download: boolean; auto_install: boolean; channel: string };
 };
@@ -20,21 +22,38 @@ async function setup(page: Page, initialState = "ready", options: Options = {}) 
     localStorage.setItem("akasha_setup_wizard_done", "1");
     localStorage.setItem("akasha_onboarding_dismissed", "1");
     localStorage.setItem("akasha_locale", "fr");
+    if (options.optedIn) localStorage.setItem("akasha_portable_background_download", "true");
     const checkedAt = new Date(options.stale ? 0 : Date.now()).toISOString();
-    const fixture: Fixture = { state, installCalls: 0, automatic: false, checks: [], version: options.remote ?? "1.1.0", opens: [], polls: 0,
-      preferences: { auto_check: true, auto_download: true, auto_install: !!options.auto, channel: "stable" } };
+    const fixture: Fixture = { catalogue: [], transfers: [], state, installCalls: 0, automatic: false, checks: [], version: options.remote ?? "1.1.0", opens: [], polls: 0,
+      preferences: { auto_check: !options.disabled, auto_download: true, auto_install: !!options.auto, channel: "stable" } };
     Object.assign(window, {
       __runtimeUpdateFixture: fixture,
       __TAURI_INTERNALS__: {
+        transformCallback: () => 1,
         invoke: async (command: string, args?: { confirmed?: boolean; automatic?: boolean; download?: boolean;
-          preferences?: Fixture["preferences"]; version?: string; port?: number; url?: string }) => {
+          preferences?: Fixture["preferences"]; version?: string; port?: number; url?: string; path?: string; fingerprint?: string }) => {
           if (command === "get_daemon_launch_config") return { port: 3876 };
           if (command === "check_health") return { ok: true, port: 3876 };
           if (command === "get_tasks") return { tasks };
           if (command === "get_app_version") return options.installed ?? "1.0.0";
           if (command === "open_url" && args?.url) { fixture.opens.push(args.url); return; }
+          if (command === "check_portable_release") {
+            fixture.catalogue.push(!!args?.automatic);
+            return { kind: options.notice ? "notice" : "download", version: fixture.version, channel: "stable",
+              releaseUrl: "https://github.com/azerothl/Akasha_app/releases/tag/v" + fixture.version,
+              package: options.archive, size: 2097152, fingerprint: "a".repeat(64) };
+          }
+          if (command === "download_portable_update") {
+            fixture.transfers.push(!!args?.automatic);
+            if (args?.version !== fixture.version || args?.fingerprint !== "a".repeat(64) || args?.port !== 3876)
+              throw new Error("Missing or stale archive confirmation");
+            if (options.failOnce && fixture.transfers.length === 1) throw new Error("SHA-256 mismatch");
+            return { directory: "/cache/verified-desktop-updates", filename: "verified-" + options.archive };
+          }
+          if (command === "open_path" && args?.path) { fixture.opens.push(args.path); return; }
           if (command === "get_update_status") fixture.polls++;
           if (command === "get_update_status" && options.portable) return {
+            portable_package: options.archive, portable_automatic: !options.noAuto,
             remote_version: fixture.version, download_url: "https://example.invalid/untrusted.exe",
             runtime_update: { supported: false, preferences: fixture.preferences },
           };
@@ -246,4 +265,73 @@ test("a previous failure still blocks unattended retries of the same version", a
   const first = (await fixture(page)).polls;
   await expect.poll(async () => (await fixture(page)).polls, { timeout: 8000 }).toBeGreaterThan(first);
   expect((await fixture(page)).installCalls).toBe(0);
+});
+
+const linux = "akasha-full-linux-x86_64.zip";
+const macArm = "akasha-full-macos-aarch64.zip";
+const macIntel = "akasha-full-macos-x86_64.zip";
+
+async function openUpdateSettings(page: Page) {
+  await page.locator("#tab-settings").click();
+  await page.getByRole("tab", { name: "Système", exact: true }).click();
+  return page.locator(".update-settings");
+}
+
+test("Linux only downloads on request and opens the verified directory", async ({ page }) => {
+  await setup(page, "ready", { portable: true, archive: linux });
+  const banner = page.locator(".update-banner");
+  await expect(banner).toContainText(linux + " (2 MiB)");
+  expect((await fixture(page)).transfers).toEqual([]);
+  await banner.getByRole("button", { name: "Télécharger" }).click();
+  await expect(banner).toContainText("Archive vérifiée verified-" + linux);
+  await banner.getByRole("button", { name: "Ouvrir le dossier" }).click();
+  expect(await fixture(page)).toMatchObject({
+    transfers: [false], opens: ["/cache/verified-desktop-updates"], installCalls: 0,
+  });
+});
+
+test("macOS Apple Silicon downloads once after opt-in and never installs", async ({ page }) => {
+  await setup(page, "ready", { portable: true, archive: macArm });
+  await expect(page.locator(".update-banner")).toContainText(macArm);
+  const settings = await openUpdateSettings(page);
+  const checkbox = settings.getByRole("checkbox", { name: /Télécharger/ });
+  await expect(checkbox).not.toBeChecked();
+  await checkbox.check();
+  await expect(page.locator(".update-banner")).toContainText("Archive vérifiée verified-" + macArm);
+  await settings.getByRole("button", { name: "Vérifier maintenant" }).click();
+  await expect.poll(async () => (await fixture(page)).catalogue).toContain(false);
+  expect(await fixture(page)).toMatchObject({ transfers: [true], opens: [], installCalls: 0 });
+});
+
+for (const flag of ["disabled", "noAuto"] as const) {
+  test("macOS Intel manual check remains available with " + flag, async ({ page }) => {
+    await setup(page, "ready", { portable: true, archive: macIntel, [flag]: true, optedIn: true });
+    const settings = await openUpdateSettings(page);
+    await expect(settings.getByRole("checkbox", { name: /Télécharger/ })).toBeDisabled();
+    await settings.getByRole("button", { name: "Vérifier maintenant" }).click();
+    await expect(page.locator(".update-banner")).toContainText(macIntel);
+    expect(await fixture(page)).toMatchObject({ catalogue: [false], transfers: [], installCalls: 0 });
+    await page.locator(".update-banner").getByRole("button", { name: "Télécharger" }).click();
+    await expect(page.locator(".update-banner")).toContainText("Archive vérifiée");
+    expect((await fixture(page)).transfers).toEqual([false]);
+  });
+}
+
+test("unverified release stays a page link even with background downloads enabled", async ({ page }) => {
+  await setup(page, "ready", { portable: true, archive: linux, optedIn: true, notice: true });
+  await expect.poll(async () => (await fixture(page)).catalogue).toContain(true);
+  await page.locator(".update-banner").getByRole("button", { name: "Télécharger" }).click();
+  expect(await fixture(page)).toMatchObject({
+    opens: ["https://github.com/azerothl/Akasha_app/releases/tag/v1.1.0"], transfers: [], installCalls: 0,
+  });
+});
+
+test("failed portable verification requires manual retry", async ({ page }) => {
+  await setup(page, "ready", { portable: true, archive: linux, failOnce: true, optedIn: true });
+  const banner = page.locator(".update-banner");
+  await expect(banner.getByRole("alert")).toContainText("SHA-256");
+  await expect(banner.getByRole("button", { name: "Ouvrir le dossier" })).toHaveCount(0);
+  await banner.getByRole("button", { name: "Réessayer" }).click();
+  await expect(banner).toContainText("Archive vérifiée");
+  expect(await fixture(page)).toMatchObject({ transfers: [true, false], installCalls: 0 });
 });

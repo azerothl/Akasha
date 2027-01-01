@@ -90,10 +90,31 @@ explicite `http://127.0.0.1:PORT` enferme toutes les requêtes sur cette origine
    d’installations automatiques. Si le répertoire est protégé en écriture, aucun
    contournement de l’autorisation Windows n’est tenté.
 
-Sur Linux et macOS, la découverte utilise `api/latest.json` et ouvre la page de
-la version stable d’Akasha_app pour l’installation selon le mode de distribution
-de la plateforme. L’application ne remplace pas un AppImage ou un bundle macOS
-en cours d’exécution.
+### Archives Linux et macOS
+
+Sous Linux x86-64, macOS Intel et macOS Apple Silicon, le client Tauri consulte
+les publications d’`azerothl/Akasha_app` au lancement puis toutes les six heures
+si la recherche automatique est activée. Le canal suit la version installée.
+Dans **Paramètres → Système → Mises à jour**, la recherche manuelle reste
+disponible même si la recherche automatique est désactivée. Le téléchargement
+en arrière-plan exige un choix explicite, enregistré dans le profil local du
+client. Il dépend aussi de la recherche automatique et respecte
+`AKASHA_AUTO_UPDATE=0`.
+
+La bannière indique la version, le ZIP et sa taille. Le client relit le catalogue
+avant de télécharger et vérifie que la version et l’empreinte sont inchangées.
+Il contrôle l’espace libre, la taille et le SHA-256 publié par GitHub avant de
+rendre le fichier disponible dans `verified-desktop-updates` sous le cache de
+l’application. Ce contrôle d’intégrité ne constitue pas une signature de code.
+Les fichiers déjà présents sont revérifiés avant réutilisation. Si la vérification
+échoue, il faut relancer le téléchargement manuellement.
+
+Utiliser **Ouvrir le dossier**, extraire le ZIP dans un nouveau dossier et suivre
+les instructions de la publication. Le client ne lance aucun installeur et ne
+remplace ni l’AppImage ni le bundle macOS en cours d’exécution. La page officielle
+reste accessible quand aucune archive vérifiable n’est proposée. Le flux stable
+`api/latest.json` reste disponible pour les anciennes versions du daemon et les
+autres architectures.
 
 ## Vérification reproductible
 
@@ -104,6 +125,7 @@ archives des autres plateformes.
 ```powershell
 python -m unittest discover -s scripts/ci/tests -p "test_*updates.py" -v
 python scripts/ci/check_portable_updates.py --installed-version 0.13.0
+cargo test --locked --manifest-path apps/akasha-ui/src-tauri/Cargo.toml --lib desktop_update_
 Set-Location apps/akasha-ui
 npm run test
 npx playwright test --config playwright.update.config.ts
