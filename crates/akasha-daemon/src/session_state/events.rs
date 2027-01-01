@@ -53,6 +53,7 @@ impl Event {
 #[derive(Default, Debug)]
 struct Ledger {
     events: Vec<Event>,
+    // The following three budget fields use cents.
     cap: Option<i64>,
     fixed: Option<i64>,
     variable: Option<i64>,
@@ -284,6 +285,10 @@ mod tests {
         let question = "Quelle est l'heure de fin de Jazz ?";
         for (duration, expected) in [
             ("une heure et demie", Some("11:30")),
+            ("une heure et demie en salle E-2", Some("11:30")),
+            ("deux heures et 15 min", Some("12:15")),
+            ("deux heures en salle E-2", Some("12:00")),
+            ("une heure et un tiers en salle E-2", None),
             ("deux heures et quart", Some("12:15")),
             ("une heure et trois quarts", Some("11:45")),
             ("deux heures et vingt minutes", Some("12:20")),
@@ -305,6 +310,9 @@ mod tests {
             ("les inscrits de Jazz", Some("4")),
             ("les inscrits de Peinture", Some("2")),
             ("les inscrits de Jazz et de Peinture", Some("5")),
+            ("les inscrits de Jazz et de Danse", None),
+            ("les inscrits de Danse et de Jazz", None),
+            ("les inscrits de Jazz et les autres événements", None),
             ("tous les inscrits", Some("7")),
             ("les inscrits des trois événements", Some("7")),
             ("les inscrits des deux événements", None),
@@ -312,11 +320,38 @@ mod tests {
             ("tous les inscrits de Danse", None),
             ("les inscrits", None),
         ] {
-            let question = format!("Combien de tables de 8 places faut-il pour {scope} ?");
+            for question in [
+                format!("Combien de tables de 8 places faut-il pour {scope} ?"),
+                format!("Pour {scope}, combien de tables de 8 places faut-il ?"),
+            ] {
+                assert_eq!(
+                    evidence(&history, &question).as_deref(),
+                    expected,
+                    "{question}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn budgets_use_whole_amounts_and_preserve_cents() {
+        let question = "Quelle marge reste-t-il sous le plafond ?";
+        let initial = "Budget de 500 €. Frais fixes de 300 € et chaque participant coûte 6 €.";
+        for (change, expected) in [
+            ("Le plafond passe à 1 000 €.", Some("460")),
+            ("Le budget passe à 1000,50 €.", Some("460,50")),
+            ("Le budget passe à 1 000,5 euros.", Some("460,50")),
+            ("Frais fixes de 1 300,25 €.", Some("-1040,25")),
+            ("Coût variable de 6,01 €.", Some("-40,40")),
+            ("Le plafond passe à 10 00 €.", None),
+            ("Le plafond passe à 3,456 €.", None),
+            ("Coûts fixes de 30,125 €.", None),
+            ("Chaque participant coûte 5,123 €.", None),
+        ] {
             assert_eq!(
-                evidence(&history, &question).as_deref(),
+                evidence(&[MUSIC, ART, initial, change], question).as_deref(),
                 expected,
-                "{scope}"
+                "{change}"
             );
         }
     }

@@ -109,6 +109,55 @@ impl Ledger {
             .collect()
     }
 
+    fn table_population(&self, request: &str) -> Option<Vec<usize>> {
+        // The population can precede or follow the question. Match its full
+        // scope so an unknown member cannot disappear from a partial sum.
+        let scope = request
+            .split_once("combien")
+            .filter(|(head, question)| head.contains("inscrits") && question.contains("tables"))
+            .map_or(request, |(head, _)| head.trim_end_matches([' ', ',', ':']));
+        let (prefix, tail) = scope.split_once("inscrits")?;
+        let target = tail.trim();
+        let group = rx!(
+            r"^(?:des|de tous les|de toutes les|les|ces) (?:([\p{L}\d-]+) )?(?:ateliers|événements|sessions|séances|concerts)(?: ensemble)?$"
+        );
+        if let Some(population) = group.captures(target) {
+            if let Some(size) = population.get(1) {
+                if integer(size.as_str())? != self.events.len() as i64 {
+                    return None;
+                }
+            }
+            return Some((0..self.events.len()).collect());
+        }
+        let named = if matches!(target, "" | "ensemble" | "au total") {
+            if self.mentions(prefix).is_empty() {
+                let combined = !target.is_empty()
+                    || prefix.ends_with("tous les ")
+                    || prefix.ends_with("l'ensemble des ");
+                return combined.then(|| (0..self.events.len()).collect());
+            }
+            // A leading list can also qualify a later unqualified headcount.
+            prefix
+                .split_once("combien")?
+                .0
+                .trim_end_matches([' ', ',', ':'])
+                .strip_prefix("pour ")?
+        } else {
+            target.strip_suffix(" ensemble").unwrap_or(target)
+        };
+        let mut ids = Vec::new();
+        for part in rx!(r"\s*(?:,\s*(?:et )?|\bet\b|&)\s*").split(named) {
+            let name =
+                rx!(r"^(?:de |du |d')?(?:l')?(?:(?:atelier|événement|concert|session|séance) )?")
+                    .replace(part, "");
+            let id = self.event_id(&name)?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        Some(ids)
+    }
+
     pub(super) fn answer(&self, q: &str, raw: &str) -> Option<String> {
         if q.starts_with("si ")
             || any(
@@ -160,7 +209,14 @@ impl Ledger {
             let costs = self
                 .fixed?
                 .checked_add(self.variable?.checked_mul(count)?)?;
-            return Some((self.cap? - costs).to_string());
+            let margin = self.cap?.checked_sub(costs)?;
+            return Some(if margin % 100 == 0 {
+                (margin / 100).to_string()
+            } else {
+                let sign = if margin < 0 { "-" } else { "" };
+                let value = margin.unsigned_abs();
+                format!("{sign}{},{:02}", value / 100, value % 100)
+            });
         }
         if request.contains("tables") && request.contains("places") && request.contains("inscrits")
         {
@@ -168,18 +224,7 @@ impl Ledger {
             if n == 0 {
                 return None;
             }
-            // A declaration before the question cannot add another population.
-            // Only an explicit combined population can replace missing IDs.
-            let mut selected = self.mentions(request);
-            if selected.is_empty() {
-                let population = rx!(r"\b(?:(?:tous les|l'ensemble des) inscrits(?: ensemble)?$|inscrits (?:ensemble|au total)|(?:des|les|ces) (?:([\p{L}\d-]+) )?(?:ateliers|événements|sessions|séances|concerts))\b").captures(request)?;
-                if let Some(size) = population.get(1) {
-                    if integer(size.as_str())? != all.len() as i64 {
-                        return None;
-                    }
-                }
-                selected = all;
-            }
+            let selected = self.table_population(request)?;
             return Some(((self.sum(&selected, |e| e.total)? + n - 1) / n).to_string());
         }
 

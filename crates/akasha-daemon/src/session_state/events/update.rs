@@ -1,5 +1,19 @@
 use super::*;
 
+// Budget arithmetic uses integer cents. Match the entire amount, including
+// grouped digits, before parsing. Never turn a decimal suffix into euros.
+fn cents(amount: &str) -> Option<i64> {
+    let parts =
+        rx!(r"^([0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:[,.]([0-9]{1,2}))?$").captures(amount.trim())?;
+    let euros = integer(&parts[1].replace(' ', ""))?;
+    let fraction = match parts.get(2).map(|m| m.as_str()) {
+        None => 0,
+        Some(digits) if digits.len() == 1 => integer(digits)? * 10,
+        Some(digits) => integer(digits)?,
+    };
+    euros.checked_mul(100)?.checked_add(fraction)
+}
+
 impl Ledger {
     fn register(&mut self, name: &str) -> Option<usize> {
         if let Some(id) = self.event_id(&name.to_lowercase()) {
@@ -43,23 +57,30 @@ impl Ledger {
     }
 
     fn update_costs(&mut self, q: &str) {
-        if let Some(n) = first_number(
-            q,
-            rx!(r"(?:plafond|budget)[^.!?€]{0,64}\b(\d+) (?:€|euros?)"),
-        ) {
-            self.cap = Some(n);
-        }
-        if let Some(n) = first_number(
-            q,
-            rx!(r"(?:frais|coûts?) fixes[^.!?€]{0,25}\b(\d+) (?:€|euros?)"),
-        ) {
-            self.fixed = Some(n);
-        }
-        if let Some(n) = first_number(
-            q,
-            rx!(r"(?:coût variable|chaque (?:inscrit|participant))[^.!?€]*\b(\d+) (?:€|euros?)"),
-        ) {
-            self.variable = Some(n);
+        let labels = rx!(
+            r"\b(?:(plafond|budget)|((?:frais|coûts?) fixes)|coût variable|chaque (?:inscrit|participant))\b"
+        );
+        let mut fields = labels.captures_iter(q).peekable();
+        while let Some(label) = fields.next() {
+            let start = label.get(0).unwrap().end();
+            let end = fields
+                .peek()
+                .and_then(|next| next.get(0))
+                .map_or(q.len(), |m| m.start());
+            let text = &q[start..end];
+            let Some(amount) =
+                rx!(r"^[^\d.!?;€+-]{0,64}([+\d-][^!?;€\pL]*)(?:€|euros?\b)").captures(text)
+            else {
+                continue;
+            };
+            let target = if label.get(1).is_some() {
+                &mut self.cap
+            } else if label.get(2).is_some() {
+                &mut self.fixed
+            } else {
+                &mut self.variable
+            };
+            *target = cents(&amount[1]);
         }
         self.set_gap(q);
     }
@@ -260,7 +281,12 @@ impl Event {
         {
             // Validate the entire modifier. An unsupported correction must
             // invalidate the old duration, never silently round to whole hours.
-            let tail = q[h.get(0)?.end()..].split(',').next()?.trim();
+            // Stop at the next phrase, not at an arbitrary word inside
+            // the duration. A location can follow any complete duration.
+            let tail = rx!(r",\s+|\s+(?:en|dans|à|au|aux|avec|sans|pour|sur|chez)\b")
+                .split(&q[h.get(0)?.end()..])
+                .next()?
+                .trim();
             let minutes = match tail.strip_prefix("et ").unwrap_or(tail) {
                 "" => Some(0),
                 "quart" | "un quart" => Some(15),
@@ -270,6 +296,7 @@ impl Event {
                     value
                         .strip_suffix(" minutes")
                         .or_else(|| value.strip_suffix(" minute"))
+                        .or_else(|| value.strip_suffix(" min"))
                         .unwrap_or(value),
                 )
                 .filter(|&m| m < 60),
