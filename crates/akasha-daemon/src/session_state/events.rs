@@ -310,6 +310,9 @@ mod tests {
             ("deux heures en salle E-2", Some("12:00")),
             ("une heure et un tiers en salle E-2", None),
             ("une heure en moyenne", None),
+            ("une heure, au maximum", None),
+            ("45 minutes au minimum", None),
+            ("au maximum deux heures", None),
             ("une heure pour environ 40 spectateurs", Some("11:00")),
             (
                 "deux heures pour un budget de 200 € au maximum",
@@ -329,6 +332,27 @@ mod tests {
                 "{duration}"
             );
         }
+    }
+
+    #[test]
+    fn projections_and_totals_require_the_entire_event_list() {
+        for question in [
+            "Quelle est la recette totale de Jazz et de Danse ?",
+            "Combien d'inscrits pour Danse et Jazz ?",
+            "Combien d'inscrits pour jazz et danse ?",
+            "Nombre d'inscrits dans l'ordre Peinture, Danse, Jazz ?",
+            "Dans l'ordre Peinture et Danse, indique pour chacun la recette et le code de salle.",
+        ] {
+            assert_eq!(evidence(&[MUSIC, ART], question), None, "{question}");
+        }
+        assert_eq!(
+            evidence(
+                &[MUSIC, ART],
+                "Quelle est la recette totale de Jazz et de Peinture ?"
+            )
+            .as_deref(),
+            Some("297")
+        );
     }
 
     #[test]
@@ -376,6 +400,14 @@ mod tests {
     fn grouped_counts_are_not_reduced_to_the_last_three_digits() {
         for (population, expected) in [
             ("1 000 inscrits, tous payants à 7 €", Some("7000")),
+            (
+                "maintenant !1 000 inscrits, tous payants à 7 €",
+                Some("7000"),
+            ),
+            (
+                "maintenant.1 000 inscrits, tous payants à 7 €",
+                Some("7000"),
+            ),
             (
                 "2 040 inscrits dont 1 000 invités. Les autres paient 7 €",
                 Some("7280"),

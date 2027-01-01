@@ -109,6 +109,42 @@ impl Ledger {
             .collect()
     }
 
+    // Never project a subset of a list just because an unknown name was
+    // dropped during lookup. Check the original spelling, including names
+    // joined by commas, before accepting any aggregate or ordered result.
+    fn complete_event_lists(&self, request: &str) -> bool {
+        let words = rx!(r"[\p{L}\d_-]+");
+        let joint = rx!(r"(?i)^(?:\s*(?:,|&)\s*(?:et\s+)?|\s+(?:et|ou)\s+)(?:de\s+|d['’])?$");
+        let mut previous: Option<regex::Match<'_>> = None;
+        for word in words.find_iter(request) {
+            if matches!(word.as_str(), "et" | "ou" | "de" | "d") {
+                continue;
+            }
+            if let Some(left) = previous {
+                let between = &request[left.end()..word.start()];
+                if joint.is_match(between) {
+                    let first = self.event_id(&left.as_str().to_lowercase());
+                    let second = self.event_id(&word.as_str().to_lowercase());
+                    let named = |w: &str| w.starts_with(char::is_uppercase);
+                    if first.is_some() != second.is_some()
+                        && (named(left.as_str()) && named(word.as_str())
+                            || request[word.end()..].trim_start().is_empty()
+                            || request[word.end()..]
+                                .trim_start()
+                                .starts_with([',', '.', '!', ';'])
+                            || between.contains(" de ")
+                            || between.ends_with("d'")
+                            || between.ends_with("d’"))
+                    {
+                        return false;
+                    }
+                }
+            }
+            previous = Some(word);
+        }
+        true
+    }
+
     fn table_population(&self, request: &str) -> Option<Vec<usize>> {
         // The population can precede or follow the question. Match its full
         // scope so an unknown member cannot disappear from a partial sum.
@@ -175,9 +211,20 @@ impl Ledger {
         {
             return None;
         }
+        let original = clean(raw)?;
+        let reporting = original.split('?').next()?.trim();
+        if !self.complete_event_lists(reporting) {
+            return None;
+        }
         // Use the reporting clause for output order, not the source and
         // destination of a transfer earlier in the sentence.
-        let request = q.split('?').next()?.rsplit(['.', '!']).next()?.trim();
+        let request = q
+            .split('?')
+            .next()?
+            .trim_end_matches(['.', '!', ' '])
+            .rsplit(['.', '!'])
+            .next()?
+            .trim();
         let pair = any(
             q,
             &[
