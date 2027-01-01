@@ -1,4 +1,6 @@
 //! Tool-free answers on the ordinary conversation worker.
+mod document;
+
 use std::{
     path::Path,
     sync::{LazyLock, Mutex},
@@ -425,6 +427,7 @@ async fn generate(
     buffer: bool,
     reviewable: bool,
     round: u32,
+    mut document: Option<&mut document::Budget>,
 ) -> Option<Result<String, String>> {
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let rx = Mutex::new(rx);
@@ -432,14 +435,16 @@ async fn generate(
     let mut visible_bytes = 0;
     let call_started = std::time::Instant::now();
     let mut first_visible_text_ms = None;
+    let watch = document.is_some();
     let mut drain = || {
+        let before = text.len();
         for chunk in rx.lock().expect("stream receiver").try_iter() {
             text.push_str(&chunk);
         }
         // Inline replies are checked before display. Do not stream a draft
         // that can disagree with the final table or disclose internal fields.
         if buffer {
-            return;
+            return watch && text.len() != before && document::stalled(&text);
         }
         let visible = crate::chat_contract::visible_stream_prefix(&text);
         let formatted = crate::memory::continuity::stream_prefix(prefix, visible);
@@ -451,30 +456,55 @@ async fn generate(
             stream_delta(bus, path, task_id, delta, visible);
         }
         visible_bytes = visible.len();
+        false
     };
 
+    let pinned = document.as_ref().map(|budget| budget.route.clone());
     if let Ok(store) = TaskStore::open(path) {
         let _ = store.insert_event(
             task_id,
             "llm_call_started",
             Some(
                 &json!({"route":"short_answer","round":round,"usage":plan.usage,
-                "manual":plan.manual,"model":plan.preference.as_ref().map(|r|&r.model)}),
+                "manual":plan.manual,"model":pinned.as_ref().or(plan.preference.as_ref()).map(|r|&r.model)}),
             ),
             &Utc::now().to_rfc3339(),
         );
     }
-    let route = plan
-        .target()
+    let route = pinned
+        .as_ref()
+        .map(|r| (r.provider.clone(), r.model.clone()))
+        .or_else(|| plan.target())
         .or_else(|| router.primary_route_for_task_type("conversation"));
-    let startup =
-        crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await;
-    let completion = tokio::time::timeout(
-        Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup),
-        router.complete_stream_for_usage(request, tx, startup, None, plan.preference.as_ref()),
-    );
+    let startup = if watch && round > 1 {
+        Duration::ZERO
+    } else {
+        crate::consumer_workflow::stream_startup(router, bus, path, task_id, route.as_ref()).await
+    };
+    let timeout = if let Some(budget) = document.as_deref_mut() {
+        budget.allow_startup(startup);
+        budget.time_left()
+    } else {
+        Duration::from_secs(router.default_timeout_secs().max(1)).saturating_add(startup)
+    };
+    let completion = tokio::time::timeout(timeout, async {
+        if let Some(entry) = &pinned {
+            if timeout.is_zero() {
+                return Err("Le délai de réponse du modèle est dépassé.".to_owned());
+            }
+            router
+                .complete_stream_once(request, entry, tx, timeout)
+                .await
+                .map(|reply| (reply, false))
+        } else {
+            router
+                .complete_stream_for_usage(request, tx, startup, None, plan.preference.as_ref())
+                .await
+        }
+    });
     tokio::pin!(completion);
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut stalled = false;
     let response = loop {
         tokio::select! {
             result = &mut completion => {
@@ -489,28 +519,58 @@ async fn generate(
             }
             _ = tick.tick() => {
                 if !crate::document_import::active(path, task_id) { return None; }
-                drain();
+                if drain() {
+                    stalled = true;
+                    break Ok(Err("La génération des documents se répète.".to_owned()));
+                }
             }
         }
     };
+    let finished = response
+        .as_ref()
+        .ok()
+        .and_then(|result| result.as_ref().ok())
+        .map(|r| &r.0);
+    if let Some(budget) = document.as_deref_mut() {
+        // A provider can finish before the next polling tick. Its final
+        // answer is authoritative, and its actual usage is still charged.
+        if stalled || response.is_err() {
+            router.metrics().record_failure(&budget.route.provider, &budget.route.model);
+        }
+        stalled |= finished.is_some_and(|r| document::stalled(&r.text));
+        budget.charge(request, finished);
+        budget.interrupted = stalled
+            || finished.is_some_and(|r| r.done_reason.as_deref() == Some("length"))
+            || matches!(&response, Ok(Err(e)) if crate::inline_reply::review::incomplete_text(request, e));
+    }
     if let Ok(store) = TaskStore::open(path) {
-        let finished = response
-            .as_ref()
-            .ok()
-            .and_then(|result| result.as_ref().ok())
-            .map(|r| &r.0);
         let performance = finished.map(akasha_llm::CompletionResponse::performance);
         let usage = finished.and_then(|r| r.usage.as_ref());
-        let _ = store.insert_event(task_id, "llm_call_finished", Some(&json!({
+        let mut event = json!({
             "route": "short_answer", "round":round, "success": performance.is_some(),
-            "model_used": finished.map(|r|&r.model_used), "provider_used":finished.map(|r|&r.provider_used),
+            "model_used": finished.map(|r|&r.model_used).or_else(|| pinned.as_ref().map(|r| &r.model)),
+            "provider_used":finished.and_then(|r|r.provider_used.as_ref()).or_else(|| pinned.as_ref().map(|r| &r.provider)),
             "prompt_tokens": usage.map(|u| u.prompt_tokens),
             "completion_tokens": usage.map(|u| u.completion_tokens),
             "cost_usd": finished.and_then(|r| r.cost_usd),
             "latency_ms": finished.and_then(|r| r.total_duration_ns).map(|t| t / 1_000_000),
             "wall_ms": call_started.elapsed().as_millis() as u64,
             "first_visible_text_ms": first_visible_text_ms, "performance": performance,
-        })), &Utc::now().to_rfc3339());
+        });
+        if let Some(budget) = &document {
+            event["max_tokens"] = json!(request.max_tokens);
+            event["timeout_ms"] = json!(timeout.as_millis());
+            event["interrupted"] = json!(budget.interrupted);
+            event["stalled"] = json!(stalled);
+        }
+        let _ = store.insert_event(task_id, "llm_call_finished", Some(&event), &Utc::now().to_rfc3339());
+    }
+    if document.is_some_and(|budget| budget.interrupted) {
+        return Some(if reviewable {
+            Ok(document::closed_prefix(finished.map_or(&text, |r| &r.text)))
+        } else {
+            Err("Le modèle n’a pas terminé la correction des documents.".to_owned())
+        });
     }
     Some(match response {
         // Truncated candidates are not answers. Use an absent candidate so the
@@ -698,7 +758,27 @@ pub(crate) async fn run(
         let safe_question = privacy.redact(question);
         let bundle = review.filter(|_| buffer && prefix.is_none())
             .and_then(|reply| crate::inline_reply::bundle::Bundle::for_masked_request(reply, &safe_question, &request, &privacy));
-        let bundle_request = bundle.as_ref().map(|plan| plan.first_request(&request));
+        let mut document_budget = bundle.as_ref().and(target).map(|(provider, model)| {
+            let route = plan.preference.clone().unwrap_or_else(|| {
+                let config = router.routes_by_category().remove("conversation")
+                    .and_then(|r| r.primary)
+                    .filter(|r| r.provider == provider && r.model == model)
+                    .and_then(|r| r.config);
+                akasha_llm::config::RouteEntry { provider, model, config }
+            });
+            document::Budget::new(
+                route,
+                request.max_tokens.unwrap_or_default(),
+                Duration::from_secs(router.default_timeout_secs().max(1)),
+            )
+        });
+        let bundle_request = bundle.as_ref().map(|plan| {
+            let mut first = plan.first_request(&request);
+            if let Some(budget) = &document_budget {
+                budget.first(&mut first);
+            }
+            first
+        });
         model_turns = 1;
         let Some(mut response) = generate(
             bus,
@@ -713,6 +793,7 @@ pub(crate) async fn run(
             buffer,
             review.is_some(),
             model_turns,
+            document_budget.as_mut(),
         )
         .await
         else {
@@ -729,7 +810,8 @@ pub(crate) async fn run(
         }
         // Inspect only a complete, buffered candidate. The original, masked
         // request is authoritative, and every review is budgeted separately.
-        let assembled = response.as_ref().ok().and_then(|draft| {
+        let interrupted = document_budget.as_ref().is_some_and(|budget| budget.interrupted);
+        let assembled = response.as_ref().ok().filter(|_| !interrupted).and_then(|draft| {
             bundle.as_ref()?.complete(draft, &privacy)
         });
         if bundle.is_some() {
@@ -737,7 +819,7 @@ pub(crate) async fn run(
         }
         let candidate = response.as_ref().ok().filter(|answer| {
             assembled.is_none() && match bundle.as_ref() {
-                Some(job) => job.can_retry(answer),
+                Some(job) => interrupted || job.can_retry(answer),
                 None => review.is_some_and(|reply| {
                     !privacy.contains(answer) && reply.needs_review(question, answer)
                 }),
@@ -758,28 +840,36 @@ pub(crate) async fn run(
                 if !crate::document_import::active(path, task_id) {
                     return;
                 }
-                let (check, prepared) = match bundle.as_ref() {
+                let (mut check, prepared) = match bundle.as_ref() {
                     Some(plan) => plan.writer(&request, draft, &privacy),
                     None => (crate::inline_reply::review::check_request(&request, draft, &privacy), None),
                 };
-                model_turns += 1;
-                let Some(checked) = generate(
-                    bus,
-                    router,
-                    path,
-                    task_id,
-                    session_id,
-                    usage_store,
-                    &plan,
-                    &check,
-                    prefix.as_deref(),
-                    true,
-                    false,
-                    model_turns,
-                )
-                .await
-                else {
-                    return;
+                let repair = document_budget.as_ref().zip(bundle_request.as_ref())
+                    .map_or(Ok(()), |(budget, first)| budget.repair(first, &mut check));
+                let checked = if let Err(reason) = repair {
+                    Err(reason.to_owned())
+                } else {
+                    model_turns += 1;
+                    let Some(checked) = generate(
+                        bus,
+                        router,
+                        path,
+                        task_id,
+                        session_id,
+                        usage_store,
+                        &plan,
+                        &check,
+                        prefix.as_deref(),
+                        true,
+                        false,
+                        model_turns,
+                        document_budget.as_mut(),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    checked
                 };
                 response = match bundle.as_ref() {
                     Some(job) => checked.and_then(|text| {

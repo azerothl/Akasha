@@ -741,6 +741,28 @@ impl LLMRouter {
         entry: &crate::config::RouteEntry,
         chunk_tx: std::sync::mpsc::Sender<String>,
     ) -> Result<CompletionResponse, String> {
+        self.stream_entry(request, entry, chunk_tx, None).await
+    }
+
+    /// One accounted attempt on a pinned route. The caller owns the deadline
+    /// and any repair. Never replay a failed stream as a new completion.
+    pub async fn complete_stream_once(
+        &self,
+        request: &CompletionRequest,
+        entry: &crate::config::RouteEntry,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        remaining: std::time::Duration,
+    ) -> Result<CompletionResponse, String> {
+        self.stream_entry(request, entry, chunk_tx, Some(remaining)).await
+    }
+
+    async fn stream_entry(
+        &self,
+        request: &CompletionRequest,
+        entry: &crate::config::RouteEntry,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        remaining: Option<std::time::Duration>,
+    ) -> Result<CompletionResponse, String> {
         let guarded = self.strict_entry(request, entry).await?;
         let entry = &guarded;
         let resolve = self.resolve();
@@ -763,7 +785,7 @@ impl LLMRouter {
             .global
             .default_timeout_secs
             .unwrap_or(300);
-        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let timeout = remaining.unwrap_or_else(|| std::time::Duration::from_secs(timeout_secs));
         let mut req = request.clone();
         let model_options = self
             .config
@@ -771,13 +793,36 @@ impl LLMRouter {
             .unwrap_or_else(|e| e.into_inner())
             .model_options
             .clone();
-        entry.apply_config_to_request(&mut req);
+        // Comparison slots use route defaults. Budgeted conversation turns
+        // preserve the caller's thinking mode just like complete_stream_for_usage.
+        if remaining.is_none() {
+            entry.apply_config_to_request(&mut req);
+        }
         prepare_ollama_request(entry, &mut req, &model_options);
         if let Some(limit)=request.max_tokens { req.max_tokens=Some(req.max_tokens.unwrap_or(limit).min(limit)); }
-        provider
+        let started = std::time::Instant::now();
+        let result = provider
             .complete_stream(&req, timeout, Some(entry.model.as_str()), chunk_tx)
-            .await
-            .map_err(|e| crate::provider::format_provider_error(entry.provider.as_str(), &e))
+            .await;
+        if remaining.is_some() {
+            match result {
+                Ok(mut response) => {
+                    response.provider_used = Some(entry.provider.clone());
+                    if let Some(usage) = &response.usage {
+                        response.cost_usd.get_or_insert_with(|| provider.get_cost(usage));
+                    }
+                    self.metrics.record_success(
+                        &entry.provider, &entry.model, started.elapsed().as_millis() as u64,
+                        response.usage.as_ref().map_or(0, |u| u.prompt_tokens + u.completion_tokens),
+                        response.cost_usd.unwrap_or_default(),
+                    );
+                    return Ok(response);
+                }
+                Err(crate::provider::ProviderError::ConsentRequired(_)) => (),
+                Err(_) => self.metrics.record_failure(&entry.provider, &entry.model),
+            }
+        }
+        result.map_err(|e| crate::provider::format_provider_error(entry.provider.as_str(), &e))
     }
 
     /// Set the primary provider/model for a task type (e.g. conversation, code_generation). Applied immediately.
