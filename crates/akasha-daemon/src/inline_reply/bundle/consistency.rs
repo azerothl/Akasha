@@ -13,6 +13,10 @@ pub(super) fn prose(tag: &str) -> bool {
 }
 
 pub(super) fn table(s: &str) -> Option<(csv::StringRecord, Vec<csv::StringRecord>)> {
+    dialect(s).map(|(_, headers, rows)| (headers, rows))
+}
+
+pub(super) fn dialect(s: &str) -> Option<(u8, csv::StringRecord, Vec<csv::StringRecord>)> {
     // Read only unambiguous tables with a header. A semicolon file
     // can contain comma decimals and quoted separators.
     let mut candidates = [b';', b',', b'\t'].into_iter().filter_map(|d| {
@@ -24,7 +28,7 @@ pub(super) fn table(s: &str) -> Option<(csv::StringRecord, Vec<csv::StringRecord
             return None;
         }
         let rows = reader.records().collect::<Result<Vec<_>, _>>().ok()?;
-        Some((keys, rows))
+        Some((d, keys, rows))
     });
     let candidate = candidates.next()?;
     candidates.next().is_none().then_some(candidate)
@@ -71,27 +75,38 @@ pub(super) fn echo<'a>(tag: &str, spec: &str, body: &'a str) -> Option<&'a str> 
     Some(first)
 }
 
-fn over_limit(spec: &str, body: &str) -> bool {
+pub(super) fn word_cap(tag: &str, spec: &str) -> Option<usize> {
+    if !prose(tag) {
+        return None;
+    }
     static LIMIT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:(?:maximum|au plus|limite de|at most|max\.?)\s*(\d+)\s+(?:mots?|words?)",
-            r"|(\d+)\s+(?:mots?|words?)\s+(?:au maximum|maximum|max|au plus|or less))\b"
+            r"(?i)\b(?:(?:maximum(?: de)?|au plus|limite de|sans dépasser|pas plus de|at most|up to|max\.?)\s*([0-9]{1,5})\s+(?:mots?|words?)",
+            r"|([0-9]{1,5})\s+(?:mots?|words?)\s+(?:au maximum|maximum|max|au plus|or less|or fewer))\b"
         ))
         .unwrap()
     });
     let spec = super::super::QUOTED.replace_all(spec, " ");
-    let limit = LIMIT.captures(&spec).and_then(|c| {
-        c.get(1)
-            .or_else(|| c.get(2))?
-            .as_str()
-            .parse::<usize>()
-            .ok()
+    static SEPARATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:mots?|words?)(?:\s+(?:au maximum|maximum|max|au plus|or less|or fewer))?\s+(?:par|per|chacun[e]?|each)\b").unwrap()
     });
-    if limit.is_some_and(|max| body.split_whitespace().count() > max) {
+    if SEPARATE.is_match(&spec) {
+        return None;
+    }
+    let mut limits = LIMIT.captures_iter(&spec);
+    let c = limits.next()?;
+    if limits.next().is_some() {
+        return None;
+    }
+    c.get(1).or_else(|| c.get(2))?.as_str().parse().ok()
+}
+
+fn over_limit(tag: &str, spec: &str, body: &str) -> bool {
+    if word_cap(tag, spec).is_some_and(|max| body.split_whitespace().count() > max) {
         return true;
     }
     // Only well-separated complete sentences. Avoid decimals and initials.
-    single(&spec)
+    single(spec)
         && body.trim_end().ends_with(['.', '!', '?'])
         && super::super::sentences(body)
             .iter()
@@ -284,14 +299,19 @@ impl Claims {
     }
 }
 
-pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
-    parts.iter().zip(specs).any(|(&(tag, body), &spec)| {
-        prose(tag) && over_limit(spec, echo(tag, spec, body).unwrap_or(body))
-    }) || conflicts(parts)
+pub(super) fn too_long(tag: &str, spec: &str, body: &str) -> bool {
+    prose(tag) && over_limit(tag, spec, echo(tag, spec, body).unwrap_or(body))
 }
 
-// Editorial checks can trigger a rewrite. Incompatible numeric claims
-// remain invalid even after the last generation.
+pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
+    parts
+        .iter()
+        .zip(specs)
+        .any(|(&(tag, body), &spec)| too_long(tag, spec, body))
+        || conflicts(parts)
+}
+
+// Incompatible numeric claims remain invalid after the last generation.
 pub(super) fn conflicts(parts: &[(&str, &str)]) -> bool {
     let mut seen = BTreeMap::new();
     for &(tag, body) in parts {
