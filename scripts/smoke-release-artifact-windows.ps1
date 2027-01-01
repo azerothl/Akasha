@@ -32,6 +32,7 @@ $DataDir = Join-Path $Work "data"
 $Log = Join-Path $Work "smoke.log"
 $DoctorLog = Join-Path $Work "doctor.log"
 $TaskLog = Join-Path $Work "task.json"
+$HardwareLog = Join-Path $Work "embedded-hardware.json"
 $EmbeddedLog = Join-Path $Work "embedded-status.json"
 $EmbeddedAfterLog = Join-Path $Work "embedded-status-after.json"
 $UiLog = Join-Path $Work "ui.log"
@@ -57,7 +58,7 @@ function Copy-Evidence {
         return
     }
     New-Item -ItemType Directory -Path $EvidenceDir -Force | Out-Null
-    foreach ($path in @($Log, $DoctorLog, $TaskLog, $EmbeddedLog, $EmbeddedAfterLog, $UiLog, $UiInstallerLog, $WebView2Out, $WebView2Err, $DaemonOut, $DaemonErr, (Join-Path $DataDir "llm_router.yaml"))) {
+    foreach ($path in @($Log, $DoctorLog, $TaskLog, $HardwareLog, $EmbeddedLog, $EmbeddedAfterLog, $UiLog, $UiInstallerLog, $WebView2Out, $WebView2Err, $DaemonOut, $DaemonErr, (Join-Path $DataDir "llm_router.yaml"))) {
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             Copy-Item -LiteralPath $path -Destination $EvidenceDir -Force
         }
@@ -94,6 +95,7 @@ try {
     }
     Write-SmokeLog "version=$versionText archive=$([IO.Path]::GetFileName($ArtifactPath))"
 
+    Remove-Item Env:AKASHA_SPEC_DIR -ErrorAction SilentlyContinue
     $env:AKASHA_DATA_DIR = $DataDir
     $env:AKASHA_BIND = "127.0.0.1"
     $env:AKASHA_LANG = "en"
@@ -165,6 +167,15 @@ browser_enabled: false
             throw "daemon did not become healthy within 90 seconds"
         }
         Write-SmokeLog "daemon_ready=true port=$port"
+
+        # A healthy daemon can still expose zero calibration candidates when a
+        # packaged profile is missing. Check the real API before inference.
+        $hardware = Invoke-RestMethod -Uri "$base/api/router/embedded/hardware" -TimeoutSec 10
+        $hardware | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $HardwareLog -Encoding utf8
+        if (-not $hardware.static_candidates) {
+            throw "Embedded calibration profiles did not load from the extracted archive"
+        }
+        Write-SmokeLog "embedded_calibration_profiles=passed"
 
         $doctorOutput = (& $Cli doctor 2>&1 | Out-String).Trim()
         Set-Content -LiteralPath $DoctorLog -Value $doctorOutput -Encoding utf8
