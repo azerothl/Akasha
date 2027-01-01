@@ -617,10 +617,12 @@ pub fn parse(text: &str) -> Option<Intent> {
         if let Some(c) = delays.next() {
             let span = c.get(0).expect("matched delay");
             let rest = &s[span.end()..];
-            let continuation = rx!(r"(?i)^[\s,;:/-]*(?:(?:et|ou|[àa])\s+)?");
+            // A conjunction alone does not extend the requested delay.
+            // Look for a second duration or fraction after the connector.
+            let continuation = rx!(r"(?i)^[\s,;:-]*(?:(?:et|ou|[àa]|plus|moins)\s+)?");
             let tail = continuation.replace(rest, "");
             let additional = delay().find(&tail).is_some_and(|m| m.start() == 0)
-                || rx!(r"(?i)^(?:moins|plus|quarts?|demi(?:e)?|(?:un|deux|trois|\d+)\s+(?:quarts?|tiers)|[/⁄]\s*\d)\b").is_match(&tail)
+                || rx!(r"(?i)^(?:(?:le\s+)?quarts?|demie?|(?:un|deux|trois|\d+)\s+(?:quarts?|tiers)|(?:\d+\s*)?[/⁄]\s*\d+)\b").is_match(&tail)
                 || (c.get(4).is_some()
                     && rx!(r"(?i)^\s*(?:jours?|semaines?|heures?|h|secondes?|s|sec)\b")
                         .is_match(rest));
@@ -793,6 +795,23 @@ mod tests {
                 "{text}"
             );
             assert_eq!(topic(text), "couper le four", "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_second_duration_extends_the_delay() {
+        for subject in [
+            "plus de précisions sur le devis",
+            "plus précisément la date de départ",
+            "moins de sucre dans le café",
+        ] {
+            let text = format!("Rappelle-moi dans une heure {subject}.");
+            assert_eq!(parse(&text), Some(Intent::Create(When::After(3600))));
+            assert_eq!(topic(&text), subject);
+        }
+        for extra in ["plus dix minutes", "moins le quart", "et 1/3"] {
+            let text = format!("Rappelle-moi dans une heure {extra} de vérifier le devis.");
+            assert!(matches!(parse(&text), Some(Intent::Clarify(_))), "{text}");
         }
     }
 
