@@ -3,7 +3,7 @@
 mod grounded;
 use super::{privacy::Privacy, Reply};
 use akasha_llm::CompletionRequest;
-pub(crate) use grounded::Calculation;
+pub(crate) use grounded::{bound_quantity, Calculation};
 use regex::Regex;
 use std::sync::LazyLock;
 

@@ -5,6 +5,40 @@ use crate::inline_reply::{declaration, formula::Sources, vector::CALC};
 
 pub(crate) struct Calculation(Sources);
 
+// A mention can exclude an operand. Do not equate name matching with
+// membership when the scope explicitly describes an exclusion.
+fn positive_scope(scope: &str) -> bool {
+    static EXCLUSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:hors|sauf|excepté(?:e?s?)|sans|exclu\w*|except|excluding|without)\b",
+        )
+        .unwrap()
+    });
+    !EXCLUSION.is_match(scope)
+}
+
+/// A name which can also denote a resource must be an actual label in a
+/// selected set of user-provided quantities. A loose topic match, a format
+/// example or an assistant message cannot disambiguate it.
+pub(crate) fn bound_quantity(
+    turns: &[crate::memory::ConversationTurn],
+    question: &str,
+    name: &str,
+) -> bool {
+    let Some((scope, _)) = question.split_once('?') else {
+        return false;
+    };
+    let history = crate::inline_reply::history(turns, question);
+    if history.is_empty()
+        || !positive_scope(scope)
+        || super::Privacy::from_sources(history.iter().copied().chain([question])).active()
+    {
+        return false;
+    }
+    let retained = crate::inline_reply::evidence::reply_timeline(&history, question, false);
+    Sources::for_calculation("", &retained, scope).is_some_and(|s| s.names_operand(name, scope))
+}
+
 const OPERATIONS: [(&str, &str); 7] = [
     ("SUM", "somme"),
     ("MIN", "minimum"),
@@ -43,13 +77,23 @@ impl Reply {
         let facts = declaration(question);
         // A subject in a premise need not be requested. Match names only
         // in the actual question, never in the preceding list of facts.
-        let scope = crate::inline_reply::sentences(question)
-            .into_iter()
-            .filter_map(|(sentence, _)| {
-                (sentence.ends_with('?') || declaration(sentence).is_empty()).then_some(sentence)
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        let sentences = crate::inline_reply::sentences(question);
+        let mut questions = sentences.iter().filter(|(s, _)| s.ends_with('?'));
+        let scope = if let Some(&(single, _)) = questions.next() {
+            if questions.next().is_some() {
+                return None;
+            }
+            single.to_owned()
+        } else {
+            sentences
+                .into_iter()
+                .filter_map(|(s, _)| declaration(s).is_empty().then_some(s))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if !positive_scope(&scope) {
+            return None;
+        }
         let sources = Sources::for_calculation(&facts, &self.history, &scope)?;
         let operands = sources.scalar_operands();
         if operands.len() > 2048 {
@@ -162,6 +206,27 @@ mod tests {
         let (_, calc) = reply.calculation_input(q, &req).unwrap();
         assert_eq!(calc.finish("@{f1+f3}".into()).as_deref(), Some("33"));
         assert!(calc.finish("@{f1+f2+f3}".into()).is_none());
+    }
+
+    #[test]
+    fn discarded_premises_never_expand_a_named_question() {
+        let q = "Brume : 38 m. Givre : 9 m. Aube : 17 m. Hypothèse rejetée pour Givre. Quel est le total de Brume et Aube ? Un seul entier.";
+        let reply = Reply::prepare(&[], q);
+        let req: CompletionRequest =
+            serde_json::from_value(json!({"prompt":reply.model_input()})).unwrap();
+        let (_, calc) = reply.calculation_input(q, &req).unwrap();
+        assert_eq!(calc.source_count(), 2);
+        assert_eq!(calc.finish("SUM".into()).as_deref(), Some("55"));
+    }
+
+    #[test]
+    fn exclusions_are_not_an_inclusion_list() {
+        for q in [
+            "Quel total hors Aqua et Turquoise ?",
+            "Tout sauf Lubie et Chêne ?",
+        ] {
+            assert!(!positive_scope(q));
+        }
     }
 
     #[test]

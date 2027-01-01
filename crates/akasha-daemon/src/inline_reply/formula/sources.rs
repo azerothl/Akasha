@@ -157,7 +157,16 @@ impl Sources {
                 .flat_map(|s| scalar::parts(s, for_scalar))
                 .map(str::trim)
             {
-                if for_scalar && scalar::revision_heading(clause) {
+                if for_scalar && scalar::non_integral_text(clause) {
+                    // Otherwise the number tokenizer would skip the
+                    // fraction and offer reductions over a partial series.
+                    return None;
+                }
+                if for_scalar
+                    && scalar::revision_marker(clause)
+                    && !NUMBER.is_match(clause)
+                    && !clause.contains("[masqué]")
+                {
                     correction = true;
                     continue;
                 }
@@ -206,7 +215,9 @@ impl Sources {
                 }
                 if for_scalar
                     && NUMBER.is_match(clause)
-                    && (correction || scalar::version_word(clause))
+                    && (correction
+                        || scalar::revision_marker(clause)
+                        || scalar::version_word(clause))
                 {
                     // A correction that we cannot bind is not a new operand.
                     return None;
@@ -247,7 +258,7 @@ impl Sources {
                 }
             }
         }
-        Some(())
+        (!correction).then_some(())
     }
 
     fn push(&mut self, fact: Fact) -> Option<()> {

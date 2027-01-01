@@ -113,6 +113,7 @@ pub(super) async fn eligible(
         Evidence::Supplied => return true,
         Evidence::FollowUp
         | Evidence::Collection
+        | Evidence::NamedValue(_)
         | Evidence::Contextual(_)
         | Evidence::Mention(_, _) => {}
         Evidence::Unknown if memory.is_some() && inline_reply::constrained(message, true) => {}
@@ -120,6 +121,11 @@ pub(super) async fn eligible(
     }
     let Some(memory) = memory else { return false };
     let turns = memory.get_turns(session_id).await;
+    if let Evidence::NamedValue(label) = decision {
+        // An apparent resource word is usable as data only when actual
+        // records in the retained user evidence bind it and its peers.
+        return inline_reply::review::bound_quantity(&turns, message, &label);
+    }
     if let Evidence::Contextual(topic) = decision {
         return inline_reply::anchored(&turns, message, &topic);
     }
@@ -157,6 +163,7 @@ enum Evidence {
     Supplied,
     FollowUp,
     Collection,
+    NamedValue(String),
     Contextual(String),
     Mention(String, Option<String>),
     Unknown,
@@ -506,6 +513,17 @@ fn mention(text: &str, word: regex::Match<'_>) -> Option<Evidence> {
         None
     } else if ARTICLE.is_match(before) {
         Some(word.as_str().to_lowercase())
+    } else if word.as_str().starts_with(char::is_uppercase)
+        && crate::answer_format::single_integer(tail)
+        && !before.trim().is_empty()
+        && !before.split_whitespace().next_back().is_some_and(|s| {
+            matches!(
+                s.to_lowercase().as_str(),
+                "mon" | "ma" | "mes" | "nos" | "notre" | "my" | "our"
+            )
+        })
+    {
+        return Some(Evidence::NamedValue(word.as_str().to_owned()));
     } else {
         return None;
     };
@@ -669,6 +687,27 @@ fn reply_evidence(plain: &str, quoted: bool) -> Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_homonym_needs_multiple_bound_operands_and_no_operation() {
+        let memory = ShortTermStore::new(8, 0.8);
+        let q = "Quel total pour les équipes Disque et Cuivre ? Un seul entier.";
+        assert!(!eligible(q, "s", Some(&memory)).await);
+        memory.append("s", "user", "Disque : 12 km.".into()).await;
+        assert!(!eligible(q, "s", Some(&memory)).await);
+        memory.append("s", "user", "Cuivre : 14 km.".into()).await;
+        assert!(eligible(q, "s", Some(&memory)).await);
+        for blocked in [
+            "Quel total pour les équipes Disque et Sable ? Un seul entier.",
+            "Quel total pour mon Disque et Cuivre ? Un seul entier.",
+            "Quel total pour les équipes Disque et Cuivre ? Ouvre le calendrier. Un seul entier.",
+            "Quel total pour les équipes Disque et Cuivre sur Internet ? Un seul entier.",
+        ] {
+            assert!(!eligible(blocked, "s", Some(&memory)).await, "{blocked}");
+        }
+        memory.append("s", "user", "Oublie tout.".into()).await;
+        assert!(!eligible(q, "s", Some(&memory)).await);
+    }
 
     #[tokio::test]
     async fn a_resource_word_needs_a_bound_referent_or_a_grammatical_subject() {
