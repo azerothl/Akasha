@@ -66,8 +66,34 @@ pub struct ActiveTaskMeta {
     pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
+// Running is visible in the task store before the queue has a safe preview
+// policy. Hold senders at the API boundary, without storing their messages.
+struct Starting {
+    session_id: String,
+    ready: tokio::sync::watch::Receiver<()>,
+    since: std::time::Instant,
+}
+
+pub(crate) struct QueueSetup {
+    store: SteeringQueueStore,
+    id: Uuid,
+    // Closing this channel also wakes waiters on cancellation or early return.
+    _signal: tokio::sync::watch::Sender<()>,
+}
+
+impl Drop for QueueSetup {
+    fn drop(&mut self) {
+        self.store
+            .starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct SteeringQueueStore {
+    starting: Arc<std::sync::Mutex<HashMap<Uuid, Starting>>>,
     inner: Arc<RwLock<HashMap<Uuid, TaskQueues>>>,
     active: Arc<RwLock<HashMap<Uuid, ActiveTaskMeta>>>,
 }
@@ -242,6 +268,26 @@ impl SteeringQueueStore {
         g.remove(&task_id);
     }
 
+    pub(crate) fn begin_setup(&self, id: Uuid, session: &str) -> QueueSetup {
+        let (signal, ready) = tokio::sync::watch::channel(());
+        self.starting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                Starting {
+                    session_id: session.to_owned(),
+                    ready,
+                    since: std::time::Instant::now(),
+                },
+            );
+        QueueSetup {
+            store: self.clone(),
+            id,
+            _signal: signal,
+        }
+    }
+
     pub async fn register_active(&self, task_id: Uuid, session_id: String, is_root: bool) {
         self.register_with_policy(task_id, session_id, is_root, &Privacy::default())
             .await;
@@ -279,6 +325,24 @@ impl SteeringQueueStore {
         session_id: &str,
         explicit: Option<Uuid>,
     ) -> Option<Uuid> {
+        let pending = {
+            let starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+            starting
+                .iter()
+                .filter(|(id, task)| {
+                    task.session_id == session_id && explicit.is_none_or(|target| target == **id)
+                })
+                .max_by_key(|(_, task)| task.since)
+                .map(|(id, task)| (*id, task.ready.clone()))
+        };
+        let explicit = if let Some((id, mut ready)) = pending {
+            // Pin this delivery to its original target. On failure it must
+            // never be rerouted to a different task in the same conversation.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), ready.changed()).await;
+            Some(id)
+        } else {
+            explicit
+        };
         let a = self.active.read().await;
         if let Some(id) = explicit {
             return a.get(&id).and_then(|m| {
@@ -474,6 +538,38 @@ mod tests {
         assert_eq!(s, 1);
         assert_eq!(f, 1);
         assert_eq!(store.pending_count(task_id).await, 0);
+    }
+
+    #[tokio::test]
+    async fn delivery_waits_for_a_protected_queue_and_never_switches_target() {
+        let store = SteeringQueueStore::new();
+        let id = Uuid::new_v4();
+        let setup = store.begin_setup(id, "chat");
+        let target = store.resolve_running_task("chat", Some(id));
+        tokio::pin!(target);
+        tokio::select! {
+            biased;
+            _ = &mut target => panic!("target resolved before setup"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert_eq!(store.resolve_running_task("other", Some(id)).await, None);
+        let policy = Privacy::from_sources(["Code privé : SOLEIL_9."]);
+        store
+            .register_with_policy(id, "chat".into(), true, &policy)
+            .await;
+        drop(setup);
+        assert_eq!(target.await, Some(id));
+        assert!(!store
+            .mask_preview(id, "Suite SOLEIL_9".into())
+            .await
+            .contains("SOLEIL_9"));
+
+        let setup = store.begin_setup(Uuid::new_v4(), "chat");
+        let (target, ()) = tokio::join!(store.resolve_running_task("chat", None), async {
+            tokio::task::yield_now().await;
+            drop(setup);
+        });
+        assert_eq!(target, None);
     }
 
     #[tokio::test]

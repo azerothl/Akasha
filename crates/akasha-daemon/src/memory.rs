@@ -19,7 +19,7 @@ pub fn is_safe_session_id(session_id: &str) -> bool {
 }
 
 /// One turn in the conversation (user or assistant).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTurn {
     /// Stable only for scheduler deliveries. Old sessions have no such field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,7 +113,21 @@ pub struct ShortTermStore {
     /// If set, all sessions are saved to this dir as {session_id}.json; day-* is loaded at startup, others on demand.
     persistence_dir: Option<PathBuf>,
     /// Only the lock lookup is shared. Never hold the registry or sessions over disk I/O.
-    writers: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    writers: Mutex<HashMap<String, Weak<Mutex<u64>>>>,
+}
+
+// A compaction keeps the session's writer alive, but never locked during model I/O.
+// Redaction and deletion invalidate all pending summaries, even after installation.
+pub(crate) struct CompactionToken {
+    lock: Arc<Mutex<u64>>,
+    revision: u64,
+}
+
+impl CompactionToken {
+    pub(crate) async fn guard(&self) -> Option<OwnedMutexGuard<u64>> {
+        let guard = self.lock.clone().lock_owned().await;
+        (*guard == self.revision).then_some(guard)
+    }
 }
 
 impl ShortTermStore {
@@ -194,20 +208,31 @@ impl ShortTermStore {
 
     // Take the session lock before reading or mutating a persisted session.
     // Locking only the write would allow an older snapshot to overtake a redaction.
-    async fn writer(&self, session_id: &str) -> Option<OwnedMutexGuard<()>> {
-        if self.persistence_dir.is_none() || !is_safe_session_id(session_id) {
+    async fn session_lock(&self, session_id: &str) -> Arc<Mutex<u64>> {
+        let mut writers = self.writers.lock().await;
+        writers.retain(|_, lock| lock.strong_count() > 0);
+        writers.get(session_id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(0));
+            writers.insert(session_id.to_owned(), Arc::downgrade(&lock));
+            lock
+        })
+    }
+
+    fn persisted(&self, session_id: &str) -> bool {
+        self.persistence_dir.is_some() && is_safe_session_id(session_id)
+    }
+
+    async fn writer(&self, session_id: &str) -> Option<OwnedMutexGuard<u64>> {
+        if !self.persisted(session_id) {
             return None;
         }
-        let lock = {
-            let mut writers = self.writers.lock().await;
-            writers.retain(|_, lock| lock.strong_count() > 0);
-            writers.get(session_id).and_then(Weak::upgrade).unwrap_or_else(|| {
-                let lock = Arc::new(Mutex::new(()));
-                writers.insert(session_id.to_owned(), Arc::downgrade(&lock));
-                lock
-            })
-        };
-        Some(lock.lock_owned().await)
+        Some(self.session_lock(session_id).await.lock_owned().await)
+    }
+
+    pub(crate) async fn compaction_token(&self, session_id: &str) -> CompactionToken {
+        let lock = self.session_lock(session_id).await;
+        let revision = *lock.lock().await;
+        CompactionToken { lock, revision }
     }
 
     pub async fn get_turns(&self, session_id: &str) -> Vec<ConversationTurn> {
@@ -272,8 +297,9 @@ impl ShortTermStore {
     /// working context, including replies, without keeping a copy of the value.
     pub(crate) async fn redact_context(&self, session_id: &str, privacy: &crate::inline_reply::privacy::Privacy) {
         if !privacy.active() { return; }
-        let writer = self.writer(session_id).await;
-        if writer.is_some() {
+        let mut writer = self.session_lock(session_id).await.lock_owned().await;
+        *writer += 1;
+        if self.persisted(session_id) {
             self.load_if_missing(session_id).await;
         }
         let snapshot = {
@@ -286,17 +312,17 @@ impl ShortTermStore {
                     changed = true;
                 }
             }
-            if !changed || writer.is_none() { return; }
+            if !changed || !self.persisted(session_id) { return; }
             turns.clone()
         };
-        self.persist_turns(session_id, snapshot, writer).await;
+        self.persist_turns(session_id, snapshot, Some(writer)).await;
     }
 
     async fn persist_turns(
         &self,
         session_id: &str,
         turns: Vec<ConversationTurn>,
-        writer: Option<OwnedMutexGuard<()>>,
+        writer: Option<OwnedMutexGuard<u64>>,
     ) {
         let (Some(dir), Some(writer)) = (self.persistence_dir.clone(), writer) else { return };
         if turns.is_empty() { return; }
@@ -320,13 +346,30 @@ impl ShortTermStore {
     /// Replace the oldest `count` turns with a single "system" summary turn.
     /// Persists to disk when persistence_dir is set.
     pub async fn replace_oldest_with_summary(&self, session_id: &str, summary: String, count: usize) {
-        let writer = self.writer(session_id).await;
+        self.install_summary(session_id, summary, count, None).await;
+    }
+
+    pub(crate) async fn install_summary(
+        &self,
+        session_id: &str,
+        summary: String,
+        count: usize,
+        expected: Option<(&CompactionToken, &[ConversationTurn])>,
+    ) -> bool {
+        let writer = match expected {
+            Some((token, _)) => {
+                let Some(guard) = token.guard().await else { return false };
+                guard
+            }
+            None => self.session_lock(session_id).await.lock_owned().await,
+        };
         let to_persist = {
             let mut g = self.sessions.write().await;
-            let turns = match g.get_mut(session_id) {
-                Some(t) => t,
-                None => return,
-            };
+            let Some(turns) = g.get_mut(session_id) else { return false };
+            // Concurrent appends are fine unless they trimmed the prompt prefix.
+            if expected.is_some_and(|(_, old)| turns.get(..count) != Some(old)) {
+                return false;
+            }
             // Carry forward only a validated display token. A generated
             // summary is never parsed as a user preference.
             let tag = continuity::prefix(&turns[..count.min(turns.len())], "");
@@ -355,10 +398,11 @@ impl ShortTermStore {
                     content: format!("Start every answer with {tag}."),
                 });
             }
-            if writer.is_none() { return; }
+            if !self.persisted(session_id) { return true; }
             turns.clone()
         };
-        self.persist_turns(session_id, to_persist, writer).await;
+        self.persist_turns(session_id, to_persist, Some(writer)).await;
+        true
     }
 
     /// Total estimated tokens for a list of turns.
@@ -486,7 +530,8 @@ impl ShortTermStore {
         if !is_safe_session_id(session_id) {
             return false;
         }
-        let writer = self.writer(session_id).await;
+        let mut writer = self.session_lock(session_id).await.lock_owned().await;
+        *writer += 1;
         {
             let mut g = self.sessions.write().await;
             g.remove(session_id);
@@ -495,7 +540,7 @@ impl ShortTermStore {
             let mut g = self.compaction_count.write().await;
             g.remove(session_id);
         }
-        if let (Some(dir), Some(writer)) = (&self.persistence_dir, writer) {
+        if let Some(dir) = &self.persistence_dir {
             let path = dir.join(format!("{}.json", session_id));
             let _ = tokio::task::spawn_blocking(move || {
                 let _writer = writer;
@@ -522,6 +567,37 @@ mod tests {
         assert!(store.get_turns("one").await.iter().all(|t| !privacy.contains(&t.content)));
         assert!(store.get_turns("one").await[0].content.contains("cuivre"));
         assert_eq!(store.get_turns("two").await[1].content, "S83");
+    }
+
+    #[tokio::test]
+    async fn redaction_invalidates_pending_installation_and_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some(dir.path().to_owned())] {
+            let store = ShortTermStore::with_persistence(10, 0.8, path.clone());
+            let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+            store.append("one", "user", "Identifiant S83".into()).await;
+            let pending = store.compaction_token("one").await;
+            let old = store.get_turns("one").await;
+            let unrelated = store.compaction_token("two").await;
+            store.redact_context("one", &privacy).await;
+            assert!(!store.install_summary("one", "S83".into(), 1, Some((&pending, &old))).await);
+            assert!(unrelated.guard().await.is_some());
+            assert_eq!(store.get_turns("one").await[0].content, "Identifiant [masqué]");
+
+            let active = store.compaction_token("one").await;
+            let current = store.get_turns("one").await;
+            store.append("one", "user", "Suite".into()).await;
+            assert!(store.install_summary("one", "Résumé".into(), 1, Some((&active, &current))).await);
+            assert!(active.guard().await.is_some());
+            // A second omission between installation and promotion cancels promotion too.
+            store.redact_context("one", &privacy).await;
+            assert!(active.guard().await.is_none());
+            assert_eq!(store.get_turns("one").await[1].content, "Suite");
+            if path.is_some() {
+                let restored = ShortTermStore::with_persistence(10, 0.8, path);
+                assert_eq!(restored.get_turns("one").await, store.get_turns("one").await);
+            }
+        }
     }
 
     #[tokio::test]

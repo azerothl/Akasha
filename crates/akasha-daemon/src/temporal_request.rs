@@ -244,9 +244,7 @@ fn source_title(text: &str) -> Option<std::ops::Range<usize>> {
             .find(relative)
             .and_then(|c| c.get(0))
             .map(|m| m.start()),
-        rx!(r"(?i)\s+(?:d[eè]s|[àa] partir de)\s+demain\b")
-            .find(tail)
-            .map(|m| m.start()),
+        tomorrow().find(tail).map(|m| m.start()),
     ]
     .into_iter()
     .flatten()
@@ -922,6 +920,23 @@ mod tests {
             assert_eq!(topic(text), format!("les tarifs dans le document local {title}"));
             assert!(confirms(&format!("Je confirme la recherche dans le document local {title}."), text));
             assert!(!confirms(&format!("Je confirme la recherche dans le document local {title} à 9 h."), text));
+        }
+    }
+
+    #[test]
+    fn start_date_after_an_unquoted_title_is_not_part_of_the_source() {
+        for start in ["demain", "dès demain", "à partir de demain"] {
+            let text = format!(
+                "Chaque matin à 8 h, recherche les tarifs dans le document local Ponant {start}."
+            );
+            assert!(
+                matches!(
+                    parse(&text),
+                    Some(Intent::Create(When::Daily { tomorrow: true, .. }))
+                ),
+                "{text}"
+            );
+            assert_eq!(topic(&text), "les tarifs dans le document local Ponant");
         }
     }
 

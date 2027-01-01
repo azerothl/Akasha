@@ -763,6 +763,7 @@ pub(crate) async fn run_message_via_llm(
     let mut short_route = false;
     let mut inline_contract = false;
     let mut logistics_request = None;
+    let mut queue_setup = None;
     let started=match TaskStore::open(&store_path).and_then(|store| {
         task_snapshot = store.get(task_id).ok().flatten();
         if store.requires_private_context(task_id)? && !dispatch_omissions.active() {
@@ -775,6 +776,9 @@ pub(crate) async fn run_message_via_llm(
             }
             (now - task.created_at).num_milliseconds().max(0) as u64
         });
+        if task_snapshot.as_ref().is_some_and(|task| task.parent_task_id.is_none()) {
+            queue_setup = steering_queue.as_ref().map(|queue| queue.begin_setup(task_id, &session_id));
+        }
         let started = store.transition_if(task_id,&[TaskStatus::Pending,TaskStatus::Queued,TaskStatus::Running],TaskStatus::Running)?;
         if started {
             // Route events and the parent are persisted before dispatch. Read them
@@ -820,6 +824,7 @@ pub(crate) async fn run_message_via_llm(
         }
     } else {None};
     if personal.is_none() && short_route {
+        drop(queue_setup);
         let _poll = task_usage_store.as_ref().and_then(|store| store.direct_replies.begin(task_id));
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
             short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref(), inline_contract, dispatch_ms, dispatch_omissions).await;
@@ -1186,6 +1191,60 @@ pub(crate) async fn run_message_via_llm(
     let clean_message = input.prompt.as_ref();
     let is_orchestrated_task_msg = user_request.starts_with("[Task]\n");
 
+    // Publish a protected queue before routing, disk snapshots and prompt setup,
+    // so work arriving while these operations run can already be accepted.
+    let web_account_task = personal.is_none() && !code_studio_disk_task && crate::web_account_task::matches(clean_message);
+    let direct_tool = if personal.is_some() || code_studio_disk_task || web_account_task {None}else{crate::direct_tool_task::named_tool(clean_message)};
+    let durable_tool_task = web_account_task || direct_tool.is_some();
+    // Never treat Code Studio disk tasks as « session recap » — injected prefixes can contain
+    // words like « rappellent » (substring « rappel » used to trigger the recap fast path).
+    let session_recall_intent = if personal.is_some() || code_studio_disk_task || incognito {
+        None
+    } else {
+        detect_session_recall_intent(user_request)
+    };
+    tracing::debug!(
+        ?session_recall_intent,
+        "[RECALL_DEBUG] session_recall_intent"
+    );
+    let is_small_talk_fast_lane = if personal.is_some() || code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
+        false
+    } else {
+        small_talk_fast_lane(user_request).is_some()
+    };
+    let is_session_recall = session_recall_intent.is_some();
+    // A topic change is not a session change. Keep chat history available
+    // even for transport and external questions, but isolate global recall.
+    let session_chat = !incognito && personal.is_none() && !is_subagent
+        && !is_orchestrated_task_msg && !code_studio_disk_task && !durable_tool_task
+        && !is_small_talk_fast_lane && !is_session_recall
+        && matches!(assigned_agent.as_str(), "ask" | "conversation");
+    // Capture the active session once. Rebuild numeric state from the user
+    // turns before choosing snippets or compacting a long conversation.
+    let mut snapshot = match short_term.as_ref().filter(|_| !incognito) {
+        Some(st) => Some(st.get_turns(&session_id).await),
+        None => None,
+    };
+    // Enforce literal omissions before the provider, streaming, and re-use
+    // of plain chat answers. Keep unrelated workspaces and tool protocols
+    // separate from the conversational policy.
+    let mut omissions = dispatch_omissions.including(if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
+        crate::inline_reply::privacy::Privacy::from_sources(
+            crate::inline_reply::history(snapshot.as_deref().unwrap_or(&[]), user_request)
+                .into_iter().chain([user_request])
+        )
+    } else { Default::default() });
+    if crate::inline_reply::privacy::resume::require(&store_path, task_id, &omissions).is_err() {
+        abort_recovery!("private_context_unavailable");
+    }
+    // Queue admission publishes previews. Only accept messages after all
+    // exclusions from both the request and its conversation are installed.
+    if let Some(sq) = &steering_queue {
+        sq.register_with_policy(task_id, session_id.clone(), !is_subagent, &omissions).await;
+    }
+
+    drop(queue_setup);
+
     let router_task_type_early = if code_studio_disk_task && llm_router.primary_route_for_task_type("studio").is_some() {
         "studio".to_string()
     } else if preferred_task_type_override.as_deref()
@@ -1260,7 +1319,7 @@ pub(crate) async fn run_message_via_llm(
     // Skip for orchestrated task messages — their [Task]\nObjective text is not a user goal.
     if !is_subagent && !is_orchestrated_task_msg && !user_request.trim().is_empty() {
         let data_dir_goal = store_path.parent().unwrap_or_else(|| store_path.as_ref()).to_path_buf();
-        let goal_text = user_request.chars().take(240).collect::<String>();
+        let goal_text = omissions.redact(user_request).chars().take(240).collect::<String>();
         let session_id_goal = session_id.clone();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(8),
@@ -1280,9 +1339,6 @@ pub(crate) async fn run_message_via_llm(
 
     // Mode instructions are still sent to the model, but must not trigger tools or memory recall.
     let structured = interpret_message(user_request);
-    let web_account_task = personal.is_none() && !code_studio_disk_task && crate::web_account_task::matches(clean_message);
-    let direct_tool = if personal.is_some() || code_studio_disk_task || web_account_task {None}else{crate::direct_tool_task::named_tool(clean_message)};
-    let durable_tool_task = web_account_task || direct_tool.is_some();
     let orch_disk_deliverables = clean_message.contains(ORCH_DISK_DELIVERABLES_MARKER);
     let guarded_stage = if is_subagent && clean_message.contains(crate::orchestration_acceptance::WRITE_SCOPE_MARKER) {
         Some(TaskStore::open(&store_path).and_then(|store| store.get_events(task_id)).ok()
@@ -1302,23 +1358,6 @@ pub(crate) async fn run_message_via_llm(
     } else {
         classify_small_talk_message(user_request)
     };
-    // Never treat Code Studio disk tasks as « session recap » — injected prefixes can contain
-    // words like « rappellent » (substring « rappel » used to trigger the recap fast path).
-    let session_recall_intent = if personal.is_some() || code_studio_disk_task || incognito {
-        None
-    } else {
-        detect_session_recall_intent(user_request)
-    };
-    tracing::debug!(
-        ?session_recall_intent,
-        "[RECALL_DEBUG] session_recall_intent"
-    );
-    let is_small_talk_fast_lane = if personal.is_some() || code_studio_disk_task || direct_tool.is_some() || input.source.is_some() {
-        false
-    } else {
-        small_talk_fast_lane(user_request).is_some()
-    };
-    let is_session_recall = session_recall_intent.is_some();
     let mut memory_profile = if is_small_talk_fast_lane || is_session_recall {
         MemoryProfile {
             recent_turns_limit: 0,
@@ -1355,12 +1394,6 @@ pub(crate) async fn run_message_via_llm(
         memory_profile.allow_project_recall = false;
         memory_profile.allow_identity_lookup = false;
     }
-    // A topic change is not a session change. Keep chat history available
-    // even for transport and external questions, but isolate global recall.
-    let session_chat = !incognito && personal.is_none() && !is_subagent
-        && !is_orchestrated_task_msg && !code_studio_disk_task && !durable_tool_task
-        && !is_small_talk_fast_lane && !is_session_recall
-        && matches!(assigned_agent.as_str(), "ask" | "conversation");
     let remote_chat = session_chat && planned_primary.as_ref().is_some_and(|(provider,_)|
         matches!(provider.as_str(), "openrouter" | "openai" | "anthropic" | "google"));
     if remote_chat {
@@ -2013,29 +2046,6 @@ pub(crate) async fn run_message_via_llm(
                 user_prefix.push('\n');
             }
         }
-    }
-    // Capture the active session once. Rebuild numeric state from the user
-    // turns before choosing snippets or compacting a long conversation.
-    let mut snapshot = match short_term.as_ref().filter(|_| !incognito) {
-        Some(st) => Some(st.get_turns(&session_id).await),
-        None => None,
-    };
-    // Enforce literal omissions before the provider, streaming, and re-use
-    // of plain chat answers. Keep unrelated workspaces and tool protocols
-    // separate from the conversational policy.
-    let mut omissions = dispatch_omissions.including(if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
-        crate::inline_reply::privacy::Privacy::from_sources(
-            crate::inline_reply::history(snapshot.as_deref().unwrap_or(&[]), user_request)
-                .into_iter().chain([user_request])
-        )
-    } else { Default::default() });
-    if crate::inline_reply::privacy::resume::require(&store_path, task_id, &omissions).is_err() {
-        abort_recovery!("private_context_unavailable");
-    }
-    // Queue admission publishes previews. Only accept messages after all
-    // exclusions from both the request and its conversation are installed.
-    if let Some(sq) = &steering_queue {
-        sq.register_with_policy(task_id, session_id.clone(), !is_subagent, &omissions).await;
     }
     let turns_empty = snapshot.as_ref().is_none_or(Vec::is_empty);
     let derived = if session_answer && clean_message == user_request && word_exercise.is_none()

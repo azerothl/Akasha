@@ -3556,6 +3556,7 @@ pub(crate) async fn compact_short_term_if_needed(
         .unwrap_or(MAX_CONTEXT_DEFAULT);
     let trigger = (max_context_tokens as f64 * short_term.compaction_trigger_ratio) as usize;
 
+    let token = short_term.compaction_token(session_id).await;
     let turns = short_term.get_turns(session_id).await;
     let history_tokens =
         ShortTermStore::turns_tokens_calibrated(tokenizer_provider, tokenizer_model, &turns);
@@ -3565,22 +3566,6 @@ pub(crate) async fn compact_short_term_if_needed(
 
     let to_summarize = turns.len() / 2;
     let old_turns: Vec<_> = turns.into_iter().take(to_summarize).collect();
-    let archive_batch: Vec<(usize, String, String)> = old_turns
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (i, t.role.clone(), t.content.clone()))
-        .collect();
-    if !archive_batch.is_empty() {
-        let sp = tasks_db_path.to_path_buf();
-        let sid = session_id.to_string();
-        let batch = archive_batch.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(store) = akasha_store::ConversationArchiveStore::open(&sp) {
-                let _ = store.archive_turns(&sid, &batch);
-            }
-        })
-        .await;
-    }
     let blob = ShortTermStore::turns_to_context(&old_turns);
     let summary_prompt = format!(
         "Summarize in a short paragraph in English, keeping important facts and decisions:\n\n{}",
@@ -3622,9 +3607,25 @@ pub(crate) async fn compact_short_term_if_needed(
         Ok(Ok(resp)) => {
             let summary = resp.text.trim();
             if !summary.is_empty() {
-                short_term
-                    .replace_oldest_with_summary(session_id, summary.to_string(), to_summarize)
-                    .await;
+                if !short_term
+                    .install_summary(session_id, summary.to_owned(), to_summarize, Some((&token, &old_turns)))
+                    .await
+                {
+                    return;
+                }
+                // Archive only a committed prefix. Recheck after each await that
+                // can let a later omission invalidate the generated summary.
+                let Some(archive_guard) = token.guard().await else { return };
+                let sp = tasks_db_path.to_path_buf();
+                let sid = session_id.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = archive_guard;
+                    let batch: Vec<_> = old_turns.into_iter().enumerate()
+                        .map(|(i, t)| (i, t.role, t.content)).collect();
+                    if let Ok(store) = akasha_store::ConversationArchiveStore::open(&sp) {
+                        let _ = store.archive_turns(&sid, &batch);
+                    }
+                }).await;
                 short_term.increment_compaction_count(session_id).await;
                 tracing::debug!(session_id, to_summarize, "Short-term memory compacted");
                 crate::memory_hierarchical::maybe_run_hierarchical_compaction(
@@ -3640,7 +3641,9 @@ pub(crate) async fn compact_short_term_if_needed(
                     let summary = summary.to_string();
                     let session_id_attr = session_id.to_string();
                     let client = client.clone();
+                    let Some(guard) = token.guard().await else { return };
                     tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
                         if let Err(e) = client.promote(summary.clone(), "compaction".to_string(), None, None, Some(session_id_attr.clone()), Some(1), Some("session".to_string()), None, None) {
                             tracing::warn!(error = %e, "Long-term promote after compaction failed");
                         } else if let Err(e) = client.emit_event("memory_promoted".to_string(), summary, None, None, Some(session_id_attr), None, Some(1), Some("session".to_string()), Some("compaction".to_string())) {
