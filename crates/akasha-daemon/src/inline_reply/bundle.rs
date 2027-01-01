@@ -1433,6 +1433,71 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_projection_keeps_the_other_views_but_cannot_be_published() {
+        let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Graphique du CSV.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let p = Privacy::default();
+        let mut plan = serde_json::json!({
+            "csv":"nom;valeur\nAstrale;17\nNacre;23",
+            "plot":{"type":"hbar","width":320,"height":120,"label":"A","value":"B",
+                "scale":3,"size":12,"positions":[18,62]},
+            "md":"Repère principal, Nacre."
+        });
+        let whole = job.decode(plan.to_string());
+        let expected = job.complete(&whole, &p).unwrap();
+        let fix = job.decode(serde_json::json!({"md":plan["md"]}).to_string());
+        for omitted in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("  \n "),
+        ] {
+            plan["md"] = omitted;
+            let draft = job.decode(plan.to_string());
+            assert!(draft.contains("Astrale;17") && draft.contains("hbar"));
+            assert!(job.complete(&draft, &p).is_none());
+            assert!(job.reviewed(&draft, None).is_none());
+            let (retry, data) = job.writer(&req, &draft, &p);
+            assert!(retry.prompt.contains("(md)"));
+            assert!(job
+                .reviewed(&whole.replace("Nacre;23", "Nacre;17"), data.clone())
+                .is_none());
+            assert_eq!(job.reviewed(&fix, data).unwrap(), expected);
+        }
+        for invalid in [
+            serde_json::json!(true),
+            serde_json::json!([]),
+            serde_json::json!("```md"),
+        ] {
+            plan["md"] = invalid;
+            assert!(job.decode(plan.to_string()).is_empty());
+        }
+        for invalid in [
+            r#"{"md":null,"MD":"secret","csv":"a;b\nc;9"}"#,
+            r#"{"md":null,"other":"extra","csv":"a;b\nc;9"}"#,
+            r#"{"md":null,"csv":"a;b\nc;9"}"#,
+        ] {
+            assert!(job.decode(invalid.into()).is_empty());
+        }
+    }
+
+    #[test]
+    fn uncertain_reduction_scope_retains_the_normal_formula_path() {
+        let q="Quartz 2, 9. Givre 8, 3. Calcule la somme des valeurs paires de chaque série.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — en-tête « matière;somme ».\n2. Bloc svg — Graphique du CSV.";
+        let reply = super::super::Reply::prepare(&[], q);
+        let req = request(q);
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        assert!(job.rows.is_none());
+        assert!(job.first_request(&req).prompt.contains("@{expression}"));
+        let draft=job.decode(serde_json::json!({
+            "csv":"matière;somme\nQuartz;2\nGivre;8",
+            "plot":{"type":"hbar","width":360,"height":140,"label":"A","value":"B","scale":5,"positions":[18,58],"size":15}
+        }).to_string());
+        assert!(job.complete(&draft, &Privacy::default()).is_some());
+    }
+
+    #[test]
     fn typed_series_is_bound_on_both_attempts() {
         let q = JOB.replace("toml", "csv") + "\n3. Bloc svg — Graphique du CSV.";
         let reply = super::super::Reply::prepare(&[], &q);

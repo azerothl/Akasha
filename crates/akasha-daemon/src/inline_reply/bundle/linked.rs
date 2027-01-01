@@ -106,12 +106,29 @@ impl<'a> Bundle<'a> {
             return None;
         };
         let mut result = String::new();
+        let complete_plan = object.len() == self.tags.len();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut missing_prose = false;
         for (key, value) in object {
             let label = self
                 .tags
                 .iter()
                 .map(|t| self.preparation_label(t))
                 .find(|t| t.eq_ignore_ascii_case(&key))?;
+            // Only a unique, known prose slot in an otherwise complete
+            // plan can be omitted. This cannot publish a partial response:
+            // assembly requires every requested view before delivery.
+            if !seen.insert(label) {
+                return None;
+            }
+            if complete_plan
+                && !missing_prose
+                && super::consistency::prose(label)
+                && (value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()))
+            {
+                missing_prose = true;
+                continue;
+            }
             let body = if label == "plot" {
                 // Invalid plans are rejected by the renderer. Preserve the
                 // other slots for a single targeted retry.

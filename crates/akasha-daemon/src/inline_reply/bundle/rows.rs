@@ -13,6 +13,7 @@ use std::{collections::BTreeSet, sync::LazyLock};
 #[derive(Clone)]
 pub(super) struct Rows {
     fields: [String; 2],
+    delimiter: Option<u8>,
     measure: usize,
     operation: &'static str,
     entries: Vec<(String, i64)>,
@@ -26,18 +27,18 @@ fn operation(word: &str) -> Option<&'static str> {
     })
 }
 
-fn fields(spec: &str) -> Option<[String; 2]> {
+fn fields(spec: &str) -> Option<([String; 2], Option<u8>)> {
     // An explicit two-field header or two quoted keys. Do not infer the
     // absence of additional fields from the model's proposed output.
-    let keys = QUOTED
-        .find_iter(spec)
-        .flat_map(|m| {
-            m.as_str()
-                .trim_matches(['«', '»', '“', '”', '"', '\x60'])
-                .split([';', ',', '\t'])
-                .map(str::trim)
-        })
-        .collect::<Vec<_>>();
+    let mut keys: Vec<&str> = Vec::new();
+    let mut delimiter = None;
+    for m in QUOTED.find_iter(spec) {
+        let quoted = m.as_str().trim_matches(['«', '»', '“', '”', '"', '\x60']);
+        if let Some(d) = quoted.bytes().find(|d| matches!(*d, b';' | b',' | b'\t')) {
+            delimiter = Some(d);
+        }
+        keys.extend(quoted.split([';', ',', '\t']).map(str::trim));
+    }
     let [a, b] = keys.as_slice() else { return None };
     if a.eq_ignore_ascii_case(b)
         || keys.iter().any(|key| {
@@ -46,7 +47,94 @@ fn fields(spec: &str) -> Option<[String; 2]> {
     {
         return None;
     }
-    Some([a.to_string(), b.to_string()])
+    Some(([a.to_string(), b.to_string()], delimiter))
+}
+
+// An operator and a column name alone do not describe the operands.
+// Parse a complete per-record projection. Unknown modifiers and optional
+// filters are left to the ordinary writer, not guessed from a few words.
+fn full_rows(instructions: &[&str], key: &str, op: &str, width: usize) -> bool {
+    static SCOPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?ix)^(?:(?:pour\s+chaque|for\s+each)\s+([\pL_]+)\s*,\s*)?",
+            r"(?:(?:calcule|donne|rends|indique|affiche|fournis|retiens|détermine|",
+            r"compute|calculate|give|return|show)\s+)?(?:(?:la|le|the)\s+|l['’])?",
+            r"(\pL+)",
+            r"(?:\s+(?:des|of)\s+(?:the\s+)?([0-9]+|\pL+)\s+(?:raw\s+)?(\pL+)(?:\s+brut(?:e)?s)?)?",
+            r"(?:\s+(?:par|(?:de|pour)\s+chaque|per|(?:of|for)\s+each)\s+([\pL_]+))?$"
+        ))
+        .unwrap()
+    });
+    // A named count must cover the entire observed row, not a prefix.
+    let complete = |word: &str| {
+        let n = word.to_lowercase();
+        let counts = [
+            ("deux", "two"),
+            ("trois", "three"),
+            ("quatre", "four"),
+            ("cinq", "five"),
+            ("six", "six"),
+            ("sept", "seven"),
+            ("huit", "eight"),
+            ("neuf", "nine"),
+            ("dix", "ten"),
+            ("onze", "eleven"),
+            ("douze", "twelve"),
+        ];
+        n == width.to_string()
+            || counts
+                .get(width.saturating_sub(2))
+                .is_some_and(|&(fr, en)| n == fr || n == en)
+    };
+    let mut matched = false;
+    let mut description = None;
+    let mut dimensions = None;
+    for &sentence in instructions {
+        let Some(parts) = SCOPE.captures(sentence) else {
+            // At most one separate description of the matrix. Its shape
+            // and axis must independently match the requested projection.
+            if description.replace(sentence).is_some() {
+                return false;
+            }
+            continue;
+        };
+        let axis = match (parts.get(1), parts.get(5)) {
+            (Some(m), None) | (None, Some(m)) => m.as_str().to_lowercase(),
+            _ => return false,
+        };
+        if matched
+            || operation(&parts[2]) != Some(op)
+            || !(matches!(axis.as_str(), "ligne" | "row") || axis == key.to_lowercase())
+        {
+            return false;
+        }
+        if let Some(count) = parts.get(3) {
+            if !complete(count.as_str()) {
+                return false;
+            }
+            dimensions = Some((parts[4].to_lowercase(), axis));
+        }
+        matched = true;
+    }
+    if let Some(text) = description {
+        static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)^(?:[\pL'’ -]+\s+(?:contient|comporte|comprend|contains|has)\s+)?",
+                r"(\pL+|[0-9]+)\s+(\pL+)\s+(?:par|per)\s+([\pL_]+)",
+                r"(?:,?\s+(?:en|in)\s+\pL+)?$"
+            ))
+            .unwrap()
+        });
+        let Some(shape) = SHAPE.captures(text) else {
+            return false;
+        };
+        if !complete(&shape[1])
+            || dimensions != Some((shape[2].to_lowercase(), shape[3].to_lowercase()))
+        {
+            return false;
+        }
+    }
+    matched
 }
 
 impl Rows {
@@ -84,7 +172,7 @@ impl Rows {
         {
             return None;
         }
-        let fields = fields(spec)?;
+        let (fields, delimiter) = fields(spec)?;
         let (measure, op) = match [operation(&fields[0]), operation(&fields[1])] {
             [Some(op), None] => (0, op),
             [None, Some(op)] => (1, op),
@@ -106,6 +194,7 @@ impl Rows {
             return None;
         }
         let mut entries = Vec::new();
+        let mut instructions = Vec::new();
         let mut names = BTreeSet::new();
         let mut width = None;
         let prior = history.to_lowercase();
@@ -126,10 +215,10 @@ impl Rows {
             if QUALIFIED.is_match(sentence) {
                 return None;
             }
-            if !sentence.chars().any(char::is_numeric) {
+            let Some(captures) = ROW.captures(sentence) else {
+                instructions.push(sentence);
                 continue;
-            }
-            let captures = ROW.captures(sentence)?;
+            };
             let label = captures[1].to_owned();
             let key = label.to_lowercase();
             if operation(&label).is_some()
@@ -158,11 +247,12 @@ impl Rows {
             let expression = format!("{op}({})", values.join("|"));
             entries.push((label, formula::integer(&expression)?));
         }
-        if entries.len() < 2 {
+        if entries.len() < 2 || !full_rows(&instructions, &fields[1 - measure], op, width?) {
             return None;
         }
         let rows = Self {
             fields,
+            delimiter,
             measure,
             operation: op,
             entries,
@@ -188,10 +278,12 @@ impl Rows {
             .map(|(k, v)| (k.as_str(), *v))
             .collect::<std::collections::BTreeMap<_, _>>();
         if csv {
-            let Some((headers, rows)) = consistency::table(body) else {
+            let Some((delimiter, headers, rows)) = consistency::dialect(body) else {
                 return false;
             };
-            if !headers.iter().eq(self.fields.iter().map(String::as_str)) {
+            if self.delimiter.is_some_and(|d| d != delimiter)
+                || !headers.iter().eq(self.fields.iter().map(String::as_str))
+            {
                 return false;
             }
             for row in rows {
@@ -274,6 +366,54 @@ mod tests {
     }
 
     #[test]
+    fn only_a_declared_csv_separator_is_binding() {
+        for d in [';', ',', '\t'] {
+            let spec = format!("Colonnes « station{d}somme ».");
+            let data = read(RAW, &spec).unwrap();
+            for actual in [';', ',', '\t'] {
+                let body = format!("station{actual}somme\nBrume{actual}60\nAmbre{actual}26");
+                assert_eq!(data.matches(true, &body), actual == d);
+            }
+        }
+        let d = read(RAW, "Clés « station » et « somme ».").unwrap();
+        assert!(d.matches(true, "station,somme\nBrume,60\nAmbre,26"));
+    }
+
+    #[test]
+    fn a_matching_operator_and_header_are_not_proof_of_whole_rows() {
+        let series = "Quartz 2, 9. Givre 8, 3.";
+        for scope in [
+            "Calcule la somme des valeurs paires de chaque série.",
+            "Somme par colonne.",
+            "Pour chaque ligne, calcule la somme des valeurs positives.",
+            "Calcule la somme des deux plus grands nombres de chaque ligne.",
+            "Pour chaque ligne, donne la somme des trois relevés.",
+            "Calcule la somme par ligne puis double-la.",
+            "Garde les impairs. Donne la somme de chaque ligne.",
+            "Compute the sum of odd values per row.",
+        ] {
+            assert!(
+                read(&format!("{series} {scope}"), SPEC).is_none(),
+                "{scope}"
+            );
+        }
+        for scope in [
+            "Donne la somme de chaque ligne.",
+            "Pour chaque ligne, calcule la somme des 2 relevés.",
+            "Compute the sum per row.",
+        ] {
+            assert!(
+                read(&format!("{series} {scope}"), SPEC).is_some(),
+                "{scope}"
+            );
+        }
+        let raw=format!("Deux séries par station. {series} Pour chaque station, donne la somme des deux séries.");
+        assert!(read(&raw, SPEC).is_some());
+        assert!(read(&raw.replace("par station", "par groupe"), SPEC).is_none());
+        assert!(read(&raw.replace("deux séries", "trois séries"), SPEC).is_none());
+    }
+
+    #[test]
     fn operators_share_exact_arithmetic_including_non_integral_rejection() {
         for (op, header, a, b) in [
             ("minimum", "MIN", 4, 1),
@@ -289,8 +429,12 @@ mod tests {
             let data = read(&raw, &format!("« nom;{header} »")).unwrap();
             assert!(data.matches(true, &format!("nom;{header}\nNord;{a}\nEst;{b}")));
         }
-        assert!(read("Plein 7, 6. Vide 2, 4. Moyenne.", "« nom;avg »").is_none());
-        assert!(read("Nord 9223372036854775807, 1. Est 7, 8. Somme.", SPEC).is_none());
+        assert!(read("Plein 7, 6. Vide 2, 4. Moyenne par ligne.", "« nom;avg »").is_none());
+        assert!(read(
+            "Nord 9223372036854775807, 1. Est 7, 8. Somme par ligne.",
+            SPEC
+        )
+        .is_none());
     }
 
     #[test]

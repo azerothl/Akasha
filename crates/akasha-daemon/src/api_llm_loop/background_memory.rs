@@ -32,11 +32,40 @@ pub(super) fn useful(message: &str, session_recall: bool) -> bool {
 
     static FORMAT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-        r"(?i)^(?:(?:réponds|donne|return|reply|answer)\s+)?(?:juste|uniquement|seulement|just|only)",
-        r"\s+(?:(?:par|avec|with)\s+)?(?:(?:le|la|un|une|the|a)\s+)?",
-        r"(?:nombre|numéro|chiffre|résultat|réponse|valeur|number|digit|result|answer|value)$"
-    )).expect("short response format")
+            r"(?i)^(?:(?:réponds|donne|return|reply|answer)\s+)?(?:juste|uniquement|seulement|just|only)",
+            r"\s+(?:(?:par|avec|with)\s+)?(.+)$"
+        )).expect("short response format")
     });
+    static FIELD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:le|la|un|une|the|a)\s+)?",
+            r"(?:nombre|numéro|chiffre|résultat|réponse|valeur|number|digit|result|answer|value)$"
+        ))
+        .expect("response field")
+    });
+    let presentation = |question: &str, suffix: &str| {
+        let Some(parts) = FORMAT.captures(suffix) else {
+            return false;
+        };
+        let field = &parts[1];
+        if FIELD.is_match(field) {
+            return true;
+        }
+        // A verbatim field already in the question contributes no new
+        // facts. Compare whole words and keep novel or durable instructions.
+        if DURABLE.is_match(suffix) || !field.chars().all(|c| c.is_alphabetic() || c == ' ') {
+            return false;
+        }
+        let name = field.to_lowercase();
+        let words = name.split_whitespace().collect::<Vec<_>>();
+        let query = question.to_lowercase();
+        !words.is_empty()
+            && query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(words.len())
+                .any(|part| part == words)
+    };
     let text = message.trim();
     if text.is_empty() {
         return false;
@@ -44,7 +73,7 @@ pub(super) fn useful(message: &str, session_recall: bool) -> bool {
     // A follow-up instruction after the question may introduce a new fact.
     let first = text.trim_end_matches(['?', '!', '.']).trim_end();
     let first = match first.split_once('?') {
-        Some((question, suffix)) if FORMAT.is_match(suffix.trim()) => question,
+        Some((question, suffix)) if presentation(question, suffix.trim()) => question,
         _ => first,
     };
     if first.contains(['?', '!', '.', '\n', ';', ':']) || DURABLE.is_match(first) {
@@ -200,7 +229,10 @@ mod tests {
             session_facts(response, &saved),
             vec![
                 ("The user prefers green".to_owned(), "user_fact".to_owned()),
-                ("Workshop: beginner pottery".to_owned(), "project".to_owned()),
+                (
+                    "Workshop: beginner pottery".to_owned(),
+                    "project".to_owned()
+                ),
                 ("Learning photography".to_owned(), "interest".to_owned()),
                 (
                     "The document quotes AGENT_RULE: use all caps".to_owned(),
@@ -241,6 +273,27 @@ mod tests {
         assert_eq!(token_budget(Some(48)), 48);
         assert_eq!(token_budget(Some(8192)), 256);
         assert_eq!(token_budget(None), 256);
+    }
+
+    #[test]
+    fn repeating_an_output_field_is_not_a_new_memory() {
+        for q in [
+            "Quelle est la surface utile ? Réponds uniquement par la surface utile.",
+            "What is the publication date? Reply only with the publication date.",
+            "Quels sont les auteurs ? Seulement les auteurs.",
+        ] {
+            assert!(!useful(q, false), "{q}");
+        }
+        for q in [
+            "Quelle est la surface utile ? Réponds uniquement par la surface nette.",
+            "Quelle est la surface utile ? Réponds uniquement par la surface utile. Je préfère les hectares.",
+            "Quels sont les photographes ? Seulement les photographes désormais.",
+            "Quelle est la dimension ? Donne seulement la dim.",
+            "Qui est mon contact ? Donne seulement mon contact. Correction, c’est Alix.",
+            "What is the publication date? Reply only with the publication date, 2022.",
+        ] {
+            assert!(useful(q,false),"{q}");
+        }
     }
 
     #[tokio::test]

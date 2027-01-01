@@ -172,29 +172,57 @@ fn verified_integer(question: &str, check: &str, field: &str) -> Option<String> 
     {
         return None;
     }
-    let plain = super::QUOTED.replace_all(question, " ").to_lowercase();
-    if !plain
-        .split(|c: char| !c.is_alphabetic())
-        .any(|w| matches!(w, "entier" | "nombre" | "chiffres"))
-        || !crate::answer_format::allow_concise(question)
-    {
+    // An override needs an explicit scalar contract. A number in a
+    // compound format or an example does not authorize replacing it.
+    if !crate::answer_format::single_integer(question) {
         return None;
     }
-    // Require canonical whole operands actually present in the input.
-    // Avoid reinterpreting digit strings with padding as quantities.
-    let values = plain
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | ',' | ':'))
-        .map(|w| w.trim_matches(['.', ',', ':']))
-        .collect::<std::collections::BTreeSet<_>>();
+    let plain = super::QUOTED.replace_all(question, " ");
+    // Require canonical whole quantities and keep multiplicity. Splitting
+    // on every non-alphanumeric character loses the sign of a negative
+    // number and treats the parts of a range or ID as independent data.
+    static DIGITS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[0-9]+").unwrap());
+    let mut values = std::collections::BTreeMap::new();
+    for span in DIGITS.find_iter(&plain) {
+        let before = &plain[..span.start()];
+        let after = &plain[span.end()..];
+        let left = before.chars().next_back();
+        let right = after.chars().next();
+        let isolated = left.is_none_or(|c| c.is_whitespace() || c == '(')
+            && right.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, ')' | '.' | ',' | ';' | '!' | '?')
+            })
+            && !before.trim_end().ends_with(['-', '−', '+', '–', '/'])
+            && !after
+                .trim_start()
+                .starts_with(['%', '‰', '/', '–', '-', '−'])
+            && !(matches!(right, Some('.' | ',')) && after[1..].starts_with(char::is_numeric))
+            && !before.trim_end().ends_with(char::is_numeric)
+            && !after.trim_start().starts_with(char::is_numeric);
+        if isolated {
+            *values.entry(span.as_str()).or_insert(0usize) += 1;
+        }
+    }
     let mut operands = 0;
-    for token in expr
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|t| !t.is_empty())
-    {
-        if token.parse::<i64>().ok()?.to_string() != token || !values.contains(token) {
+    for span in DIGITS.find_iter(expr) {
+        let token = span.as_str();
+        let count = values.get_mut(token)?;
+        if *count == 0 || token.parse::<i64>().ok()?.to_string() != token {
             return None;
         }
+        *count -= 1;
         operands += 1;
+    }
+    // Only the ordinary binary arithmetic grammar is supported here.
+    // In particular a unary minus would introduce a sign we did not verify.
+    let mut unary = true;
+    for ch in expr.chars().filter(|c| !c.is_whitespace()) {
+        unary = match ch {
+            '0'..='9' | ')' => false,
+            '(' => true,
+            '+' | '-' | '−' | '*' | '×' | '/' if !unary => true,
+            _ => return None,
+        };
     }
     if operands < 2 {
         return None;
@@ -373,6 +401,40 @@ mod tests {
         assert_eq!(
             public_field(q, "8*12=092\nRÉSULTAT : 092").as_deref(),
             Some("092")
+        );
+    }
+
+    #[test]
+    fn arithmetic_overrides_require_an_attested_scalar_and_distinct_occurrences() {
+        let calc = "17+6=22\nRÉSULTAT : 22";
+        let ordinary = "J’ajoute 6 au relevé de 17. Un seul entier.";
+        assert_eq!(public_field(ordinary, calc).as_deref(), Some("23"));
+        for source in [
+            "-17", "− 17", "17-23", "17/23", "x:17", "17.2", "17,5", "17 %", "17 000", "D-17",
+            "« 17 »",
+        ] {
+            let question = ordinary.replace("17", source);
+            assert_eq!(
+                public_field(&question, calc).as_deref(),
+                Some("22"),
+                "{question}"
+            );
+        }
+        let pair = "17 + 17 = 22\nRÉSULTAT : 22";
+        assert_eq!(public_field(ordinary, pair).as_deref(), Some("22"));
+        assert_eq!(
+            public_field(&ordinary.replace("6", "17"), pair).as_deref(),
+            Some("34")
+        );
+        for expr in ["-17+6", "17+(-6)", "max(17,6)+6"] {
+            assert_eq!(
+                public_field(ordinary, &format!("{expr}=22\nRÉSULTAT : 22")).as_deref(),
+                Some("22")
+            );
+        }
+        assert_eq!(
+            public_field("Copie le nombre 22 entre 17 et 6.", calc).as_deref(),
+            Some("22")
         );
     }
 
