@@ -20,8 +20,11 @@ pub(in crate::inline_reply) struct Sources {
 struct Fact {
     turn: usize,
     subject: Option<String>,
+    // Only the scalar path needs original case. Never emitted.
+    spelling: Option<String>,
     value: i64,
     unit: String,
+    pending_unit: Option<String>,
     live: bool,
 }
 
@@ -86,6 +89,20 @@ static UNIT: LazyLock<Regex> = LazyLock::new(|| {
 });
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-?\b[0-9]+\b").unwrap());
 
+// An integer followed by prose can still have a unit. Track only the
+// complete adjacent token, never a prefix (e.g. m inside m/s). Accept
+// it only if two distinct current records independently attest the
+// same notation. This does not invent a subject, enroll the fact in
+// a named group or authorize an automatic scalar reduction.
+fn adjacent_unit(rest: &str) -> Option<String> {
+    let candidate = rest.split_whitespace().next()?;
+    if candidate.len() > 64 || candidate.contains(['.', ',', ':', ';']) {
+        return None;
+    }
+    let unit = UNIT.captures(candidate)?.get(1)?.as_str();
+    (candidate == unit).then(|| unit.to_owned())
+}
+
 impl Sources {
     pub(in crate::inline_reply) fn read(source: &str, history: &str) -> Self {
         Self::read_for(source, history, "")
@@ -116,6 +133,21 @@ impl Sources {
             last = turn;
         }
         register.append(0, source, for_scalar)?;
+        if for_scalar && register.facts.iter().any(|f| f.pending_unit.is_some()) {
+            let mut observed = BTreeMap::<String, usize>::new();
+            for fact in &register.facts {
+                if fact.live && fact.subject.is_some() && !fact.unit.is_empty() {
+                    *observed.entry(fact.unit.clone()).or_default() += 1;
+                }
+            }
+            for fact in &mut register.facts {
+                if let Some(unit) = fact.pending_unit.take() {
+                    if observed.get(&unit).is_some_and(|count| *count >= 2) {
+                        fact.unit = unit;
+                    }
+                }
+            }
+        }
         let folded = for_scalar.then(|| question.to_lowercase());
         // A series consists of distinct explicitly named records with a
         // common unit. The question can narrow it without adding operands.
@@ -136,6 +168,9 @@ impl Sources {
                     requested |= 1u64 << i;
                 }
             }
+        }
+        if let Some(folded) = &folded {
+            requested = register.include_parallel_names(requested, folded)?;
         }
         register.requested = requested;
         for group in series.into_values().filter(|g| g.count_ones() > 1) {
@@ -203,8 +238,10 @@ impl Sources {
                         self.push(Fact {
                             turn,
                             subject: Some(subject),
+                            spelling: for_scalar.then(|| row[2].trim().to_owned()),
                             value,
                             unit: unit.into(),
+                            pending_unit: None,
                             live,
                         })?;
                     }
@@ -249,6 +286,12 @@ impl Sources {
                             self.push(Fact {
                                 turn,
                                 subject: None,
+                                spelling: None,
+                                pending_unit: if for_scalar && unit.is_empty() {
+                                    adjacent_unit(right)
+                                } else {
+                                    None
+                                },
                                 value,
                                 unit,
                                 live: true,
@@ -425,6 +468,37 @@ impl Sources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prose_units_need_independent_evidence_and_never_grant_a_subject() {
+        for (text, formula) in [
+            (
+                "Orme : 14 mm. Buis : 24 mm. Il faut 9 mm pour la marge.",
+                "@{f1+f2+f3}",
+            ),
+            (
+                "Il faut 9 mm pour la marge. Orme : 14 mm. Buis : 24 mm.",
+                "@{f1+f2+f3}",
+            ),
+        ] {
+            let d = Sources::for_calculation(text, "", "Quelle longueur ?").unwrap();
+            assert_eq!(d.render(formula).as_deref(), Some("47"));
+            assert!(d.reduce("SUM").is_none());
+            assert!(Sources::read(text, "").render(formula).is_none());
+        }
+        for other in ["mm/s", "m", "MM", "mm-long", "objets", "mm2"] {
+            let text = format!("Orme : 14 mm. Buis : 24 mm. Il faut 9 {other} pour la marge.");
+            let d = Sources::for_calculation(&text, "", "Quelle longueur ?").unwrap();
+            assert!(d.render("@{f1+f2+f3}").is_none(), "{other}");
+        }
+        let d = Sources::for_calculation(
+            "Orme : 14 mm. Il faut 9 mm pour la marge.",
+            "",
+            "Quelle longueur ?",
+        )
+        .unwrap();
+        assert!(d.render("@{f1+f2}").is_none());
+    }
 
     #[test]
     fn equal_values_without_ids_require_distinct_subjects() {

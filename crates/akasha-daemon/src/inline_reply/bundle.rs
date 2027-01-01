@@ -1906,6 +1906,74 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_tables_check_every_label_on_initial_and_repaired_views() {
+        let q = "Aube matin 11 kg. Aube soir 24 kg.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — Nom, période et masse.\n2. Bloc json — Reprends exactement les mêmes lignes du CSV.";
+        let reply = super::super::Reply::prepare(&[], q);
+        let req = request(q);
+        let policy = Privacy::default();
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        let csv = "```csv\nnom;période;masse\nAube;matin;11 kg\nAube;soir;24 kg\n```";
+        let view = |a, b| {
+            format!("```json\n[{{\"période\":\"soir\",\"masse\":\"{a} kg\",\"nom\":\"Aube\"}},{{\"nom\":\"Aube\",\"période\":\"matin\",\"masse\":\"{b} kg\"}}]\n```")
+        };
+        let good = view("24,0", "11.00");
+        let swapped = view("11", "24");
+        let draft = format!("{csv}\n{swapped}");
+        assert!(job.complete(&format!("{csv}\n{good}"), &policy).is_some());
+        assert!(job.complete(&draft, &policy).is_none());
+        assert!(job.reviewed(&draft, None).is_none());
+        let (_, data) = job.writer(&req, &draft, &policy);
+        assert!(job.reviewed(&swapped, data.clone()).is_none());
+        assert!(job.reviewed(&good, data).unwrap().contains(csv));
+    }
+
+    #[test]
+    fn mirrored_tables_compare_named_measures_and_complete_keys_in_any_order() {
+        let data = r#"[{"a":"X","b":"Y","m":3,"n":9},{"a":"X","b":"Z","m":7,"n":4}]"#;
+        let check = |csv| {
+            consistency::needs_review(
+                &[("csv", csv), ("JSON", data)],
+                &["Use the same records as the JSON.", ""],
+            )
+        };
+        assert!(!check("b;a;n;m\nZ;X;4;7\nY;X;9;3"));
+        assert!(check("b;a;n;m\nZ;X;9;7\nY;X;4;3"));
+        assert!(check("b;a;n;m\nZ;X;7;4\nY;X;9;3"));
+        assert!(!check("b;a;n;m\nZ;X;9;7\nY;X;4;3\nY;X;4;3"));
+        assert!(!check("b;a;n;m\nZ;X;9;7\nY;X;4;3 kg"));
+        assert!(!check("b;a;n;k\nZ;X;9;7\nY;X;4;3"));
+        assert!(!check("b;a;n;m\nZ;X;9;7\nW;X;4;3"));
+        assert!(!check("b;a;n;m\nZ;X;9;7"));
+        assert!(!check("b;a;n;m;m\nZ;X;9;7;7\nY;X;4;3;3"));
+    }
+
+    #[test]
+    fn matching_columns_alone_do_not_make_independent_tables_identical() {
+        let data = r#"[{"a":"X","b":"Y","m":3}]"#;
+        let parts = [("csv", "a;b;m\nX;Y;8"), ("json", data)];
+        let check = |spec| consistency::needs_review(&parts, &["Série passée.", spec]);
+        assert!(!check("Série à venir."));
+        assert!(!check("Compare le résultat au CSV."));
+        assert!(!check("Ne reprends pas les mêmes lignes du CSV."));
+        assert!(!check("Projette les ventes pour les mêmes lignes du CSV."));
+        assert!(!check("Double the values for the same records as the CSV."));
+        assert!(!check("Reprends les mêmes lignes du CSV sauf la dernière."));
+        assert!(!check("Titre « mêmes lignes du CSV »."));
+        assert!(check("Reprends les mêmes données que le CSV."));
+        assert!(!consistency::needs_review(
+            &[
+                ("csv", "a;b;m\nX;Y;8\nA;B;9"),
+                ("csv", "a;b;m\nX;Y;8\nA;B;9"),
+                (
+                    "json",
+                    r#"[{"a":"X","b":"Y","m":3},{"a":"A","b":"B","m":2}]"#
+                )
+            ],
+            &["", "", "Mêmes lignes du CSV."],
+        ));
+    }
+
+    #[test]
     fn comparative_checks_respect_record_identity_and_skip_ambiguous_values() {
         let data = r#"[{"lot":"Kiwi","stock":7,"ventes":8},{"lot":"Pomme","stock":2,"ventes":4}]"#;
         let check = |csv| consistency::needs_review(&[("json", data), ("CSV", csv)], &["", ""]);

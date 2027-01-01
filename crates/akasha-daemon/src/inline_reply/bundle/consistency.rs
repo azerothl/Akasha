@@ -154,10 +154,91 @@ fn quantity(s: &str) -> Option<Quantity> {
     })
 }
 
+// A row can have multiple independent text dimensions. Never concatenate
+// them or choose only the first one. Units belong to the measurement key.
+type Identity = BTreeMap<String, String>;
+type Measures = BTreeMap<(String, String), String>;
+
+#[derive(Default)]
+struct Records {
+    rows: BTreeMap<Identity, Measures>,
+    ambiguous: bool,
+}
+
+impl Records {
+    fn insert(&mut self, labels: &[(&str, &str)], numbers: &[(&str, Quantity)]) {
+        let mut fields = std::collections::BTreeSet::new();
+        if labels
+            .iter()
+            .map(|(k, _)| k)
+            .chain(numbers.iter().map(|(k, _)| k))
+            .any(|k| k.trim().is_empty() || !fields.insert(k.trim().to_lowercase()))
+            || labels.iter().any(|(_, v)| v.trim().is_empty())
+        {
+            self.ambiguous = true;
+            return;
+        }
+        let id = labels
+            .iter()
+            .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+            .collect();
+        let data = numbers
+            .iter()
+            .map(|(k, q)| ((k.trim().to_owned(), q.unit.clone()), q.magnitude.clone()))
+            .collect();
+        if self.rows.insert(id, data).is_some() {
+            self.ambiguous = true;
+        }
+    }
+
+    fn disagrees(&self, other: &Self) -> bool {
+        // Only compare two complete bijections. A different schema, period,
+        // set of rows or scale could denote a legitimate independent table.
+        if self.ambiguous || other.ambiguous || self.rows.len() != other.rows.len() {
+            return false;
+        }
+        let mut changed = false;
+        for (id, values) in &self.rows {
+            let Some(other_values) = other.rows.get(id) else {
+                return false;
+            };
+            if !values.keys().eq(other_values.keys()) {
+                return false;
+            }
+            changed |= values != other_values;
+        }
+        changed
+    }
+}
+
+// A reference to a format alone does not establish that the outputs
+// describe the same series. Only an explicit identity constraint does.
+fn mirrors(spec: &str, source: &str) -> bool {
+    // Match the entire part. A qualification before or after a reference
+    // can change the interpretation (e.g. projections for the same rows).
+    static SAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?ix)^\s*(?:(?:\d+[.)]\s+)?(?:bloc|block)\s+(?:csv|json)\s*[-–—:]?\s*)?",
+            r"(?:(?:(?:reprends|reprendre|recopie|recopier|utilise|utiliser)\s+)?",
+            r"(?:exactement\s+)?(?:les\s+)?mêmes\s+(?:lignes|données|valeurs|enregistrements)\s+",
+            r"(?:du|que\s+(?:dans\s+)?le)\s+(?:bloc\s+)?",
+            r"|(?:(?:use|copy|repeat)\s+)?(?:exactly\s+)?(?:the\s+)?same\s+",
+            r"(?:rows|records|data|values)\s+(?:as|from)\s+(?:the\s+)?)",
+            r"(csv|json)\s*[.!]?\s*$"
+        ))
+        .unwrap()
+    });
+    SAME.captures(spec)
+        .is_some_and(|c| c[1].eq_ignore_ascii_case(source))
+}
+
 // A key repeated with different values in one view is ambiguous. Do not
 // pick a row, assume column order, or pair bare numbers by their positions.
 #[derive(Default)]
-struct Claims(BTreeMap<(String, String), Option<String>>);
+struct Claims {
+    scalar: BTreeMap<(String, String), Option<String>>,
+    records: Option<Records>,
+}
 impl Claims {
     fn add(&mut self, label: &str, quantity: &Quantity) {
         let value = quantity.magnitude.as_str();
@@ -165,7 +246,7 @@ impl Claims {
         if label.len() > 96 || !label.chars().any(char::is_alphabetic) {
             return;
         }
-        self.0
+        self.scalar
             .entry((label.to_lowercase(), quantity.unit.clone()))
             .and_modify(|previous| {
                 if previous.as_deref() != Some(value) {
@@ -175,7 +256,13 @@ impl Claims {
             .or_insert_with(|| Some(value.to_owned()));
     }
 
-    fn row(&mut self, label: &str, numbers: &[(&str, Quantity)]) {
+    fn row(&mut self, labels: &[(&str, &str)], numbers: &[(&str, Quantity)], size: usize) {
+        if labels.len() < 2 || numbers.is_empty() || labels.len() + numbers.len() != size {
+            self.records = None;
+        } else if let Some(records) = self.records.as_mut() {
+            records.insert(labels, numbers);
+        }
+        let [(_, label)] = labels else { return };
         // With several measures the field name is essential.
         for (field, n) in numbers {
             if numbers.len() == 1 {
@@ -210,15 +297,13 @@ impl Claims {
                                 self.add(field, &n);
                                 numbers.push((field.as_str(), n));
                             } else {
-                                labels.push(s);
+                                labels.push((field.as_str(), s.as_str()));
                             }
                         }
                         _ => self.json(item),
                     }
                 }
-                if let [label] = labels.as_slice() {
-                    self.row(label, &numbers);
-                }
+                self.row(&labels, &numbers, map.len());
             }
             _ => {}
         }
@@ -236,12 +321,10 @@ impl Claims {
                     self.add(field, &n);
                     numbers.push((field, n));
                 } else if !cell.trim().is_empty() {
-                    labels.push(cell);
+                    labels.push((field, cell));
                 }
             }
-            if let [label] = labels.as_slice() {
-                self.row(label, &numbers);
-            }
+            self.row(&labels, &numbers, keys.len());
         }
     }
 
@@ -308,35 +391,68 @@ pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
         .iter()
         .zip(specs)
         .any(|(&(tag, body), &spec)| too_long(tag, spec, body))
-        || conflicts(parts)
+        || conflicting_views(parts, specs)
 }
 
-// Incompatible numeric claims remain invalid after the last generation.
+#[cfg(test)]
 pub(super) fn conflicts(parts: &[(&str, &str)]) -> bool {
-    let mut seen = BTreeMap::new();
-    for &(tag, body) in parts {
+    conflicting_views(parts, &[])
+}
+
+// Compare each pair independently so a contextual field such as a column
+// total cannot accidentally be treated as a claim for a different record.
+// A bundle has at most twelve views.
+fn conflicting_views(parts: &[(&str, &str)], specs: &[&str]) -> bool {
+    let unique = |tag: &str| {
+        parts
+            .iter()
+            .filter(|(t, _)| t.eq_ignore_ascii_case(tag))
+            .count()
+            == 1
+    };
+    let pair = unique("csv") && unique("json");
+    let mut seen: Vec<(&str, &str, Claims)> = Vec::new();
+    for (index, &(tag, body)) in parts.iter().enumerate() {
+        let spec = specs.get(index).copied().unwrap_or_default();
         let mut claims = Claims::default();
         if tag.eq_ignore_ascii_case("json") {
             if let Ok(data) = crate::orchestration_acceptance::parse_strict_json(body.as_bytes()) {
+                if pair
+                    && data
+                        .as_array()
+                        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(Value::is_object))
+                {
+                    claims.records = Some(Records::default());
+                }
                 claims.json(&data);
             }
         } else if tag.eq_ignore_ascii_case("csv") {
+            if pair {
+                claims.records = Some(Records::default());
+            }
             claims.csv(body);
         } else if tag.eq_ignore_ascii_case("svg") {
             claims.svg(body);
         } else if prose(tag) {
             claims.caption(body);
         }
-        for (key, value) in claims.0 {
-            let Some(value) = value else { continue };
-            if let Some(previous) = seen.get(&key) {
-                if previous != &value {
+        for (other_tag, other_spec, previous) in &seen {
+            if let (Some(a), Some(b)) = (&claims.records, &previous.records) {
+                if (mirrors(spec, other_tag) || mirrors(other_spec, tag)) && a.disagrees(b) {
                     return true;
                 }
-            } else {
-                seen.insert(key, value);
+                // Bare column names do not identify a multi-label record.
+                continue;
+            }
+            for (key, value) in &claims.scalar {
+                if let (Some(value), Some(Some(other))) = (value, previous.scalar.get(key)) {
+                    if value != other {
+                        return true;
+                    }
+                }
             }
         }
+        seen.push((tag, spec, claims));
     }
     false
 }

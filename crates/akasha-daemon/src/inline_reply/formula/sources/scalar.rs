@@ -190,6 +190,90 @@ impl Sources {
             })
     }
 
+    /// A declaration can start with introductory text before a name.
+    /// Two independently selected peers must attest the same predicate
+    /// and unit. Never let a recovered occurrence license another one.
+    pub(super) fn include_parallel_names(&self, requested: u64, question: &str) -> Option<u64> {
+        let mut complete = requested;
+        for (i, fact) in self.facts.iter().enumerate() {
+            if !fact.live || requested & (1u64 << i) != 0 {
+                continue;
+            }
+            let Some(label) = fact.spelling.as_deref() else {
+                continue;
+            };
+            let subject = fact.subject.as_ref()?;
+            let Some((head, _)) = subject.split_once(' ') else {
+                continue;
+            };
+
+            // Preserve a cue before lowercasing erases the difference
+            // between a proper name and surrounding grammatical text.
+            let capitals = || {
+                label
+                    .split_whitespace()
+                    .filter(|w| w.starts_with(char::is_uppercase))
+            };
+            let Some(name) = capitals().find(|word| {
+                let key = word.to_lowercase();
+                word.chars().count() > 2 && mentions(subject, &key) && mentions(question, &key)
+            }) else {
+                continue;
+            };
+            let key = name.to_lowercase();
+            // The direct matcher already handles full labels embedded in
+            // longer ones. An explicitly selected label remains authoritative.
+            if head == key {
+                if self.facts.iter().enumerate().any(|(j, peer)| {
+                    requested & (1u64 << j) != 0
+                        && peer.subject.as_ref().is_some_and(|s| {
+                            let s = s.to_lowercase();
+                            mentions(&s, &key) && mentions(question, &s)
+                        })
+                }) {
+                    continue;
+                }
+                // A shared head without a complete disambiguating label
+                // cannot identify which record is missing.
+                return None;
+            }
+
+            // No single-token guess for a compound or competing name.
+            // Check across units, because an omitted quantity can change
+            // whether a homogeneous reduction is legal in the first place.
+            if capitals().count() != 1
+                || fact.unit.is_empty()
+                || self.facts.iter().enumerate().any(|(j, peer)| {
+                    j != i
+                        && peer.live
+                        && peer
+                            .subject
+                            .as_ref()
+                            .is_some_and(|s| mentions(&s.to_lowercase(), &key))
+                })
+            {
+                return None;
+            }
+            let (_, predicate) = subject.split_once(&format!(" {key} "))?;
+            let witnesses = self.facts.iter().enumerate().filter(|(j, peer)| {
+                requested & (1u64 << *j) != 0
+                    && peer.unit == fact.unit
+                    && peer
+                        .subject
+                        .as_ref()
+                        .and_then(|s| s.split_once(' '))
+                        .is_some_and(|(anchor, rest)| {
+                            rest == predicate && mentions(question, anchor)
+                        })
+            });
+            if witnesses.take(2).count() < 2 {
+                return None;
+            }
+            complete |= 1u64 << i;
+        }
+        Some(complete)
+    }
+
     fn selected(&self) -> impl Iterator<Item = (usize, &Fact)> {
         self.facts
             .iter()
@@ -311,5 +395,60 @@ mod tests {
         assert!(Sources::for_calculation(incomplete, "", "Total ?").is_none());
         let valid = Sources::for_calculation("Grès : 3 kg, Marne : 5 kg.", "", "Total ?").unwrap();
         assert_eq!(valid.reduce("sum"), Some(8));
+    }
+
+    #[test]
+    fn parallel_measurements_preserve_distinct_samples_and_exclude_unasked_peers() {
+        let data =
+            "Jaspe pèse 14 g. Ivoire pèse 7 g. Quartz pèse 26 g, alors que Cuivre pèse 14 g.";
+        let total =
+            Sources::for_calculation(data, "", "Masse de Jaspe, Ivoire et Cuivre ?").unwrap();
+        assert_eq!(total.source_count(), 3);
+        assert_eq!(total.scalar_operands(), "[14,7,14] g");
+        assert_eq!(total.reduce("sum"), Some(35));
+        assert_eq!(total.render("@{f1+f2+f4}").as_deref(), Some("35"));
+        assert!(total.render("@{f1+f2}").is_none());
+        assert!(total.render("@{f1+f2+f3}").is_none());
+        let pair = Sources::for_calculation(data, "", "Masse de Jaspe et Ivoire ?").unwrap();
+        assert_eq!(pair.reduce("sum"), Some(21));
+    }
+
+    #[test]
+    fn a_partial_name_never_authorizes_a_partial_result() {
+        let first = "Orion mesure 32 m. Vega mesure 11 m. ";
+        let ask = "Longueur de Vega, Orion et Sirius ?";
+        for extra in [
+            "en revanche Sirius mesure 30 km.",
+            "en revanche Sirius couvre 30 m.",
+            "en revanche Sirius Vert mesure 30 m.",
+            "en revanche Sirius mesure 30 m. Ici Sirius mesure 4 m.",
+            "Sirius brun mesure 30 m. Sirius noir mesure 8 m.",
+            "en revanche Sirius mesure 30 m. en aval Sirius mesure 12 km.",
+        ] {
+            assert!(
+                Sources::for_calculation(&format!("{first}{extra}"), "", ask).is_none(),
+                "{extra}"
+            );
+        }
+        // One earlier recovered name cannot stand in for a second anchor.
+        let uncertain =
+            "Orion mesure 32 m. plus loin Vega mesure 11 m. en aval Sirius mesure 30 m.";
+        assert!(Sources::for_calculation(uncertain, "", ask).is_none());
+    }
+
+    #[test]
+    fn an_inferred_name_is_not_a_revision_key() {
+        let history = concat!(
+            "Sources\n",
+            "[1,\"Alizé fournit 3 L. Zéphyr fournit 5 L.\"]\n",
+            "[2,\"plus loin Borée fournit 11 L.\"]\n",
+            "[31,\"Correction. plus loin Borée fournit 23 L.\"]\n"
+        );
+        let q = "Total pour Alizé, Zéphyr et Borée ?";
+        let current = Sources::for_calculation("", history, q).unwrap();
+        assert_eq!(current.reduce("sum"), Some(31));
+        assert!(current.render("@{f1+f2+f3}").is_none());
+        assert_eq!(current.render("@{f1+f2+f4}").as_deref(), Some("31"));
+        assert!(Sources::for_calculation("Correction. Borée fournit 45 L.", history, q).is_none());
     }
 }
