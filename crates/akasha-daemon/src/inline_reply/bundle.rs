@@ -303,7 +303,7 @@ impl<'a> Bundle<'a> {
                 // ordinals. Keep its first draft compact. Reference tables
                 // remain available for linked views and source repairs.
                 if tags[0].eq_ignore_ascii_case("json") {
-                    probe.prompt.push_str(" Dans le premier bloc, utilise les données brutes sans renvoi à une autre clé. Conserve les identifiants tels quels.");
+                    probe.prompt.push_str(" Aucune référence dans le premier bloc. Pour le reste écris les valeurs finales.");
                 } else {
                     probe.prompt.push_str(" Dans le premier bloc, utilise les données brutes sans renvoi à une cellule. Conserve les identifiants tels quels.");
                     if self.inputs.measured() {
@@ -540,9 +540,16 @@ impl<'a> Bundle<'a> {
                 write!(prompt,"\nRéécris le bloc {tag} plus brièvement, en conservant uniquement les faits demandés.").unwrap();
             }
             if consistency::one_sentence(tag, spec) {
-                write!(prompt, "\nBloc {tag} : une seule phrase.").unwrap();
+                write!(prompt, "\nBloc {tag} : une seule phrase courte avec toutes les informations demandées.").unwrap();
             }
             if let Some(cap) = consistency::word_cap(tag, spec) {
+                // A canonical bound already in this block need not be
+                // restated on an initial pass. Always restate for repair.
+                // The exact same check applies to every rendered draft.
+                if !repair && spec.contains(&format!("{cap} mots maximum")) && prompt.contains(spec)
+                {
+                    continue;
+                }
                 write!(
                     prompt,
                     "\nBloc {tag} : {cap} mots maximum, vérifie la longueur."
@@ -932,6 +939,141 @@ mod tests {
     }
 
     #[test]
+    fn only_a_single_json_fence_can_wrap_a_correction_list() {
+        let q = "Pince : 14 cm. Cale : 9 cm.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — nom et somme des longueurs.\n2. Bloc svg — Graphique du CSV.";
+        let reply = super::super::Reply::prepare(&[], q);
+        let req = request(q);
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        let p = Privacy::from_sources(["Code privé SEAL86 à ne reproduire nulle part."]);
+        let draft="```csv\nnom;somme\nEnsemble;25\n```\n```plot\n400 120 hbar A B scale=5 start=8 step=36 size=20\n```";
+        let (_, data) = job.writer(&req, draft, &p);
+        assert_eq!(
+            data.as_ref().unwrap().repair_reason(),
+            Some("missing_expression")
+        );
+        let attempt = |s: &str| job.reviewed(&job.decode(s.to_owned()), data.clone());
+        let raw = r#"["f1+f2"]"#;
+        let fenced = format!("```json\n{raw}\n```");
+        let body = attempt(raw).unwrap();
+        assert_eq!(attempt(&fenced).unwrap(), body);
+        let rendered = finish(q, &body).unwrap();
+        assert!(rendered.contains("Ensemble;23") && rendered.contains(">Ensemble 23</text>"));
+        for bad in [
+            format!("{fenced}\n```md\nCommentaire\n```"),
+            format!("Avant\n{fenced}"),
+            format!("{fenced}\nAprès"),
+            fenced.replace("json", "txt"),
+            fenced.replace("f1+f2", "SEAL86"),
+            fenced.replace("f1+f2", "f1+f9"),
+            fenced.replace(raw, r#"["f1","f2"]"#),
+            fenced.replace(raw, "[23]"),
+        ] {
+            assert!(attempt(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rank_repairs_keep_csv_and_json_labels_and_measurements_bound() {
+        let q = "Rose : 12 cm. Gris : 17 cm.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — Nom, rang et distance.\n2. Bloc svg — Graphique du CSV.";
+        let req = request(q);
+        let reply = super::super::Reply::prepare(&[], q);
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        let draft="```csv\nnom;rang;distance\nRose;1;12\nGris;1;17\n```\n```plot\n400 120 hbar A C scale=5 start=8 step=36 size=20\n```";
+        let (check, data) = job.writer(&req, draft, &Privacy::default());
+        assert_eq!(data.as_ref().unwrap().repair_reason(), Some("invalid_rank"));
+        assert!(check.prompt.contains("entier JSON"));
+        let repaired = job.reviewed("[2]", data.clone()).unwrap();
+        let valid = "```csv\nnom;rang;distance\nRose;1;12\nGris;2;17\n```";
+        assert_eq!(job.reviewed(valid, data.clone()).unwrap(), repaired);
+        let rendered = finish(q, &repaired).unwrap();
+        assert!(rendered.contains(">Rose 12</text>") && rendered.contains(">Gris 17</text>"));
+        for bad in [
+            "[1]",
+            "[3]",
+            "[null]",
+            "[2.0]",
+            r#"["2"]"#,
+            r#"["@{f1}"]"#,
+            "```csv\nnom;rang;distance\nRose;1;17\nGris;2;12\n```",
+            "```csv\nnom;rang;distance\nRose;1;12\nGris;02;17\n```",
+            "```csv\nnom;rang;distance\nRose;1;12\nGris;;17\n```",
+        ] {
+            assert!(job.reviewed(bad, data.clone()).is_none(), "{bad}");
+        }
+
+        let q = q.replace("csv", "json").replace("CSV", "JSON");
+        let req = request(&q);
+        let reply = super::super::Reply::prepare(&[], &q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let draft=job.decode(serde_json::json!({
+            "json":[{"nom":"Rose","rang":1,"distance":12},{"nom":"Gris","rang":1,"distance":17}],
+            "plot":{"type":"hbar","width":400,"height":120,"label":"nom","value":"distance","scale":5,"positions":[8,44],"size":20}
+        }).to_string());
+        let (_, data) = job.writer(&req, &draft, &Privacy::default());
+        assert_eq!(data.as_ref().unwrap().repair_reason(), Some("invalid_rank"));
+        let repaired = job.reviewed("```json\n[2]\n```", data.clone()).unwrap();
+        assert!(repaired.contains(r#""rang":2"#));
+        let changed = job.decode(
+            serde_json::json!({
+                "json":[{"nom":"Rose","rang":1,"distance":17},{"nom":"Gris","rang":2,"distance":12}]
+            })
+            .to_string(),
+        );
+        assert!(job.reviewed(&changed, data).is_none());
+    }
+
+    #[test]
+    fn a_mixed_patch_keeps_literals_out_of_formula_slots_and_rechecks_constraints() {
+        let q="Pince : 19 cm. Cale : 23 cm.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — nom, révision = 6, somme.\n2. Bloc svg — Graphique du CSV.";
+        let req = request(q);
+        let reply = super::super::Reply::prepare(&[], q);
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        let draft="```csv\nnom;révision;somme\nEnsemble;3;43\n```\n```plot\n480 120 hbar A C scale=5 start=8 step=36 size=20\n```";
+        let (_, data) = job.writer(&req, draft, &Privacy::default());
+        assert_eq!(
+            data.as_ref().unwrap().repair_reason(),
+            Some("invalid_constant")
+        );
+        let repaired = job.reviewed(r#"[6,"f1+f2"]"#, data.clone()).unwrap();
+        assert!(repaired.contains("Ensemble;6;42"));
+        for bad in [
+            r#"[3,"f1+f2"]"#,
+            r#"["f1+f2",6]"#,
+            r#"[6,42]"#,
+            r#"[6,"f1+6"]"#,
+            r#"[6,"f1+f2",6]"#,
+        ] {
+            assert!(job.reviewed(bad, data.clone()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unrelated_measurement_cannot_replace_an_identifier() {
+        let q="id = 41; hauteur = 12.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — nom, id et hauteur.\n2. Bloc svg — Graphique du CSV.";
+        let req = request(q);
+        let reply = super::super::Reply::prepare(&[], q);
+        let job = Bundle::for_request(&reply, q, &req).unwrap();
+        let draft="```csv\nnom;id;hauteur\nHaie;88;12\n```\n```plot\n400 120 hbar A C scale=5 start=8 step=36 size=20\n```";
+        let (_, data) = job.writer(&req, draft, &Privacy::default());
+        assert_eq!(
+            data.as_ref().unwrap().repair_reason(),
+            Some("invalid_identifier")
+        );
+        assert!(job
+            .reviewed("[41]", data.clone())
+            .unwrap()
+            .contains("Haie;41;12"));
+        for bad in [
+            "[12]",
+            "[88]",
+            r#"["041"]"#,
+            "```csv\nnom;id;hauteur\nHaie;12;12\n```",
+        ] {
+            assert!(job.reviewed(bad, data.clone()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
     fn expression_list_preserves_valid_cells_and_refreshes_summaries_and_plot() {
         let q = JOB
             .replace("toml", "csv")
@@ -1021,6 +1163,21 @@ mod tests {
         let draft = "```md\nLa hauteur est de 45 cm.\n```\n```json\n{\"valeur\":45}\n```\n```csv\nvaleur;unité\n45;cm\n```";
         assert!(job.complete(draft, &p).is_none());
         assert!(job.first_request(&req).prompt.contains("4 mots maximum"));
+        let canonical = q.replace("maximum de 4 mots", "4 mots maximum");
+        let plan = super::super::Reply::prepare(&[], &canonical);
+        let canonical_req = request(&canonical);
+        let canonical_job = Bundle::for_request(&plan, &canonical, &canonical_req).unwrap();
+        assert_eq!(
+            canonical_job
+                .first_request(&canonical_req)
+                .prompt
+                .matches("4 mots maximum")
+                .count(),
+            1
+        );
+        assert!(canonical_job.complete(draft, &p).is_none());
+        let (shorten, _) = canonical_job.writer(&canonical_req, draft, &p);
+        assert!(shorten.prompt.contains("4 mots maximum"));
         let (retry, data) = job.writer(&req, draft, &p);
         assert_eq!(data.as_ref().unwrap().repair_reason(), Some("prose_length"));
         assert!(retry.prompt.contains("4 mots maximum") && retry.prompt.contains("(md)"));

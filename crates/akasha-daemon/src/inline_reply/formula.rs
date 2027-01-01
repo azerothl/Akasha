@@ -122,20 +122,28 @@ fn reduction(token: &str, mut values: Vec<i64>) -> Option<i64> {
     if !(1..=64).contains(&n) {
         return None;
     }
-    let sum = || values.iter().copied().try_fold(0i64, i64::checked_add);
+    // At most 64 i64 operands fit in an i128 accumulator regardless of
+    // order. Require an exact quotient and narrow only the final value.
+    let divide = |numbers: &[i64], divisor: i128| {
+        let total: i128 = numbers.iter().copied().map(i128::from).sum();
+        if total.checked_rem(divisor)? != 0 {
+            return None;
+        }
+        i64::try_from(total.checked_div(divisor)?).ok()
+    };
     match token.to_ascii_lowercase().as_str() {
         "min" => values.into_iter().min(),
         "max" => values.into_iter().max(),
         "count" => Some(n as i64),
         "range" => values.iter().max()?.checked_sub(*values.iter().min()?),
-        "sum" => sum(),
-        "avg" => exact_quotient(sum()?, n as i64),
+        "sum" => divide(&values, 1),
+        "avg" => divide(&values, n as i128),
         "median" => {
             values.sort_unstable();
             if n % 2 == 1 {
                 Some(values[n / 2])
             } else {
-                exact_quotient(values[n / 2 - 1].checked_add(values[n / 2])?, 2)
+                divide(&values[n / 2 - 1..=n / 2], 2)
             }
         }
         _ => None,
@@ -237,6 +245,33 @@ mod tests {
         }
         assert_eq!(integer("sum(9223372036854775807|1)"), None);
         assert!(integer(&format!("{}1{}", "max(".repeat(17), ")".repeat(17))).is_none());
+    }
+
+    #[test]
+    fn exact_reductions_do_not_depend_on_intermediate_i64_overflow() {
+        for edge in [i64::MAX, i64::MIN] {
+            assert_eq!(reduction("sum", vec![edge, edge]), None);
+            assert_eq!(reduction("avg", vec![edge; 64]), Some(edge));
+            assert_eq!(reduction("median", vec![edge; 64]), Some(edge));
+            assert_eq!(reduction("avg", vec![edge; 65]), None);
+        }
+        for values in [
+            vec![i64::MAX, 1, -1],
+            vec![i64::MAX, -1, 1],
+            vec![1, -1, i64::MAX],
+        ] {
+            assert_eq!(reduction("sum", values), Some(i64::MAX));
+        }
+        assert_eq!(reduction("sum", vec![i64::MIN, -1, 1]), Some(i64::MIN));
+        assert_eq!(reduction("avg", vec![i64::MAX, i64::MAX - 1]), None);
+        assert_eq!(reduction("median", vec![i64::MIN, i64::MIN + 1]), None);
+        assert_eq!(reduction("median", vec![i64::MIN, i64::MAX]), None);
+        assert_eq!(reduction("range", vec![i64::MIN, i64::MAX]), None);
+        assert_eq!(
+            integer("avg(5000000000000000000|5000000000000000000)"),
+            Some(5_000_000_000_000_000_000)
+        );
+        assert_eq!(integer("9223372036854775807+1"), None);
     }
 
     #[test]

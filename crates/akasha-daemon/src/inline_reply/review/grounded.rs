@@ -148,11 +148,46 @@ impl Calculation {
     }
 
     pub(crate) fn internal(text: &str) -> bool {
-        static REF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)\bf[0-9]+\b|\b(?:sum|avg|median|count|min|max|range)\b")
-                .unwrap()
+        static SLOT: std::sync::LazyLock<regex::Regex> =
+            std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\bf[0-9]|@\s*\{").unwrap());
+        static OP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            let names = OPERATIONS
+                .iter()
+                .map(|(op, _)| *op)
+                .collect::<Vec<_>>()
+                .join("|");
+            regex::Regex::new(&format!(r"(?i)\b(?:{names})\b")).unwrap()
         });
-        text.contains(CALC) || REF.is_match(text)
+        // Keep private references and damaged calculation envelopes out
+        // of both the first draft and the fallback, even inside prose.
+        if text.contains(CALC) || SLOT.is_match(text) {
+            return true;
+        }
+        let text = text.trim();
+        let mut codes = OP.find_iter(text);
+        let Some(code) = codes.next() else {
+            return false;
+        };
+        let word = code.as_str();
+        // Bare selectors (even if lowercased), reserved uppercase tokens,
+        // multiple selectors and any formula syntax remain private.
+        if word == text || word.bytes().all(|b| b.is_ascii_uppercase()) || codes.next().is_some() {
+            return true;
+        }
+        // A lowercase abbreviation after an integer or a name in ordinary
+        // prose need not be an opcode. Keep these on the normal public
+        // format/abstention path. Do not extract or verify a number here.
+        let prefix = &text[..code.start()];
+        let quantity = code.end() == text.len()
+            && !text.contains(['\n', '\r'])
+            && word.bytes().all(|b| b.is_ascii_lowercase())
+            && prefix.ends_with(char::is_whitespace)
+            && prefix.trim_end().parse::<i64>().is_ok();
+        let prose = text.split_whitespace().count() >= 3
+            && text.chars().all(|c| {
+                c.is_alphabetic() || matches!(c, ' ' | '\'' | '’' | ',' | '.' | '!' | '?')
+            });
+        !quantity && !prose
     }
 
     /// The two flags distinguish a proposed operation and a verified one.
@@ -314,6 +349,77 @@ mod tests {
                 "{malformed}"
             );
         }
+    }
+
+    #[test]
+    fn selector_diagnostics_distinguish_ordinary_words_from_private_syntax() {
+        let data =
+            Sources::for_calculation("Astre : 7 min. Brise : 8 min.", "", "Durée ?").unwrap();
+        let calc = Calculation(data);
+        for plain in [
+            "15 min",
+            "Je ne connais pas Max.",
+            "La valeur de Max est inconnue.",
+        ] {
+            assert!(!Calculation::internal(plain));
+            assert_eq!(
+                calc.finish_with_status(plain.into()),
+                (Some(plain.into()), false, false)
+            );
+        }
+        for (request, expected) in [
+            ("MAX", "8"),
+            ("max", "8"),
+            ("MAX=8", "8"),
+            ("@{f1+f2}", "15"),
+        ] {
+            assert!(Calculation::internal(request));
+            assert_eq!(
+                calc.finish_with_status(request.into()),
+                (Some(expected.into()), true, true)
+            );
+        }
+        for broken in [
+            "MAX=15",
+            "MAX=8 kg",
+            "min = ",
+            "Max (f1)",
+            "max 15",
+            "min: 7",
+            "texte COUNT",
+            "texte MAX ou min",
+            "min\nMAX=8",
+            "15\nmin",
+            "Le code est MAX.",
+            "Je ne connais pas f1.",
+            "Ne pas montrer @{f1}",
+            "f1x",
+            "@ {",
+            "@{f1+f2",
+            "sum=15 puis autre chose",
+            "**sum**",
+            "max=8\nsuite",
+        ] {
+            assert!(Calculation::internal(broken), "{broken}");
+            assert_eq!(
+                calc.finish_with_status(broken.into()),
+                (None, true, false),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_average_and_median_remain_exact_above_half_the_i64_limit() {
+        let facts = "Iris : 5000000000000000000 m. Oeillet : 5000000000000000000 m.";
+        let calc = Calculation(Sources::for_calculation(facts, "", "Quelle mesure ?").unwrap());
+        for op in ["AVG", "MEDIAN", "@{avg(f1|f2)}"] {
+            assert_eq!(
+                calc.finish_with_status(op.into()),
+                (Some("5000000000000000000".into()), true, true)
+            );
+        }
+        assert_eq!(calc.finish_with_status("SUM".into()), (None, true, false));
     }
 
     #[test]
