@@ -48,6 +48,7 @@ impl<'a> Bundle<'a> {
         }
         write!(req.prompt, "\nPrépare uniquement l’objet JSON interne. Clés à rendre ({}) dans cet ordre. Chaque clé contient le texte final du bloc sans balises, sauf plot qui décrit le tracé. Calcule d’abord les lignes à partir des données actualisées, puis les synthèses avec ces mêmes valeurs. Respecte ordre, unités, libellés, contraintes de confidentialité et de longueur.", fields.join(", ")).unwrap();
         if self.inputs.measured() && data.is_none() {
+            req.prompt.push_str(&self.inputs.sources.guide());
             req.prompt.push_str("\nPour chaque entier dérivé de la table, place directement dans sa cellule la formule @{expression} sur les nombres bruts des sources. Le moteur la calcule avant le tracé. En JSON la formule est une chaîne. Recopie tels quels les nombres non calculés. Opérateurs + - * / % et parenthèses, fonctions sum, count, min, max, avg, median avec arguments séparés par |. Ni variable, ni étape intermédiaire inventée. Dans les textes, réutilise les cellules du CSV par leurs coordonnées @{B2}, première ligne réservée aux titres.");
         }
         let mut schema = Vec::new();

@@ -3,6 +3,7 @@
 mod consistency;
 mod inputs;
 mod linked;
+mod repair;
 mod series;
 mod sheet;
 use super::{privacy::Privacy, review::usable};
@@ -94,6 +95,8 @@ fn blocks(mut rest: &str) -> Option<Vec<(&str, &str)>> {
 pub(crate) struct Prepared<'a> {
     // Validated companion slots are local to a single repair, never persisted.
     retained: Option<String>,
+    fault: Option<inputs::Fault>,
+    repair_privacy: Option<Privacy>,
     tag: &'a str,
     original: &'a str,
     body: Cow<'a, str>,
@@ -210,6 +213,9 @@ impl<'a> Bundle<'a> {
         if job.formulas {
             job.inputs =
                 inputs::Inputs::read(&privacy.redact(job.source), &privacy.redact(&reply.history));
+            if let Some(slot) = job.data_slot() {
+                job.inputs.constants(&privacy.redact(job.parts[slot]));
+            }
         }
         Some(job)
     }
@@ -290,7 +296,10 @@ impl<'a> Bundle<'a> {
                 } else {
                     probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers de l’objet JSON par leur clé exacte, par exemple @{clé} ou @{clé*5}.");
                 }
-                probe.prompt.push_str(" Aucune référence dans le premier bloc. Pour le reste écris les valeurs finales.");
+                probe.prompt.push_str(" Aucune référence aux cellules dans le premier bloc. Pour le reste écris les valeurs finales.");
+                if self.inputs.measured() {
+                    probe.prompt.push_str(&self.inputs.sources.guide());
+                }
             }
             // Repeat only a short, already masked source as data. With
             // long presentation requirements this keeps the operands near
@@ -347,25 +356,57 @@ impl<'a> Bundle<'a> {
             .map(|(slot, _)| slot)
     }
 
-    fn source_block<'b>(&self, tag: &'b str, original: &'b str) -> Option<Prepared<'b>> {
-        let verify = self.linked() && self.inputs.measured();
+    fn source_block<'b>(
+        &self,
+        tag: &'b str,
+        original: &'b str,
+    ) -> Result<Prepared<'b>, inputs::Fault> {
+        let invalid = || inputs::Fault::new("invalid_table");
+        let constrained = self.inputs.measured() || self.inputs.sources.incomplete();
+        let verify = self.linked() && constrained;
         let body = if verify && tag.eq_ignore_ascii_case("json") {
             self.inputs.json(original)?
         } else if self.formulas {
-            if verify && tag.eq_ignore_ascii_case("csv") {
-                self.inputs.check_csv(original)?;
-            } else if self.inputs.measured() {
-                self.inputs.check_expressions(original)?;
+            let formulas = original.contains(super::vector::CALC);
+            if constrained && (formulas || verify) && tag.eq_ignore_ascii_case("csv") {
+                self.inputs.check_csv(original, verify)?;
             }
-            Sheet::default().project(tag, original)?
+            if constrained && formulas {
+                for (i, slot) in original.split(super::vector::CALC).skip(1).enumerate() {
+                    let (expr, _) = slot.split_once('}').ok_or_else(invalid)?;
+                    if self.inputs.sources.resolve(expr).is_none() {
+                        return Err(inputs::Fault {
+                            reason: "invalid_expression",
+                            position: vec![i + 1],
+                        });
+                    }
+                }
+                let bound = self
+                    .inputs
+                    .sources
+                    .bind(original)
+                    .ok_or_else(|| inputs::Fault::new("source_coverage"))?;
+                Cow::Owned(
+                    Sheet::default()
+                        .project(tag, &bound)
+                        .ok_or_else(invalid)?
+                        .into_owned(),
+                )
+            } else {
+                Sheet::default()
+                    .project(tag, original)
+                    .ok_or_else(invalid)?
+            }
         } else {
             Cow::Borrowed(original)
         };
         if !valid_data(tag, &body) {
-            return None;
+            return Err(invalid());
         }
-        Some(Prepared {
+        Ok(Prepared {
             retained: None,
+            fault: None,
+            repair_privacy: None,
             tag,
             original,
             body,
@@ -382,7 +423,7 @@ impl<'a> Bundle<'a> {
             .into_iter()
             .filter(|(tag, _)| tag.eq_ignore_ascii_case(self.tags[slot]));
         let (tag, body) = matches.next()?;
-        let source = self.source_block(tag, body)?;
+        let source = self.source_block(tag, body).ok()?;
         if matches.next().is_some() || privacy.contains(&source.body) {
             return None;
         }
@@ -489,6 +530,9 @@ impl<'a> Bundle<'a> {
             return (self.write(request, draft, privacy), None);
         }
         let Some(mut data) = self.prepared(draft, privacy) else {
+            if let Some(repair) = self.repair_source(request, draft, privacy) {
+                return repair;
+            }
             if self.linked() {
                 let mut retry = self.first_request(request);
                 retry.prompt.push_str("\nLe premier plan n’a pas pu être validé. Repars des faits bruts. Fournis un plan complet, sans résultat inventé ni référence circulaire. Utilise uniquement des expressions exactes pour les calculs.");
@@ -676,6 +720,10 @@ impl<'a> Bundle<'a> {
     }
 
     pub(crate) fn reviewed(&self, text: &str, data: Option<Prepared<'_>>) -> Option<String> {
+        if let Some(data) = data.as_ref().filter(|d| d.fault.is_some()) {
+            let rebuilt = self.replace_source(text, data)?;
+            return self.complete(&rebuilt, data.repair_privacy.as_ref()?);
+        }
         // The retry may replace the source. Bind it before validating the
         // final views, including the path with no reusable first draft.
         let result = self.recompose(text, data)?;
@@ -703,7 +751,7 @@ impl<'a> Bundle<'a> {
             let (tag, body) = *parts
                 .iter()
                 .find(|(t, _)| t.eq_ignore_ascii_case(data.tag))?;
-            return self.assemble(text, self.source_block(tag, body)?);
+            return self.assemble(text, self.source_block(tag, body).ok()?);
         }
         if parts.len() != self.tags.len() {
             return None;
@@ -711,7 +759,7 @@ impl<'a> Bundle<'a> {
         if self.split {
             let source = self.tags[self.data_slot()?];
             let (tag, body) = *parts.iter().find(|(t, _)| t.eq_ignore_ascii_case(source))?;
-            return self.assemble(text, self.source_block(tag, body)?);
+            return self.assemble(text, self.source_block(tag, body).ok()?);
         }
         for (tag, (label, body)) in self.tags.iter().zip(parts) {
             if !tag.eq_ignore_ascii_case(label) || (structured(tag) && !valid_data(tag, body)) {
@@ -826,8 +874,17 @@ mod tests {
             let broken = draft.replace("@{45-21}", bad);
             assert!(job.complete(&broken, &p).is_none());
             let (retry, data) = job.writer(&req, &broken, &p);
-            assert!(data.is_none() && retry.prompt != job.first_request(&req).prompt);
+            assert!(retry.prompt.contains("ligne 3 (en-tête inclus), colonne 2"));
+            assert!(retry.prompt.contains("(csv)") && !retry.prompt.contains("Total de @{B2+B3}"));
+            let prepared = data.as_ref().unwrap();
+            assert!(job.repeated_failure(&broken, prepared));
+            assert!(!job.repeated_failure(&draft, prepared));
             assert!(job.reviewed(&broken, None).is_none());
+            let correction = job.decode(serde_json::json!({"csv":plan["csv"]}).to_string());
+            assert_eq!(job.reviewed(&correction, data.clone()).unwrap(), answer);
+            assert!(job
+                .reviewed(&draft.replace("Total", "Autre"), data.clone())
+                .is_none());
             assert_eq!(job.reviewed(&draft, data).unwrap(), answer);
         }
         plan["plot"]["width"] = 551.into();
@@ -838,6 +895,68 @@ mod tests {
         plan["plot"]["width"] = 550.into();
         let plot = job.decode(serde_json::json!({"plot":plan["plot"]}).to_string());
         assert_eq!(job.reviewed(&plot, data).unwrap(), answer);
+    }
+
+    #[test]
+    fn targeted_source_repair_rechecks_dependent_views_and_privacy() {
+        let q = JOB
+            .replace("toml", "csv")
+            .replace("45 cm", "45 cm, puis 21 cm")
+            + "\n3. Bloc svg — Graphique du CSV.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let p = Privacy::from_sources(["Code privé CHUT79 à ne reproduire nulle part."]);
+        let draft="```csv\nnom;total\nOrme;24\nPin;21\n```\n```md\nOrme : 24.\n```\n```plot\n332 104 hbar A B scale=8 start=8 step=51 size=24\n```";
+        let (retry, data) = job.writer(&req, draft, &p);
+        assert_eq!(
+            data.as_ref().unwrap().repair_reason(),
+            Some("missing_expression")
+        );
+        assert!(!retry.prompt.contains("Orme : 24."));
+        let good =
+            job.decode(serde_json::json!({"csv":"nom;total\nOrme;@{45-21}\nPin;21"}).to_string());
+        assert!(job.reviewed(&good, data.clone()).is_some());
+        for bad in [
+            good.replace("Pin", "CHUT79"),
+            good.replace("@{45-21}", "21"),
+            good.replace("Pin;21", "Pin;99"),
+        ] {
+            assert!(job.reviewed(&bad, data.clone()).is_none());
+        }
+        let private = draft.replace("Pin", "CHUT79");
+        let (fallback, none) = job.writer(&req, &private, &p);
+        assert!(none.is_none() && !fallback.prompt.contains("CHUT79"));
+    }
+
+    #[test]
+    fn json_source_repair_rebinds_ordinal_slots_to_the_corrected_table() {
+        let q = JOB
+            .replace("toml", "json")
+            .replace("45 cm", "45 cm, puis 21 cm")
+            + "\n3. Bloc svg — Graphique du JSON.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let draft = job.decode(serde_json::json!({
+            "json":[{"nom":"Orme","x":24},{"nom":"Pin","x":21}],
+            "md":"Résumé local.",
+            "plot":{"type":"hbar","width":460,"height":135,"label":"nom","value":"x","scale":8,"positions":[11,58],"size":21}
+        }).to_string());
+        let (retry, data) = job.writer(&req, &draft, &Privacy::default());
+        assert!(
+            retry.prompt.contains("chemin ordinal [1, 2]")
+                && !retry.prompt.contains("Résumé local.")
+        );
+        let fixed = job.decode(
+            serde_json::json!({
+                "json":[{"nom":"Orme","x":"@{f1-f2}"},{"nom":"Pin","x":21}]
+            })
+            .to_string(),
+        );
+        let answer = job.reviewed(&fixed, data).unwrap();
+        let rendered = finish(&q, &answer).unwrap();
+        assert!(rendered.contains(">Orme 24</text>") && rendered.contains("Résumé local."));
     }
 
     #[test]
