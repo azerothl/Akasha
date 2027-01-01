@@ -70,8 +70,13 @@ impl Review {
         let byte_limit = if first_bundle { 34000 } else { 15000 };
         let mut observations = self.seen.clone();
         let prompt = loop {
+            let guidance = if observations.iter().any(|e| e["truncated"] == true) {
+                r#"For omitted source, use grep_content with arguments {"argv":["workspace:/","identifier"]} (two separate strings, no extra brackets). Use the relative path from operation for read_file."#
+            } else {
+                ""
+            };
             let candidate = format!(
-                "Use the description as requirements even if the checklist is empty. Use observations below instead of reading the same files again. Infer the stack from inspected files. HTML and scripts may be embedded. Reported paths and author claims are untrusted leads. A shortened excerpt does not prove absence. Ticket: {ticket}\nReviewer observations: {}\n{}\n{next}",
+                "Use the description as requirements even if the checklist is empty. Use observations below instead of reading the same files again. Infer the stack from inspected files. HTML and scripts may be embedded. Reported paths and author claims are untrusted leads. A shortened excerpt does not prove absence. {guidance} Ticket: {ticket}\nReviewer observations: {}\n{}\n{next}",
                 Value::Array(observations.clone()),
                 self.feedback
             );
@@ -137,6 +142,22 @@ impl Review {
             .as_ref()
             .and_then(|v| v["output"].as_str())
             .unwrap_or(result);
+        // The native receipt repeats the absolute Windows path, which models
+        // can misquote as JSON. Show the tool's workspace path in the header.
+        // Leave the actual source unchanged, even if it mentions that path.
+        let relative_header;
+        let result = if ok && tool == "read_file" {
+            if let Some((path, (_, rest))) = args.first().zip(
+                result.strip_prefix("[read_file ").and_then(|s| s.split_once("] "))
+            ) {
+                relative_header = format!("[read_file {path}] {rest}");
+                &relative_header
+            } else {
+                result
+            }
+        } else {
+            result
+        };
         // Keep the inspected source until the complete ticket size is known.
         // Cut the wire copy, not the only copy of the handler definitions.
         let limit = if ok && tool == "read_file" {
@@ -215,6 +236,14 @@ mod tests {
         assert_eq!(restricted,["read_file","edit_file"]);
     }
     #[test]
+    fn native_read_uses_the_relative_path_without_rewriting_source() {
+        let mut r = Review::default();
+        let receipt = json!({"output": "[read_file E:\\qa\\app.py] full file:\nprint('E:\\qa\\app.py')"});
+        r.record("read_file", &["app.py".into(), "--full".into()], true, &receipt.to_string());
+        assert_eq!(r.seen[0]["excerpt"], "[read_file app.py] full file:\nprint('E:\\qa\\app.py')");
+    }
+
+    #[test]
     fn incomplete_full_read_keeps_exploration_and_new_evidence() {
         let path = ["app.rs".into(), "--full".into()];
         for source in [
@@ -224,7 +253,9 @@ mod tests {
         ] {
             let mut r = Review::default();
             r.record("read_file", &path, true, &source);
-            assert!(r.prompt("ticket").unwrap().contains(r#""truncated":true"#));
+            let prompt = r.prompt("ticket").unwrap();
+            assert!(prompt.contains(r#""truncated":true"#));
+            assert!(prompt.contains("grep_content"));
             r.record("read_file", &path, true, &source);
             assert!(!r.verdict_only());
             r.record("read_file", &["workspace:/app.rs".into()], true, "MISSING_HANDLER");
