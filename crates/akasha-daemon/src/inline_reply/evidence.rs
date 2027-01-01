@@ -274,10 +274,11 @@ impl Register {
     }
 
     fn priority(&self, query: &str) -> Vec<usize> {
-        self.rank(&self.query_words(query), false)
+        self.rank(&self.query_words(query), None)
     }
 
-    fn rank(&self, words: &BTreeSet<String>, topical: bool) -> Vec<usize> {
+    fn rank(&self, words: &BTreeSet<String>, topic: Option<&str>) -> Vec<usize> {
+        let topical = topic.is_some();
         let mut scores = vec![0; self.facts.len()];
         let limit = (self.facts.len() / 4).max(4);
         // A common attribute of many distinct records should not make
@@ -291,6 +292,7 @@ impl Register {
                         && key.chars().any(char::is_numeric)
                 })
             });
+        let mut common = BTreeMap::new();
         for word in words {
             let Some(group) = self.groups.get(word) else {
                 continue;
@@ -300,6 +302,7 @@ impl Register {
                 && group.rows.len() > limit
                 && word.chars().all(char::is_alphabetic)
             {
+                common.insert(word.as_str(), group);
                 continue;
             }
             let reference = if topical {
@@ -370,7 +373,55 @@ impl Register {
                 }
             }
         }
+        if let Some(query) = topic.filter(|_| common.len() >= 2) {
+            self.include_groups(query, &common, &mut scores);
+        }
         scores
+    }
+
+    // An identifier can qualify one part of a request without narrowing
+    // the whole question. Look for an independent subject described by
+    // multiple common attributes, not just another use of the same unit.
+    // Each posting is counted at most once per clause. No pairwise joins.
+    fn include_groups(
+        &self,
+        query: &str,
+        common: &BTreeMap<&str, &Mentions>,
+        scores: &mut [usize],
+    ) {
+        let plain = QUOTED.replace_all(query, " ");
+        let mut support = vec![0usize; scores.len()];
+        for part in plain
+            .split([',', ';', ':', '(', ')', '[', ']', '—', '?', '!', '\n'])
+            .filter(|part| !part.trim().is_empty())
+            .take(16)
+        {
+            let (words, _) = topic_keys(part);
+            if words.iter().any(|key| {
+                self.groups
+                    .get(key)
+                    .is_some_and(|group| group.literal() || key.chars().any(char::is_numeric))
+            }) {
+                continue;
+            }
+            support.fill(0);
+            for group in words.iter().filter_map(|key| common.get(key.as_str())) {
+                for &row in &group.rows {
+                    support[row] += 1;
+                }
+            }
+            if support.iter().filter(|&&n| n >= 2).take(2).count() < 2 {
+                continue;
+            }
+            for (score, &matches) in scores.iter_mut().zip(&support) {
+                // Add only after normal ranking. A unit score survives the
+                // revision passes but cannot spread to unrelated branches
+                // through the attenuating reference or adjacency passes.
+                if matches >= 2 {
+                    *score = (*score).max(1);
+                }
+            }
+        }
     }
 
     // Lowercase descriptors can connect a person to an object and that
@@ -804,7 +855,7 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
         };
         return full.render_selected(query, REPLY_BYTES, None, allow_extra, Some(&words));
     }
-    let scores = sources.rank(&words, true);
+    let scores = sources.rank(&words, Some(query));
     sources.render_selected(query, REPLY_BYTES, Some(scores), allow_extra, Some(&words))
 }
 
@@ -817,6 +868,70 @@ mod tests {
             .skip(1)
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn an_independent_group_keeps_its_members_and_their_revisions() {
+        let mut history: Vec<_> = (0..72)
+            .map(|n| match n % 3 {
+                0 => format!("Les maquettes du bureau H-{n} occupent {n} étagères."),
+                1 => format!("Les maquettes du local L-{n} sont prêtes pour le départ."),
+                _ => format!("Le bureau A-{n} est équipé de nouvelles fenêtres."),
+            })
+            .collect();
+        history[22] = "Correction. H-6 occupe un étage supplémentaire.".into();
+        history[46] = "H-6 devient M-8.".into();
+        history[58] = "Rectification. M-8 est au premier étage.".into();
+        history[61] = "Hypothèse. H-6 disparaîtrait.".into();
+        history[64] = "Correction. L-4 a changé de local.".into();
+        let h: Vec<_> = history.iter().map(String::as_str).collect();
+        for q in [
+            "Compare les maquettes du bureau, H-3 compris.",
+            "H-3 en particulier — où sont les maquettes du bureau ?",
+            "Quelle place occupent les maquettes du bureau (dont H-3) ?",
+        ] {
+            let reply = reply_timeline(&h, q, false);
+            assert!(reply.len() <= REPLY_BYTES);
+            let kept = rows(&reply);
+            for i in (0..72).step_by(3).chain([22, 46, 58]) {
+                assert!(kept.contains(&(i + 1, history[i].clone())), "{q}: {reply}");
+            }
+            assert!(!reply.contains("disparaîtrait") && !reply.contains("changé de local"));
+            assert!(!reply.contains("L-4 ") && !reply.contains("A-5 "));
+            assert!(kept.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+        // A single shared word, a label in a quotation or two terms bound
+        // to the requested identifier are not an independent subject.
+        for q in [
+            "Que dit le bureau, pour H-3 ?",
+            "Où sont les maquettes du bureau H-3 ?",
+            "H-3, « les maquettes du bureau », quelle place ?",
+            "H-3, les maquettes, le bureau ?",
+        ] {
+            let reply = reply_timeline(&h, q, true);
+            assert!(
+                reply.contains(h[3]) && !reply.contains(h[12]),
+                "{q}: {reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_selection_obeys_both_windows_and_keeps_the_named_member() {
+        let history: Vec<_> = (0..88)
+            .map(|n| format!("Le signal mesuré dans la galerie de Q-{n} vaut {n} unités."))
+            .collect();
+        let h: Vec<_> = history.iter().map(String::as_str).collect();
+        let query = "Compare le signal de la galerie, notamment Q-7.";
+        let narrow = reply_timeline(&h, query, false);
+        let wide = reply_timeline(&h, query, true);
+        assert!(narrow.len() <= REPLY_BYTES && narrow.contains(h[7]));
+        assert!(rows(&narrow).len() < h.len());
+        assert!(wide.len() > REPLY_BYTES && wide.len() <= 2 * REPLY_BYTES);
+        assert_eq!(rows(&wide).len(), h.len());
+        for (i, source) in rows(&wide) {
+            assert_eq!(source, h[i - 1]);
+        }
     }
 
     #[test]
