@@ -113,7 +113,7 @@ async fn discovered_allocation_and_chunked_sources_work_in_both_transports() {
             let (tx, rx) = std::sync::mpsc::channel();
             let result = if streaming {
                 provider
-                    .complete_stream_async(&request, "test", Duration::from_secs(10), &tx)
+                    .complete_stream_async(&request, "test", Duration::from_secs(10), Some(&tx))
                     .await
             } else {
                 provider

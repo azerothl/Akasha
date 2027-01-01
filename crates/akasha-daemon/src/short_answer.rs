@@ -412,6 +412,12 @@ fn stream_delta(bus: &EventBus, path: &Path, task_id: Uuid, delta: &str, text: &
     );
 }
 
+enum Review {
+    Disabled,
+    Standard,
+    PrivateDraft,
+}
+
 /// Reuse the same routing, cancellation and accounting for each inference.
 /// None indicates a cancelled task. No draft bytes reach the event bus.
 #[allow(clippy::too_many_arguments)]
@@ -426,10 +432,11 @@ async fn generate(
     request: &CompletionRequest,
     prefix: Option<&str>,
     buffer: bool,
-    reviewable: bool,
+    review: Review,
     round: u32,
     mut document: Option<&mut document::Budget>,
 ) -> Option<Result<String, String>> {
+    let reviewable = !matches!(review, Review::Disabled);
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     let rx = Mutex::new(rx);
     let mut text = String::new();
@@ -495,6 +502,11 @@ async fn generate(
             }
             router
                 .complete_stream_once(request, entry, tx, timeout)
+                .await
+                .map(|reply| (reply, false))
+        } else if matches!(review, Review::PrivateDraft) {
+            router
+                .complete_private_draft(request, startup, plan.preference.as_ref())
                 .await
                 .map(|reply| (reply, false))
         } else {
@@ -802,7 +814,13 @@ pub(crate) async fn run(
                 .or(checked_input.as_ref()).unwrap_or(&request),
             prefix.as_deref(),
             buffer,
-            review.is_some(),
+            if checked_input.is_some() {
+                Review::PrivateDraft
+            } else if review.is_some() {
+                Review::Standard
+            } else {
+                Review::Disabled
+            },
             model_turns,
             document_budget.as_mut(),
         )
@@ -891,7 +909,7 @@ pub(crate) async fn run(
                         &check,
                         prefix.as_deref(),
                         true,
-                        false,
+                        Review::Disabled,
                         model_turns,
                         document_budget.as_mut(),
                     )

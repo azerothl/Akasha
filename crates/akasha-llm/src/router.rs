@@ -1056,6 +1056,28 @@ impl LLMRouter {
         candle_prompt: Option<String>,
         preference: Option<&crate::config::RouteEntry>,
     ) -> Result<(CompletionResponse, bool), String> {
+        self.stream_for_usage(request, Some(chunk_tx), startup, candle_prompt, preference).await
+    }
+
+    /// First pass only. A capped draft is billable and may be discarded by
+    /// the caller. Transport failures still use the ordinary local retry path.
+    pub async fn complete_private_draft(
+        &self,
+        request: &CompletionRequest,
+        startup: std::time::Duration,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<CompletionResponse, String> {
+        self.stream_for_usage(request, None, startup, None, preference).await.map(|r| r.0)
+    }
+
+    async fn stream_for_usage(
+        &self,
+        request: &CompletionRequest,
+        chunk_tx: Option<std::sync::mpsc::Sender<String>>,
+        startup: std::time::Duration,
+        candle_prompt: Option<String>,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<(CompletionResponse, bool), String> {
         let task_type = match request.preferred_task_type.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => self.resolve_preferred_task_type(p),
             None => classify_task_type(&request.prompt).0.as_str().to_owned(),
@@ -1100,7 +1122,21 @@ impl LLMRouter {
             .unwrap_or_else(|e| e.into_inner())
             .model_options
             .clone();
-        let task_config = tool_compatible_config(request, task_config, &model_options)?;
+        let mut task_config = tool_compatible_config(request, task_config, &model_options)?;
+        if chunk_tx.is_none() {
+            // A preference can move the configured primary into the fallback chain.
+            // Keep legitimate local retries, never forward a draft to a remote route.
+            let local = |entry: &crate::config::RouteEntry| {
+                entry.provider == "ollama" && !entry.model.contains(":cloud") && !entry.model.ends_with("-cloud")
+            };
+            if request.require_tool || request.tools.is_some()
+                || !task_config.primary.as_ref().is_some_and(local)
+                || !resolve("ollama").is_some_and(|provider| provider.is_local())
+            {
+                return Err("Private drafts require a local tool-free route".into());
+            }
+            task_config.fallback.retain(local);
+        }
         // A non-streaming provider goes through a fresh route resolution
         // below, so that path must always use the original request.
         let legacy_request = request;
@@ -1144,28 +1180,25 @@ impl LLMRouter {
                     // Apply route config + Ollama num_ctx (stream path previously skipped this).
                     let mut stream_req = request.clone();
                     prepare_ollama_request(entry, &mut stream_req, &model_options);
-                    // Use a proxy channel to detect whether streaming emitted any chunks before a failure.
-                    // This prevents sending the full fallback text on top of already-streamed partial content.
-                    let chunk_tx_fallback = chunk_tx.clone();
-                    let (proxy_tx, proxy_rx) = std::sync::mpsc::channel::<String>();
-                    let any_chunk_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let flag_bridge = any_chunk_sent.clone();
-                    let real_tx = chunk_tx;
-                    let bridge_handle = tokio::task::spawn_blocking(move || {
-                        for chunk in proxy_rx {
-                            flag_bridge.store(true, std::sync::atomic::Ordering::Relaxed);
-                            let _ = real_tx.send(chunk);
-                        }
-                    });
                     let started = std::time::Instant::now();
-                    match provider
-                        .complete_stream(&stream_req, timeout, Some(&entry.model), proxy_tx)
-                        .await
-                    {
+                    let (result, any_chunk_sent) = if let Some(tx) = chunk_tx.clone() {
+                        // Drain the bridge before deciding whether fallback text can be sent.
+                        let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+                        let bridge = tokio::task::spawn_blocking(move || {
+                            let mut sent = false;
+                            for chunk in proxy_rx {
+                                sent = true;
+                                let _ = tx.send(chunk);
+                            }
+                            sent
+                        });
+                        let result = provider.complete_stream(&stream_req, timeout, Some(&entry.model), proxy_tx).await;
+                        (result, bridge.await.unwrap_or(true))
+                    } else {
+                        (provider.complete_private_draft(&stream_req, timeout, Some(&entry.model)).await, false)
+                    };
+                    match result {
                         Ok(mut resp) => {
-                            // proxy_tx was moved into complete_stream and is now dropped.
-                            // Await the bridge so all queued chunks are forwarded before returning.
-                            let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
                             if let Some(usage) = resp.usage.as_ref() {
                                 resp.cost_usd.get_or_insert_with(|| provider.get_cost(usage));
@@ -1188,27 +1221,26 @@ impl LLMRouter {
                             {
                                 // The unchanged native schema will repeat this parse failure.
                                 // Let the agent repair its transport before trying again.
-                                let _ = bridge_handle.await;
                                 return Err(crate::provider::format_provider_error(&entry.provider, &e));
                             }
                             let context_exceeded = provider_error_is_context_window_exceeded(&e);
+                            // Transport diagnostics may quote private generated content.
+                            let diagnostic = if chunk_tx.is_some() { detail.as_str() } else { "private draft failed" };
                             if context_exceeded {
                                 warn!(
-                                    error = %e,
+                                    error = %diagnostic,
                                     provider = %entry.provider,
                                     model = %entry.model,
                                     "Streaming failed: prompt exceeds this model's context window; falling back to non-streaming chain which may include larger-context providers."
                                 );
                             } else {
                                 warn!(
-                                    error = %e,
+                                    error = %diagnostic,
                                     provider = %entry.provider,
                                     model = %entry.model,
                                     "Streaming failed; falling back to non-streaming completion (retries + fallback providers)"
                                 );
                             }
-                            // Wait for the bridge to drain any already-queued chunks before checking.
-                            let _ = bridge_handle.await;
                             let mut task_config = task_config.clone();
                             let incompatible = request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                                 && provider_error_is_tool_incompatible(&e);
@@ -1244,8 +1276,8 @@ impl LLMRouter {
                                 .await?;
                             // Only forward the fallback as a chunk if streaming emitted nothing;
                             // otherwise partial chunks + full fallback would duplicate content.
-                            if !any_chunk_sent.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = chunk_tx_fallback.send(response.text.clone());
+                            if let Some(tx) = chunk_tx.filter(|_| !any_chunk_sent) {
+                                let _ = tx.send(response.text.clone());
                             }
                             return Ok((response, canonical_candle_turn));
                         }
@@ -1254,6 +1286,8 @@ impl LLMRouter {
             }
         }
 
+        // A private draft must never be resubmitted to a freshly resolved route.
+        let chunk_tx = chunk_tx.ok_or("Private draft route unavailable")?;
         // Primary does not support streaming: complete then send full text once
         let response = self.complete_for_usage(legacy_request, None, preference).await?;
         let _ = chunk_tx.send(response.text.clone());
