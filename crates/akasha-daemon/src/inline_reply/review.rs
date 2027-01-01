@@ -13,7 +13,9 @@ use std::sync::LazyLock;
 // Constrain the verification text only. Lowering the generation limit
 // would also truncate the public field and force another full inference.
 const COMPACT: &str = "Réponds en deux lignes. Vérifie sur la première avec une seule égalité ou les valeurs décisives en huit mots maximum, sans explication. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
-const VALIDATION: &str = "Deux lignes uniquement. Première ligne : une égalité ou les valeurs décisives, huit mots maximum, sans phrase ni explication. Deuxième ligne : RÉSULTAT : puis la réponse seule dans le format demandé.";
+// Multiple premises may require intermediate results. Bound generation
+// once, without imposing the simple-comparison word limit on that work.
+const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
 
 // Keep a user-supplied label, including Markdown variants, out of the
 // private protocol. The ordinary answer path keeps the original wording.
@@ -463,6 +465,7 @@ mod tests {
         limited.max_tokens = Some(96);
         let expanded = plan.checked_input(&dense, &limited).unwrap();
         assert_eq!(expanded.prompt, format!("{dense}\n\n{dense}\n{VALIDATION}"));
+        assert!(!expanded.prompt.contains("huit mots"));
         assert_eq!(expanded.max_tokens, limited.max_tokens);
         assert_eq!(expanded.system_prompt, limited.system_prompt);
         assert_eq!(expanded.temperature, limited.temperature);
