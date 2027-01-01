@@ -91,6 +91,9 @@ pub(crate) fn explicit_output(message: &str) -> bool {
     FORMAT.is_match(&plain) || crate::answer_format::guidance(message).is_some()
 }
 
+static INTRO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:si|quand|lorsque)\s+").unwrap());
+
 static SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?:^|[.!?;\n,])\s*(?P<conditional>(?i:si|quand|lorsque)\s+)?",

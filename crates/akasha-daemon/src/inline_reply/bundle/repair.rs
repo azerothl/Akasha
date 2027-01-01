@@ -112,6 +112,16 @@ impl Bundle<'_> {
             return None;
         }
         let mut correction = request.clone();
+        // Keep all user constraints and the already masked context. Quote
+        // the public contract so its fence/ordering instructions cannot
+        // compete with the wire format of this internal step.
+        if !summaries.is_empty() {
+            let (before, after) = request.prompt.rsplit_once(self.question)?;
+            correction.prompt = format!(
+                "{before}Contrat des documents finaux, à consulter pour le fond. Le moteur se charge de leur présentation.\n{}\n{after}\nTravail à rendre maintenant : une liste plate de valeurs JSON. Aucun objet, aucun nom de bloc, aucune ligne de table.",
+                serde_json::json!(self.question)
+            );
+        }
         let retained_note = if summaries.is_empty() {
             "Les autres blocs sont conservés et seront recalculés."
         } else {

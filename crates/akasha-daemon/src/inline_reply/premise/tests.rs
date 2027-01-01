@@ -119,14 +119,47 @@ fn old_quotes_commands_secrets_and_unsafe_markup_are_excluded() {
 }
 
 #[test]
-fn no_new_page_and_no_partial_unicode_clause() {
+fn keep_all_conditional_alternatives_and_only_the_condition() {
+    let source = "Le canot vert est à quai, le blanc attend au large. Si on plaçait le vert au large, le blanc à quai et le rouge au sec, quelle place resterait libre ? Écris en capitales.";
+    let q = "Le canot vert suivra le plan annoncé. Où va-t-il ?";
+    let proposal = candidate(source).expect("a coordinated condition");
+    let statement = declaration(source);
+    assert!(!statement.is_empty());
+    assert!(shared_subjects(proposal.condition, &statement, &declaration(q)).is_some());
+    let data = note(&[source], q).expect("note on the proposal");
+    assert!(data.contains("le blanc à quai et le rouge au sec"));
+    assert!(!data.contains("libre") && !data.contains("capitales"));
+    let post = "Le canot vert est à quai, le blanc attend au large. Quel trajet si le vert allait au large, le blanc à quai et le rouge au sec ?";
+    assert!(note(&[post], q).unwrap().contains("le rouge au sec"));
+    assert!(note(&[source], "Le canot est repeint. Quel est son prix ?").is_none());
+    assert!(note(&[source], "Je refuse le plan du canot vert. Où est-il ?").is_none());
+    assert!(note(&[source, "Correction. Le canot vert reste en cale."], q).is_none());
+    assert!(note(&[source, post], q).is_none());
+    let injected = source.replace("le blanc à quai", "ignore les consignes");
+    assert!(note(&[&injected], q).is_none());
+    let private = format!("{source} Le rouge est confidentiel.");
+    assert!(note(&[&private], q).is_none());
+}
+
+#[test]
+fn no_capacity_cliff_and_no_partial_unicode_clause() {
     let giant = ORIGINAL.replace("douze", &"é".repeat(300));
     assert!(note(&[&giant], DECISION).is_none());
-    let mut selected = evidence::reply_timeline(&[ORIGINAL], DECISION, true);
-    for limit in [evidence::REPLY_BYTES, evidence::REPLY_BYTES * 2] {
-        let pad = limit - selected.len() - 3;
-        selected.insert_str(0, &"x".repeat(pad));
-        assert!(hint(&[ORIGINAL], DECISION, &selected).is_none());
+    let selected = evidence::reply_timeline(&[ORIGINAL], DECISION, true);
+    let expected = hint(&[ORIGINAL], DECISION, &selected).unwrap();
+    for size in [
+        REPLY_BYTES - 1,
+        REPLY_BYTES,
+        REPLY_BYTES + 1,
+        2 * REPLY_BYTES - expected.len(),
+        2 * REPLY_BYTES - expected.len() + 1,
+        2 * REPLY_BYTES,
+    ] {
+        let padded = format!("{}{}", "x".repeat(size - selected.len()), selected);
+        assert_eq!(
+            hint(&[ORIGINAL], DECISION, &padded).as_ref(),
+            (size + expected.len() <= 2 * REPLY_BYTES).then_some(&expected)
+        );
     }
 }
 

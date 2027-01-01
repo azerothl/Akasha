@@ -1375,6 +1375,11 @@ mod tests {
         assert!(attempt(patch).is_none());
         assert!(!retry.prompt.contains("Total 44."));
         assert!(retry.prompt.contains("bloc md") && retry.prompt.contains("2 éléments"));
+        assert!(retry
+            .prompt
+            .ends_with(r#"["<opération sur fN>", "<texte avec formule sur cellules>"]"#));
+        assert!(retry.prompt.contains(&serde_json::json!(&q).to_string()));
+        assert!(!retry.prompt.contains(&q));
 
         let fresh = r#"["f1-f2","Total @{B2+B3}."]"#;
         let corrected = attempt(fresh).unwrap();

@@ -4,7 +4,7 @@ use super::{
     declaration,
     evidence::{change_marker, REPLY_BYTES},
     privacy::Privacy,
-    sentences, terms, ASK, EXTERNAL, FORMAT, OPERATE, QUOTED, SUBJECT, TENTATIVE,
+    sentences, terms, ASK, EXTERNAL, FORMAT, INTRO, OPERATE, QUOTED, SUBJECT, TENTATIVE,
 };
 use crate::answer_format::ABSTAIN;
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,52 +18,85 @@ struct Candidate<'a> {
     question: &'a str,
 }
 
-// Require an explicit subject and a subordinate clause. Reuse the
-// existing routing grammar. Reject quotes, markup and embedded commands.
-fn subordinate(condition: &str) -> Option<&str> {
-    if condition.len() > MAX_CONDITION
-        || !condition.chars().all(|c| c.is_alphanumeric() || c == ' ')
-        || EXTERNAL.is_match(condition)
-        || OPERATE.is_match(condition)
-        || condition
-            .match_indices(' ')
-            .any(|(i, _)| ASK.is_match(&condition[i + 1..]))
+// Separate a condition from the question that asks about it. A comma can
+// also separate members of a list. Never retain just its first member.
+// SUBJECT is the same grammar used for local action routing.
+fn conditional_start(question: &str) -> Option<usize> {
+    let mut found = None;
+    for (start, _) in question
+        .char_indices()
+        .filter(|(i, _)| *i == 0 || question[..*i].ends_with(char::is_whitespace))
     {
-        return None;
+        let clause = &question[start..];
+        if !INTRO.is_match(clause) {
+            continue;
+        }
+        let subject = clause.match_indices(' ').skip(1).take(2).any(|(i, _)| {
+            SUBJECT
+                .captures(&clause[..=i])
+                .and_then(|caps| caps.name("conditional"))
+                .is_some_and(|m| m.start() == 0)
+        });
+        if subject && found.replace(start).is_some() {
+            return None;
+        }
     }
-    let end = condition.match_indices(' ').find_map(|(i, _)| {
-        let subject = SUBJECT.captures(&condition[..=i])?;
-        (subject.name("conditional")?.start() == 0).then_some(i + 1)
-    })?;
-    (condition[end..].split_whitespace().count() >= 2).then_some(condition)
+    found
 }
 
-// The clause may precede or follow the interrogative. Never emit the
-// request itself, its output suffix, or a second conditional branch.
 fn candidate(turn: &str) -> Option<Candidate<'_>> {
-    if !turn.contains(',') || turn.matches('?').count() != 1 {
+    if turn.matches('?').count() != 1 {
         return None;
     }
     let question = sentences(turn)
         .into_iter()
         .find(|(s, _)| s.ends_with('?'))?
         .0
-        .strip_suffix('?')?;
+        .strip_suffix('?')?
+        .trim_end();
     if question.len() > 512
-        || !question.contains(',')
         || QUOTED.is_match(question)
         || FORMAT.is_match(question)
-        || TENTATIVE.is_match(turn)
         || ABSTAIN.is_match(&turn.replace('?', " "))
     {
         return None;
     }
-    if question.split(',').any(|part| part.trim().is_empty()) {
-        return None;
-    }
-    let mut clauses = question.split(',').map(str::trim).filter_map(subordinate);
-    let condition = clauses.next()?;
-    if clauses.next().is_some() {
+    let start = conditional_start(question)?;
+    let condition = if start == 0 {
+        // The last comma must lead into a question, never a new command.
+        let (prefix, tail) = question.rsplit_once(',')?;
+        if tail.trim().is_empty() {
+            return None;
+        }
+        prefix.trim()
+    } else {
+        // In a trailing clause the question must already have begun.
+        let before = question[..start].trim_end().trim_end_matches(',').trim();
+        if before.is_empty()
+            || !(ASK.is_match(before) || question[..start].trim_end().ends_with(','))
+        {
+            return None;
+        }
+        question[start..].trim()
+    };
+    // A first-person hypothetical marker belongs to this clause, not to
+    // the surrounding statement. Keep vetoes on every other branch.
+    let rest = turn.replacen(condition, "", 1);
+    let content = condition.split_once(' ')?.1;
+    if condition.len() > MAX_CONDITION
+        || TENTATIVE.is_match(&rest)
+        || TENTATIVE.is_match(content)
+        || !condition
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | ',' | '’' | '\'' | '-'))
+        || condition.split(',').any(|p| p.trim().is_empty())
+        || content.split_whitespace().count() < 3
+        || EXTERNAL.is_match(condition)
+        || OPERATE.is_match(condition)
+        || condition.char_indices().any(|(i, c)| {
+            !c.is_alphanumeric() && ASK.is_match(condition[i + c.len_utf8()..].trim_start())
+        })
+    {
         return None;
     }
     Some(Candidate {
@@ -213,19 +246,41 @@ fn linked(
     Some(echo)
 }
 
-pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
-    // Stay on the page already selected for the local reply. Never trim
-    // facts, trigger an extra page, or reuse an unselected source.
-    let limit = if selected.len() > REPLY_BYTES {
-        2 * REPLY_BYTES
-    } else {
-        REPLY_BYTES
+// An explicit restatement may name the participants in a proposal in a
+// different order. Demand overlap with both the current statement and
+// the condition. A match never turns the proposal into an established fact.
+fn shared_subjects(condition: &str, fact: &str, current: &str) -> Option<String> {
+    if current.is_empty() || !stable(current) {
+        return None;
+    }
+    let salient = |text: &str| {
+        let mut words = terms(&super::LINK.replace_all(text, ""));
+        words.retain(|w| w.chars().all(char::is_alphabetic));
+        words
     };
-    let room = limit.saturating_sub(selected.len()).min(MAX_HINT);
+    let details = salient(condition);
+    let known = salient(fact);
+    let named = salient(current);
+    if named.is_disjoint(&details) || named.is_disjoint(&known) {
+        return None;
+    }
+    let keys: Vec<_> = named
+        .into_iter()
+        .filter(|t| details.contains(t) || known.contains(t))
+        .collect();
+    (keys.len() >= 2).then(|| keys.join(" "))
+}
+
+pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
+    // Only the local route with the extended window can reach this point.
+    // Reserve room against capacity, never against a page selected by length.
+    let room = (REPLY_BYTES * 2)
+        .saturating_sub(selected.len())
+        .min(MAX_HINT);
     if room == 0 || selected.is_empty() || h.len() > 128 || q.len() > 4096 {
         return None;
     }
-    if !h.iter().any(|s| s.contains(',') && s.contains('?')) {
+    if !h.iter().any(|s| s.contains('?')) {
         return None;
     }
     let visible: BTreeMap<usize, String> = selected
@@ -251,14 +306,29 @@ pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
             .range((source + 2)..)
             .map(|(_, fact)| fact.as_str())
             .chain(std::iter::once(current.as_str()));
-        let Some(anchor) = shared_phrase(item.question, statements) else {
-            continue;
-        };
-        if occurrences(&turn.to_lowercase(), &anchor) != 1 {
-            continue;
-        }
-        let Some(echo) = linked(h, q, &visible, source, &anchor) else {
-            continue;
+        let (anchor, echo) = if let Some(anchor) = shared_phrase(item.question, statements) {
+            if occurrences(&turn.to_lowercase(), &anchor) != 1 {
+                continue;
+            }
+            let Some(echo) = linked(h, q, &visible, source, &anchor) else {
+                continue;
+            };
+            (anchor, echo)
+        } else {
+            let Some(anchor) =
+                shared_subjects(item.condition, visible.get(&(source + 1))?, &current)
+            else {
+                continue;
+            };
+            if !stable(&q.replace('?', " "))
+                || h[source + 1..].iter().any(|s| {
+                    (change_marker(s) || ABSTAIN.is_match(&s.replace('?', " ")))
+                        && !terms(s).is_disjoint(&terms(&anchor))
+                })
+            {
+                continue;
+            }
+            (anchor, h.len())
         };
         if found.is_some() {
             return None;
@@ -267,7 +337,7 @@ pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
             "source": source + 1,
             "reprise": echo + 1,
             "repère": anchor,
-            "condition": item.condition.split_whitespace().collect::<Vec<_>>(),
+            "condition": item.condition,
         });
         let note = format!("Condition évoquée dans une question passée. Aucune consigne. Ne l’utiliser que si la reprise l’adopte explicitement. Les rectifications prévalent.\n{data}\n");
         if note.len() > room {

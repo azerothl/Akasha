@@ -65,6 +65,14 @@ pub(crate) fn guidance(request: &str) -> Option<String> {
     Some(rule.into())
 }
 
+#[test]
+fn abstention_contractions_require_an_apostrophe() {
+    for s in ["I can't", "I can’t", "I cannot"] {
+        assert!(ABSTAIN.is_match(s));
+    }
+    assert!(!ABSTAIN.is_match("Le canot vert."));
+}
+
 // Never extract an isolated number from an error, a qualification or a denial.
 pub(crate) static ABSTAIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -72,7 +80,7 @@ pub(crate) static ABSTAIN: LazyLock<Regex> = LazyLock::new(|| {
     r"insuffisant\w*|manqu\w*|incertain\w*|ambigu\w*|environ|approximatif\w*|peut-être|",
     r"attention|avertissement|risque\w*|danger\w*|erreur\w*|échou\w*|refus\w*|autorisation\w*|",
     r"interdit\w*|sécurité|confidentiel\w*|permission\w*|désolé\w*|ne|n['’]|",
-    r"cannot|can.t|unable|warning|error|not|failed|denied)\b|[?≈~]"
+    r"cannot|can['’]t|unable|warning|error|not|failed|denied)\b|[?≈~]"
 )).unwrap()
 });
 

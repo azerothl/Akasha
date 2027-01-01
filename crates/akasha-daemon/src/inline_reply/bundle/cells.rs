@@ -308,7 +308,25 @@ impl Cells {
             for (offset, tag) in summaries.iter().enumerate() {
                 write!(prompt, "\n{}. Nouvelle synthèse du bloc {tag}, en une chaîne. Repars de la table corrigée. Utilise au moins une formule sur ses cellules CSV (ligne 1 = en-tête), par exemple @{{B2+B3}}. Dans cette liste, une citation brute indépendante s’écrit @{{fN}}. Aucun nombre en clair.", self.count() + offset + 1).unwrap();
             }
-            write!(prompt, "\nRetourne seulement un tableau JSON de {} éléments dans cet ordre, sans balises ni autres blocs.", self.count() + summaries.len()).unwrap();
+            // Show the exact number and order of primitive slots. Never
+            // supply a plausible answer, table coordinate or source value.
+            let mut shape: Vec<_> = self
+                .0
+                .iter()
+                .map(|issue| {
+                    if literal(issue) {
+                        "<entier>".to_owned()
+                    } else {
+                        r#""<opération sur fN>""#.to_owned()
+                    }
+                })
+                .collect();
+            shape.extend(
+                summaries
+                    .iter()
+                    .map(|_| r#""<texte avec formule sur cellules>""#.to_owned()),
+            );
+            write!(prompt, "\nRetourne seulement un tableau JSON de {} éléments dans cet ordre. Remplace les champs entre chevrons. Pas de clé, de bloc, ni de tableau imbriqué. Respecte ce gabarit :\n[{}]", shape.len(), shape.join(", ")).unwrap();
             return;
         }
         if self.has_literals() {
