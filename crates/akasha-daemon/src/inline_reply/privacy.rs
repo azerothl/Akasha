@@ -65,6 +65,16 @@ static LABEL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl Privacy {
+    /// Apply omissions from both user-authored representations, before
+    /// truncation. Text from attachments must not introduce instructions.
+    pub(crate) fn for_delivery(message: &str, display: Option<&str>) -> Self {
+        let request = crate::api_llm_loop::chat_context::split_input(message, true).request;
+        let public = display
+            .map(|s| crate::api_llm_loop::chat_context::split_input(s, true).request)
+            .filter(|s| *s != request);
+        Self::from_sources(std::iter::once(request).chain(public))
+    }
+
     pub(crate) fn from_sources<'a>(lines: impl IntoIterator<Item = &'a str>) -> Self {
         let mut policy = Self::default();
         for line in lines {

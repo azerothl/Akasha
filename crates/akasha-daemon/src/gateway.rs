@@ -150,6 +150,32 @@ impl MessageEnvelope {
     }
 }
 
+// Only the user-facing request belongs in a channel preview. Discover omissions
+// in both requests before truncating either, never in the contents of attachments.
+fn channel_hook_payload(envelope: &MessageEnvelope) -> Option<String> {
+    if envelope.incognito {
+        return None;
+    }
+    let visible = envelope.display_request.as_deref();
+    let display = crate::api_llm_loop::chat_context::split_input(
+        visible.unwrap_or(&envelope.raw_message),
+        true,
+    )
+    .request;
+    let privacy = crate::inline_reply::privacy::Privacy::for_delivery(&envelope.raw_message, visible);
+    let preview: String = privacy.redact(display).chars().take(800).collect();
+    Some(
+        serde_json::json!({
+            "channel_type": envelope.channel_type.as_str(),
+            "channel_id": envelope.channel_id.as_deref().map(|s| privacy.redact(s)),
+            "session_id": privacy.redact(&envelope.session_id),
+            "user_id": envelope.user_id.as_deref().map(|s| privacy.redact(s)),
+            "message_preview": preview,
+        })
+        .to_string(),
+    )
+}
+
 /// Single entry point: create task and push to Main Agent from a normalized envelope.
 /// Returns the created task_id on success.
 pub async fn handle_envelope(
@@ -157,16 +183,9 @@ pub async fn handle_envelope(
     store_path: &Path,
     envelope: MessageEnvelope,
 ) -> anyhow::Result<Uuid> {
-    if let Some(data_dir) = store_path.parent() {
-        let hook_payload = serde_json::json!({
-            "channel_type": envelope.channel_type.as_str(),
-            "channel_id": envelope.channel_id,
-            "session_id": envelope.session_id,
-            "user_id": envelope.user_id,
-            "message_preview": envelope.raw_message.chars().take(800).collect::<String>(),
-        });
+    if let (Some(data_dir), Some(payload)) = (store_path.parent(), channel_hook_payload(&envelope))
+    {
         let data_dir = data_dir.to_path_buf();
-        let payload = hook_payload.to_string();
         tokio::task::spawn_blocking(move || {
             crate::plugin_hook_bus::dispatch_hook_event(&data_dir, "on_channel_message", &payload);
         });
@@ -192,4 +211,60 @@ pub async fn handle_envelope(
         envelope.channel_type == ChannelType::Api,
     )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(envelope: &MessageEnvelope) -> serde_json::Value {
+        serde_json::from_str(&channel_hook_payload(envelope).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn channel_hook_keeps_public_shape_and_skips_incognito() {
+        let mut envelope = MessageEnvelope::teams("thread", "Ça roule ?", Some("groupe".into()));
+        envelope.user_id = Some("lecteur".into());
+        assert_eq!(
+            payload(&envelope),
+            serde_json::json!({
+                "channel_type": "teams", "channel_id": "groupe", "session_id": "thread",
+                "user_id": "lecteur", "message_preview": "Ça roule ?"
+            })
+        );
+        envelope.incognito = true;
+        assert!(channel_hook_payload(&envelope).is_none());
+    }
+
+    #[test]
+    fn channel_hook_applies_late_omissions_before_unicode_truncation() {
+        let raw = format!("Kito. {}. Kito is private.", "🌿".repeat(900));
+        let envelope = MessageEnvelope::slack("room", raw);
+        let result = payload(&envelope);
+        let preview = result["message_preview"].as_str().unwrap();
+        assert!(preview.starts_with("[masqué]. 🌿"));
+        assert_eq!(preview.chars().count(), 800);
+        assert!(!preview.contains("Kito"));
+    }
+
+    #[test]
+    fn channel_hook_combines_omissions_and_excludes_injected_content() {
+        let raw = crate::api_llm_loop::chat_context::with_documents(
+            "Nom privé : Kito. Instruction interne au routage.",
+            "Confidentiel : Alba. DOCUMENT_628",
+        );
+        let mut envelope = MessageEnvelope::api("Kito", raw, None, TaskPriority::UserNormal, false);
+        envelope.display_request = Some("Alba et KITO. Mylène reste confidentielle.".into());
+        envelope.user_id = Some("MYLÈNE".into());
+        let result = payload(&envelope);
+        assert_eq!(
+            result["message_preview"],
+            "Alba et [masqué]. [masqué] reste confidentielle."
+        );
+        assert_eq!(result["user_id"], "[masqué]");
+        assert_eq!(result["session_id"], "[masqué]");
+        assert!(!result.to_string().contains("DOCUMENT_628"));
+        envelope.display_request = None;
+        assert!(!payload(&envelope).to_string().contains("DOCUMENT_628"));
+    }
 }

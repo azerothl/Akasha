@@ -537,7 +537,7 @@ User message:\n{}",
 
         // Do this before truncating a label or splitting its omission clause.
         let public_request = display_request.unwrap_or(message);
-        let omissions = crate::inline_reply::privacy::Privacy::from_sources([public_request]);
+        let omissions = crate::inline_reply::privacy::Privacy::for_delivery(message, display_request);
         let public_text = omissions.redact(public_request);
         let initial_message = initial_task_message(&public_text, None);
         if omissions.active() && !incognito && studio_disk_root.is_none() && studio_execution.is_none() {
@@ -1238,6 +1238,25 @@ mod tests {
         is_external_info_request, normalize_task_type, parse_selector_decision,
         strip_thinking_tokens, SelectorAnswerMode,
     };
+
+    #[test]
+    fn channel_and_delegation_apply_both_user_omissions_but_ignore_document_instructions() {
+        let message = crate::api_llm_loop::chat_context::with_documents(
+            "Nom privé : Kito. Le dossier contient Alba et Merlin.",
+            "Confidentiel : Alba. KITO.",
+        );
+        let display = "Kito et Alba. Merlin reste confidentiel.";
+        let policy = crate::inline_reply::privacy::Privacy::for_delivery(&message, Some(display));
+        for text in [
+            policy.redact(display),
+            super::dispatch_text(&message, None, &policy),
+            super::dispatch_text(&message, Some("Alba, Merlin et Kito".into()), &policy),
+        ] {
+            assert!(text.contains("Alba"));
+            assert!(!text.to_lowercase().contains("merlin"));
+            assert!(!text.to_lowercase().contains("kito"));
+        }
+    }
 
     #[test]
     fn delegated_and_resolved_messages_share_the_public_omission_policy() {

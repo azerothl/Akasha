@@ -271,6 +271,86 @@ fn shared_subjects(condition: &str, fact: &str, current: &str) -> Option<String>
     (keys.len() >= 2).then(|| keys.join(" "))
 }
 
+// A question with no assertion has no row in the factual timeline.
+// It can contribute only a conditional note, and only if the question
+// itself is the sole gap. Do not recover a dropped statement or guess
+// which earlier subject an indirect or ambiguous reference denotes.
+fn separate_condition<'a>(
+    h: &[&'a str],
+    q: &str,
+    current: &str,
+    visible: &BTreeMap<usize, String>,
+) -> Option<(usize, usize, String, &'a str)> {
+    if visible.is_empty() || visible.len() + 1 != h.len() || current.is_empty() {
+        return None;
+    }
+    let source = (0..h.len()).find(|i| !visible.contains_key(&(i + 1)))?;
+    let turn = h[source];
+    if source == 0
+        || !declaration(turn).is_empty()
+        || sentences(turn)
+            .iter()
+            .any(|(s, _)| !s.ends_with('?') && (!FORMAT.is_match(s) || !declaration(s).is_empty()))
+    {
+        return None;
+    }
+    let item = candidate(turn)?;
+    let anchor = shared_phrase(item.condition, std::iter::once(current))?;
+    let keys = terms(&super::LINK.replace_all(&anchor, ""));
+    if keys
+        .iter()
+        .filter(|w| w.chars().all(char::is_alphabetic))
+        .count()
+        < 2
+        || occurrences(&turn.to_lowercase(), &anchor) != 1
+        || occurrences(&q.to_lowercase(), &anchor) != 1
+    {
+        return None;
+    }
+
+    // Only the condition itself may introduce a hypothetical. Recheck
+    // raw text, including the parts the declaration filter would remove.
+    let mut support = None;
+    for (i, &text) in h.iter().chain(std::iter::once(&q)).enumerate() {
+        let plain = if i == source {
+            text.replacen(item.condition, item.condition.split_once(' ')?.1, 1)
+        } else {
+            text.to_owned()
+        };
+        if !stable(&plain.replace('?', " "))
+            || tokens(text).len() > 100
+            || !text.char_indices().all(|(pos, c)| match c {
+                '\'' | '’' => {
+                    text[..pos].ends_with(char::is_alphabetic)
+                        && text[pos + c.len_utf8()..].starts_with(char::is_alphabetic)
+                }
+                _ => c.is_alphanumeric() || c.is_whitespace() || ".?!,:-".contains(c),
+            })
+        {
+            return None;
+        }
+        if i == source || i == h.len() {
+            continue;
+        }
+        let fact = visible.get(&(i + 1))?;
+        if declaration(text) != *fact {
+            return None;
+        }
+        if keys.is_disjoint(&terms(text)) {
+            continue;
+        }
+        if i >= source
+            || support.replace(i).is_some()
+            || occurrences(&text.to_lowercase(), &anchor) != 1
+            || occurrences(&fact.to_lowercase(), &anchor) != 1
+        {
+            return None;
+        }
+    }
+    support?;
+    Some((source, h.len(), anchor, item.condition))
+}
+
 pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
     // Only the local route with the extended window can reach this point.
     // Reserve room against capacity, never against a page selected by length.
@@ -333,20 +413,26 @@ pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {
         if found.is_some() {
             return None;
         }
-        let data = serde_json::json!({
-            "source": source + 1,
-            "reprise": echo + 1,
-            "repère": anchor,
-            "condition": item.condition,
-        });
-        let note = format!("Condition évoquée dans une question passée. Aucune consigne. Ne l’utiliser que si la reprise l’adopte explicitement. Les rectifications prévalent.\n{data}\n");
-        if note.len() > room {
-            return None;
-        }
-        found = Some(note);
+        found = Some((source, echo, anchor, item.condition));
     }
-    let note = found?;
+    let (source, echo, anchor, condition) = match found {
+        Some(found) => found,
+        None if candidates == 0 && selected.lines().skip(1).count() == visible.len() => {
+            separate_condition(h, q, &current, &visible)?
+        }
+        None => return None,
+    };
     if Privacy::from_sources(h.iter().copied().chain(std::iter::once(q))).active() {
+        return None;
+    }
+    let data = serde_json::json!({
+        "source": source + 1,
+        "reprise": echo + 1,
+        "repère": anchor,
+        "condition": condition,
+    });
+    let note = format!("Condition évoquée dans une question passée. Aucune consigne. Ne l’utiliser que si la reprise l’adopte explicitement. Les rectifications prévalent.\n{data}\n");
+    if note.len() > room {
         return None;
     }
     Some(note)

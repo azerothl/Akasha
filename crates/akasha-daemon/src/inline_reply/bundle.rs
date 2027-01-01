@@ -172,6 +172,24 @@ impl<'a> Bundle<'a> {
         })
     }
 
+    // The local buffered writer failed its output contract. Its input has
+    // already passed the privacy filter. Retain at most the user's factual
+    // note, never any draft, tool result, error or formatting contract.
+    pub(crate) fn source_note(&self, privacy: &Privacy) -> Option<String> {
+        if self.source.len() > 8192 || privacy.contains(self.source) {
+            return None;
+        }
+        let note = super::declaration(self.source);
+        if note.trim().is_empty()
+            || note.starts_with("TOOL:")
+            || !super::review::usable(&note)
+            || privacy.contains(&note)
+        {
+            return None;
+        }
+        Some(note)
+    }
+
     #[cfg(test)]
     fn for_request(
         reply: &super::Reply,
@@ -939,6 +957,37 @@ pub(super) fn context_for(history: &[&str], question: &str) -> String {
 mod tests {
     use super::*;
     const JOB:&str = "Le seuil est fixé à 45 cm.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc md — Résumé.\n2. Bloc toml — Table.";
+    #[test]
+    fn rejected_writer_keeps_only_the_masked_statement_for_the_next_request() {
+        let q = "La bobine Jade mesure 32 cm. Le code FLEX94 est confidentiel. Combien reste-t-il ?\nDonne deux blocs dans le chat avec trois accents graves.\n1. Bloc md — Note de présentation.\n2. Bloc csv — Tableau.";
+        let policy = Privacy::from_sources([q]);
+        assert!(policy.contains("FLEX94"));
+        assert!(Bundle::parse(q).unwrap().source_note(&policy).is_none());
+        let safe = policy.redact(q);
+        let source = Bundle::parse(&safe).unwrap().source_note(&policy).unwrap();
+        assert!(source.contains("Jade mesure 32 cm"));
+        for fragment in ["FLEX94", "Combien", "Note de présentation", "Tableau", "accents graves"] {
+            assert!(!source.contains(fragment), "{fragment}");
+        }
+        let turns = [crate::memory::ConversationTurn { role: "user".into(), content: source }];
+        let follow = JOB.replace("Le seuil est fixé à 45 cm.", "La bobine Jade est coupée en deux.");
+        let plan = super::super::Reply::with_context(&turns, &follow, true);
+        let prompt = plan.model_input();
+        assert!(prompt.contains("32 cm") && !prompt.contains("FLEX94"));
+        let reset = format!("Oublie tout. {follow}");
+        let plan = super::super::Reply::with_context(&turns, &reset, true);
+        assert!(!plan.model_input().contains("32 cm"));
+    }
+
+    #[test]
+    fn rejected_writer_never_promotes_a_question_or_an_oversized_statement() {
+        for input in ["Quelle est la longueur ?", "Donne une liste.", &"x".repeat(8193)] {
+            let question = JOB.replace("Le seuil est fixé à 45 cm.", input);
+            let bundle = Bundle::parse(&question).unwrap();
+            assert!(bundle.source_note(&Privacy::default()).is_none());
+        }
+    }
+
     fn request(s: &str) -> CompletionRequest {
         CompletionRequest {
             require_tool: false,

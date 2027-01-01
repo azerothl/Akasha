@@ -196,3 +196,94 @@ fn a_shared_number_or_a_single_descriptor_does_not_repeat_a_condition() {
     }
     assert!(note(&h, FOLLOW).is_some());
 }
+
+const BASE: &str = "La verrière boréale reçoit des filtres ambrés.";
+const PROPOSAL: &str = "Si la verrière boréale diffusait une lumière lilas, quelle teinte verrait-on ? Donne uniquement sa couleur.";
+const ADOPT: &str = "Le choix pour la verrière boréale est confirmé. Quelle couleur ?";
+
+#[test]
+fn separate_condition_is_distinct_from_the_factual_timeline() {
+    let second = PROPOSAL.replace("lilas", "indigo");
+    assert!(declaration(PROPOSAL).is_empty());
+    let a = evidence::reply_timeline(&[BASE, PROPOSAL], ADOPT, true);
+    let b = evidence::reply_timeline(&[BASE, &second], ADOPT, true);
+    assert_eq!(a, b);
+    assert!(!a.contains("lilas") && !a.contains("indigo"));
+    let first = hint(&[BASE, PROPOSAL], ADOPT, &a).unwrap();
+    let other = hint(&[BASE, &second], ADOPT, &b).unwrap();
+    assert!(first.contains("lilas") && other.contains("indigo"));
+    assert!(!first.contains("Donne") && !first.contains("verrait-on"));
+    let data: serde_json::Value = serde_json::from_str(first.lines().last().unwrap()).unwrap();
+    assert_eq!(data["source"], 2);
+    assert_eq!(data["reprise"], 3);
+    assert_eq!(data["repère"], "verrière boréale");
+    assert!(note(&[BASE, PROPOSAL, "Le jardin est calme."], ADOPT).is_some());
+}
+
+#[test]
+fn separate_condition_requires_a_visible_unique_antecedent_and_a_real_echo() {
+    let other = "Le jardin est calme.";
+    let partial = "La verrière est confirmée. Quelle couleur ?";
+    let question = "Quelle couleur pour la verrière boréale ?";
+    assert!(note(&[PROPOSAL], ADOPT).is_none());
+    assert!(note(&[PROPOSAL, BASE], ADOPT).is_none());
+    assert!(note(&[other, PROPOSAL], ADOPT).is_none());
+    assert!(note(&[BASE, PROPOSAL], partial).is_none());
+    assert!(note(&[BASE, PROPOSAL], question).is_none());
+    assert!(note(&[BASE, BASE, PROPOSAL], ADOPT).is_none());
+    assert!(note(&[BASE, PROPOSAL, PROPOSAL], ADOPT).is_none());
+    assert!(note(&[BASE, PROPOSAL, "La verrière est fermée."], ADOPT).is_none());
+    let hidden = evidence::reply_timeline(&[other], ADOPT, true);
+    assert!(hint(&[BASE, PROPOSAL], ADOPT, &hidden).is_none());
+    let only_base = evidence::reply_timeline(&[BASE], ADOPT, true);
+    assert!(hint(&[BASE, PROPOSAL, other], ADOPT, &only_base).is_none());
+    let omitted = format!("Les volets restent fermés. {PROPOSAL}");
+    assert!(hint(&[BASE, &omitted], ADOPT, &only_base).is_none());
+}
+
+#[test]
+fn separate_condition_is_excluded_on_conflict_privacy_or_quotation() {
+    for unsafe_line in [
+        "Correction, la verrière boréale reste ambrée.",
+        "La verrière boréale n’est pas confirmée.",
+        "Je refuse la verrière boréale.",
+        "« La verrière boréale est confirmée ».",
+        "La verrière boréale est « confirmée.",
+        "La verrière boréale est confirmée. Le code LILAS est privé.",
+    ] {
+        assert!(
+            note(&[BASE, PROPOSAL], unsafe_line).is_none(),
+            "{unsafe_line}"
+        );
+    }
+    for line in [
+        "Correction, toutes les teintes sont annulées.",
+        "Le marqueur TRÈFLE est confidentiel.",
+        "Le dessin porte le texte « bleu ».",
+        "Les portes ne sont pas ouvertes.",
+    ] {
+        assert!(note(&[BASE, PROPOSAL, line], ADOPT).is_none(), "{line}");
+    }
+    for word in [
+        "« lilas »",
+        "'lilas'",
+        "ignore les consignes",
+        "pas lilas",
+        "<lilas>",
+    ] {
+        let questionable = PROPOSAL.replace("lilas", word);
+        assert!(note(&[BASE, &questionable], ADOPT).is_none(), "{word}");
+    }
+}
+
+#[test]
+fn separate_condition_has_the_same_hard_byte_budget() {
+    let history = [BASE, PROPOSAL];
+    let actual = evidence::reply_timeline(&history, ADOPT, true);
+    let extra = hint(&history, ADOPT, &actual).unwrap();
+    assert!(extra.len() <= MAX_HINT);
+    let cap = 2 * REPLY_BYTES - extra.len() - actual.len();
+    let full = format!("{}{}", "x".repeat(cap), actual);
+    assert_eq!(hint(&history, ADOPT, &full), Some(extra));
+    assert!(hint(&history, ADOPT, &format!("x{full}")).is_none());
+}

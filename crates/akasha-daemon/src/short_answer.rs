@@ -655,6 +655,7 @@ pub(crate) async fn run(
         (true, Some(store)) => store.session_budget_error(session_id).await,
         _ => None,
     };
+    let mut rejected_source = None;
     let result = if let Some((answer, _)) = local {
         let answer = match &prefix {
             Some(tag) if verified => crate::memory::continuity::render_prefix(Some(tag), &answer),
@@ -933,6 +934,9 @@ pub(crate) async fn run(
                         stages.repeated = result.is_none() && (repeated || prepared.as_ref()
                             .is_some_and(|p| job.repeated_failure(&decoded, p)));
                         tracing::debug!(accepted = result.is_some(), repeated = stages.repeated, "Document repair");
+                        if result.is_none() && memory.is_some() {
+                            rejected_source = job.source_note(&privacy);
+                        }
                         result.ok_or_else(|| {
                             if stages.repeated {
                                 "La correction conserve le même défaut de validation.".to_owned()
@@ -1015,7 +1019,15 @@ pub(crate) async fn run(
             }
             EventType::TaskCompleted
         }
-        TaskStatus::Failed => EventType::TaskFailed,
+        TaskStatus::Failed => {
+            // Only a completed local generation rejected by the assembler
+            // sets this note. Incognito has no memory. No budget, transport
+            // or cancellation path can manufacture an assistant response.
+            if let (Some(memory), Some(source)) = (memory, rejected_source) {
+                memory.append(session_id, "user", source).await;
+            }
+            EventType::TaskFailed
+        }
         _ => return,
     };
     let mut payload = json!({"task_id":task_id,"response":outcome["response"],"outcome":outcome});
