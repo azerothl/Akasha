@@ -325,6 +325,11 @@ impl SteeringQueueStore {
         session_id: &str,
         explicit: Option<Uuid>,
     ) -> Option<Uuid> {
+        // An implicit request belongs to an already available root. A
+        // short answer or failed startup may never acquire a steering queue.
+        if let Some(id) = self.active_target(session_id, explicit).await {
+            return Some(id);
+        }
         let pending = {
             let starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
             starting
@@ -343,19 +348,20 @@ impl SteeringQueueStore {
         } else {
             explicit
         };
-        let a = self.active.read().await;
-        if let Some(id) = explicit {
-            return a.get(&id).and_then(|m| {
-                if m.session_id == session_id && m.is_root {
-                    Some(id)
-                } else {
-                    None
-                }
-            });
-        }
-        a.iter()
-            .filter(|(_, m)| m.session_id == session_id && m.is_root)
-            .max_by_key(|(_, m)| m.started_at)
+        self.active_target(session_id, explicit).await
+    }
+
+    async fn active_target(&self, session_id: &str, explicit: Option<Uuid>) -> Option<Uuid> {
+        self.active
+            .read()
+            .await
+            .iter()
+            .filter(|(id, task)| {
+                task.session_id == session_id
+                    && task.is_root
+                    && explicit.is_none_or(|target| target == **id)
+            })
+            .max_by_key(|(_, task)| task.started_at)
             .map(|(id, _)| *id)
     }
 
@@ -564,8 +570,10 @@ mod tests {
             .await
             .contains("SOLEIL_9"));
 
-        let setup = store.begin_setup(Uuid::new_v4(), "chat");
-        let (target, ()) = tokio::join!(store.resolve_running_task("chat", None), async {
+        let new_id = Uuid::new_v4();
+        let setup = store.begin_setup(new_id, "chat");
+        assert_eq!(store.resolve_running_task("chat", None).await, Some(id));
+        let (target, ()) = tokio::join!(store.resolve_running_task("chat", Some(new_id)), async {
             tokio::task::yield_now().await;
             drop(setup);
         });

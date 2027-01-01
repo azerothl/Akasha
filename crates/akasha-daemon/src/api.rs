@@ -3608,24 +3608,11 @@ pub(crate) async fn compact_short_term_if_needed(
             let summary = resp.text.trim();
             if !summary.is_empty() {
                 if !short_term
-                    .install_summary(session_id, summary.to_owned(), to_summarize, Some((&token, &old_turns)))
+                    .commit_compaction(session_id, summary.to_owned(), &token, old_turns, tasks_db_path)
                     .await
                 {
                     return;
                 }
-                // Archive only a committed prefix. Recheck after each await that
-                // can let a later omission invalidate the generated summary.
-                let Some(archive_guard) = token.guard().await else { return };
-                let sp = tasks_db_path.to_path_buf();
-                let sid = session_id.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = archive_guard;
-                    let batch: Vec<_> = old_turns.into_iter().enumerate()
-                        .map(|(i, t)| (i, t.role, t.content)).collect();
-                    if let Ok(store) = akasha_store::ConversationArchiveStore::open(&sp) {
-                        let _ = store.archive_turns(&sid, &batch);
-                    }
-                }).await;
                 short_term.increment_compaction_count(session_id).await;
                 tracing::debug!(session_id, to_summarize, "Short-term memory compacted");
                 crate::memory_hierarchical::maybe_run_hierarchical_compaction(

@@ -127,7 +127,7 @@ fn time_of_day(c: &regex::Captures<'_>, context: &str) -> Option<(u32, u32)> {
 
 fn delay() -> &'static Regex {
     rx!(
-        r"(?i)\b(?:(?:dans|d['’]ici|apr[eè]s|au bout de)\s+)?(?:(?:une?\s+)?(demi[- ]heure|quart d['’]heure)|(\d+|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt|trente|quarante|cinquante|soixante)\s*(secondes?|sec|s|minutes?|min|heures?|h|jours?|semaines?)(?:\s*(?:et\s+)?(?:(\d{1,2})\s*(?:min(?:utes?)?)?|demie))?)\b"
+        r"(?i)\b(?:(?:dans|d['’]ici|apr[eè]s|au bout de)\s+)?(?:(?:une?\s+)?(demi[- ]heure|quart d['’]heure)|(\d+|une?|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt|trente|quarante|cinquante|soixante)\s*(secondes?|sec|s|minutes?|min|heures?|h|jours?|semaines?)(?:\s*(?:et\s+)?(?:(\d{1,2})\s*(?:min(?:utes?)?)?|demie|(?:un\s+)?quart|trois\s+quarts))?)\b"
     )
 }
 
@@ -169,10 +169,13 @@ fn seconds(c: &regex::Captures<'_>) -> Option<u64> {
     };
     let minutes = if let Some(m) = c.get(4) {
         m.as_str().parse::<u64>().ok()?
-    } else if c[0].to_lowercase().ends_with("demie") {
-        30
     } else {
-        0
+        match c[0].split_whitespace().next_back()?.to_lowercase().as_str() {
+            "quart" => 15,
+            "demie" => 30,
+            "quarts" => 45,
+            _ => 0,
+        }
     };
     if (scale != 3600 && minutes > 0) || minutes >= 60 {
         return None;
@@ -617,6 +620,7 @@ pub fn parse(text: &str) -> Option<Intent> {
             let continuation = rx!(r"(?i)^[\s,;:/-]*(?:(?:et|ou|[àa])\s+)?");
             let tail = continuation.replace(rest, "");
             let additional = delay().find(&tail).is_some_and(|m| m.start() == 0)
+                || rx!(r"(?i)^(?:moins|plus|quarts?|demi(?:e)?|(?:un|deux|trois|\d+)\s+(?:quarts?|tiers)|[/⁄]\s*\d)\b").is_match(&tail)
                 || (c.get(4).is_some()
                     && rx!(r"(?i)^\s*(?:jours?|semaines?|heures?|h|secondes?|s|sec)\b")
                         .is_match(rest));
@@ -766,6 +770,15 @@ mod tests {
                 2400,
             ),
             ("Rappelle-moi dans 2 h de couper le four.", 7200),
+            (
+                "Rappelle-moi dans une heure et quart de couper le four.",
+                4500,
+            ),
+            ("Rappelle-moi dans 1 h et un quart de couper le four.", 4500),
+            (
+                "Rappelle-moi dans une heure et trois quarts de couper le four.",
+                6300,
+            ),
             ("Rappelle-moi de couper le four dans une demi-heure.", 1800),
             (
                 "Rappelle-moi dans deux heures et demie de couper le four.",
@@ -899,6 +912,8 @@ mod tests {
             "Chaque matin à 6 h rappelle-moi de courir.",
             "Dans deux jours cherche des annonces.",
             "Rappelle-moi dans 0 minute de sortir.",
+            "Rappelle-moi dans une heure moins le quart de sortir.",
+            "Rappelle-moi dans une heure et un tiers de sortir.",
             "Chaque jour à 09:00 et 14:30, surveille les offres.",
             "Dans 1 heure, rappelle-moi de sortir dans 2 heures.",
         ] {

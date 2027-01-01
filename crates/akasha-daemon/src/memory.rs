@@ -257,8 +257,8 @@ impl ShortTermStore {
 
     async fn append_turn(&self, session_id: &str, role: &str, content: String, delivery_id: Option<uuid::Uuid>) {
         // A local answer may be the first operation after restarting the daemon.
-        let writer = self.writer(session_id).await;
-        if writer.is_some() {
+        let writer = self.session_lock(session_id).await.lock_owned().await;
+        if self.persisted(session_id) {
             self.load_if_missing(session_id).await;
         }
         let to_persist = {
@@ -287,10 +287,10 @@ impl ShortTermStore {
                     turns.drain(..excess);
                 }
             }
-            if writer.is_none() { return; }
+            if !self.persisted(session_id) { return; }
             turns.clone()
         };
-        self.persist_turns(session_id, to_persist, writer).await;
+        self.persist_turns(session_id, to_persist, Some(writer)).await;
     }
 
     /// A later omission can apply to an older public statement. Scrub the
@@ -346,30 +346,48 @@ impl ShortTermStore {
     /// Replace the oldest `count` turns with a single "system" summary turn.
     /// Persists to disk when persistence_dir is set.
     pub async fn replace_oldest_with_summary(&self, session_id: &str, summary: String, count: usize) {
-        self.install_summary(session_id, summary, count, None).await;
+        let writer = self.session_lock(session_id).await.lock_owned().await;
+        self.install_summary(session_id, summary, count, writer).await;
     }
 
-    pub(crate) async fn install_summary(
+    /// The prefix and its archive are committed under the same session lock.
+    /// No session data is replaced unless the archive accepted the entire batch.
+    pub(crate) async fn commit_compaction(
         &self,
         session_id: &str,
         summary: String,
-        count: usize,
-        expected: Option<(&CompactionToken, &[ConversationTurn])>,
+        token: &CompactionToken,
+        prefix: Vec<ConversationTurn>,
+        tasks_db: &std::path::Path,
     ) -> bool {
-        let writer = match expected {
-            Some((token, _)) => {
-                let Some(guard) = token.guard().await else { return false };
-                guard
-            }
-            None => self.session_lock(session_id).await.lock_owned().await,
+        let Some(writer) = token.guard().await else { return false };
+        let count = prefix.len();
+        if count == 0 || self.sessions.read().await.get(session_id)
+            .and_then(|turns| turns.get(..count)) != Some(prefix.as_slice())
+        {
+            return false;
+        }
+        let sid = session_id.to_owned();
+        let db = tasks_db.to_path_buf();
+        // Keep ownership in the blocking job even if the caller is cancelled.
+        let archive = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let batch: Vec<_> = prefix.into_iter().enumerate()
+                .map(|(i, turn)| (i, turn.role, turn.content)).collect();
+            akasha_store::ConversationArchiveStore::open(db)?.archive_turns(&sid, &batch)?;
+            Ok(writer)
+        }).await;
+        let Ok(Ok(writer)) = archive else {
+            tracing::warn!("Compaction archive unavailable, retaining conversation turns");
+            return false;
         };
+        self.install_summary(session_id, summary, count, writer).await;
+        true
+    }
+
+    async fn install_summary(&self, session_id: &str, summary: String, count: usize, writer: OwnedMutexGuard<u64>) {
         let to_persist = {
             let mut g = self.sessions.write().await;
-            let Some(turns) = g.get_mut(session_id) else { return false };
-            // Concurrent appends are fine unless they trimmed the prompt prefix.
-            if expected.is_some_and(|(_, old)| turns.get(..count) != Some(old)) {
-                return false;
-            }
+            let Some(turns) = g.get_mut(session_id) else { return };
             // Carry forward only a validated display token. A generated
             // summary is never parsed as a user preference.
             let tag = continuity::prefix(&turns[..count.min(turns.len())], "");
@@ -398,11 +416,10 @@ impl ShortTermStore {
                     content: format!("Start every answer with {tag}."),
                 });
             }
-            if !self.persisted(session_id) { return true; }
+            if !self.persisted(session_id) { return; }
             turns.clone()
         };
         self.persist_turns(session_id, to_persist, Some(writer)).await;
-        true
     }
 
     /// Total estimated tokens for a list of turns.
@@ -580,14 +597,22 @@ mod tests {
             let old = store.get_turns("one").await;
             let unrelated = store.compaction_token("two").await;
             store.redact_context("one", &privacy).await;
-            assert!(!store.install_summary("one", "S83".into(), 1, Some((&pending, &old))).await);
+            let db = dir.path().join(if path.is_none() { "ram.db" } else { "disk.db" });
+            assert!(!store.commit_compaction("one", "S83".into(), &pending, old, &db).await);
+            assert!(!db.exists());
             assert!(unrelated.guard().await.is_some());
             assert_eq!(store.get_turns("one").await[0].content, "Identifiant [masqué]");
 
             let active = store.compaction_token("one").await;
             let current = store.get_turns("one").await;
             store.append("one", "user", "Suite".into()).await;
-            assert!(store.install_summary("one", "Résumé".into(), 1, Some((&active, &current))).await);
+            assert!(!store.commit_compaction("one", "Résumé".into(), &active, current.clone(), dir.path()).await);
+            assert_eq!(store.get_turns("one").await[0], current[0]);
+            assert!(store.commit_compaction("one", "Résumé".into(), &active, current, &db).await);
+            let archived = akasha_store::ConversationArchiveStore::open(&db).unwrap()
+                .search(Some("one"), "", 5).unwrap();
+            assert_eq!(archived.len(), 1);
+            assert_eq!(archived[0].content, "Identifiant [masqué]");
             assert!(active.guard().await.is_some());
             // A second omission between installation and promotion cancels promotion too.
             store.redact_context("one", &privacy).await;

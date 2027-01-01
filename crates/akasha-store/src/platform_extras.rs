@@ -560,13 +560,15 @@ impl ConversationArchiveStore {
 
     pub fn archive_turns(&self, session_id: &str, turns: &[(usize, String, String)]) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
+        let tx = self.conn.unchecked_transaction()?;
         for (idx, role, content) in turns {
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO conversation_archive (session_id, turn_index, role, content, archived_at)
                  VALUES (?1,?2,?3,?4,?5)",
                 params![session_id, *idx as i64, role, content, now],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 

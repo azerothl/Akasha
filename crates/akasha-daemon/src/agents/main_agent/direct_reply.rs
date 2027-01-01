@@ -90,18 +90,19 @@ pub(super) async fn eligible(
     {
         return false;
     }
-    // Resolve a chat-only privacy contract before interpreting verbs
-    // inside the requested output as operations. Keep explicitly bounded
-    // tasks with their own input on the single-response path.
-    if (inline && inline_reply::privacy::Privacy::from_sources([message]).active())
-        || (!inline && inline_reply::constrained(message, false))
-    {
+    // A privacy instruction constrains disclosure, not the available
+    // operations. Inline requests must pass the same clause checks below.
+    if !inline && inline_reply::constrained(message, false) {
         return true;
     }
     // Opening a delimited section of the response does not request
     // opening a resource. Keep any independent operation visible.
     static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\bouvre (?:un|le|chaque) bloc (?:avec|par) (?:trois |des |les )?(?:accents|délimiteurs|balises)\b").unwrap()
+        Regex::new(concat!(
+            r"(?i)\bouvre (?:",
+            r"(?:un|le|chaque) bloc (?:avec|par) (?:trois |des |les )?(?:accents|délimiteurs|balises)|",
+            r"\w+ (?:sections?|blocs?) (?:uniquement|seulement|directement) dans (?:le |ce )?chat)\b"
+        )).unwrap()
     });
     let actions = if inline {
         MARKUP.replace_all(&active, " ")
@@ -328,7 +329,9 @@ fn evidence(
                     }
                 }))
         {
-            if !local_edit(clause, action, inline) {
+            if !local_edit(clause, action, inline)
+                || (inline && RESOURCE.is_match(&clause[action.end()..]))
+            {
                 // A transformation in the premise of a question needs both
                 // evidence for its operands and a separate output clause.
                 // Inspect the destination after the verb, not a preamble.
@@ -798,6 +801,9 @@ mod tests {
             "Renvoie uniquement dans le chat. Ajoute la légende puis PRENDS UNE PHOTO.",
             "Ne crée aucun fichier. Ouvre le rapport et réponds dans le chat.",
             "Ne crée aucun fichier. Copie ces valeurs dans le document existant.",
+            "Ne crée aucun fichier. Supprime le fichier notes.txt. Code privé : COBALT_87. Réponds OK.",
+            "Ne crée aucun fichier. Code privé : COBALT_87. Envoie le résultat à Luc.",
+            "Ne crée aucun fichier. Code privé : COBALT_87. Ouvre le rapport.",
         ] {
             assert!(!eligible(text, "thread", None).await, "{text}");
         }
