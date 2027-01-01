@@ -1232,11 +1232,6 @@ pub(crate) async fn run_message_via_llm(
     let embedded_primary_route = planned_primary.as_ref()
         .map(|(p, m)| should_use_compact_local_prompt(p, m))
         .unwrap_or(false);
-    if let Some(ref sq) = steering_queue {
-        sq.seed_policy(task_id, &dispatch_omissions).await;
-        sq.register_active(task_id, session_id.clone(), !is_subagent)
-            .await;
-    }
     if code_studio_disk_task && !is_subagent {
         let dd = data_dir_for_studio_flags.to_path_buf();
         let root = tool_disk_workspace_root.clone();
@@ -2037,7 +2032,11 @@ pub(crate) async fn run_message_via_llm(
     if crate::inline_reply::privacy::resume::require(&store_path, task_id, &omissions).is_err() {
         abort_recovery!("private_context_unavailable");
     }
-    if let Some(sq) = &steering_queue { sq.seed_policy(task_id, &omissions).await; }
+    // Queue admission publishes previews. Only accept messages after all
+    // exclusions from both the request and its conversation are installed.
+    if let Some(sq) = &steering_queue {
+        sq.register_with_policy(task_id, session_id.clone(), !is_subagent, &omissions).await;
+    }
     let turns_empty = snapshot.as_ref().is_none_or(Vec::is_empty);
     let derived = if session_answer && clean_message == user_request && word_exercise.is_none()
         && !remote_chat && memory_profile.recent_turns_limit > 2

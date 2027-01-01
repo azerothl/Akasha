@@ -223,9 +223,60 @@ fn action() -> &'static Regex {
     )
 }
 
+// Source titles are task data, even when they contain clocks or IANA names.
+// Quoted titles have explicit boundaries. An unquoted title can be followed
+// by a comma, a recurrence or a time introduced by a preposition.
+fn source_title(text: &str) -> Option<std::ops::Range<usize>> {
+    let start = rx!(r"(?i)\s+(?:dans|depuis|parmi)\s+(?:(?:le|la|les|mon|ma)\s+)?(?:fichier|document)\s+(?:local\s+)?").find(text)?.end();
+    let tail = &text[start..];
+    if let Some(quoted) = rx!(r#"^(?:«[^»]+»|"[^"]+")"#).find(tail) {
+        return Some(start..start + quoted.end());
+    }
+    let end = [
+        tail.find([',', ';']),
+        daily().find(tail).map(|m| m.start()),
+        clock()
+            .find_iter(tail)
+            .find(|m| rx!(r"(?i)^[àa]\s").is_match(m.as_str()))
+            .map(|m| m.start()),
+        delay()
+            .captures_iter(tail)
+            .find(relative)
+            .and_then(|c| c.get(0))
+            .map(|m| m.start()),
+        rx!(r"(?i)\s+(?:d[eè]s|[àa] partir de)\s+demain\b")
+            .find(tail)
+            .map(|m| m.start()),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(tail.len());
+    (end > 0).then_some(start..start + end)
+}
+
+fn timing_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut view = std::borrow::Cow::Borrowed(text);
+    if let Some(title) = source_title(text) {
+        view.to_mut().replace_range(title, " ");
+    }
+    view
+}
+
+fn strip_when(text: &str) -> String {
+    if let Some(title) = source_title(text) {
+        let before = strip_schedule(&text[..title.start]);
+        let after = strip_schedule(&text[title.end..]);
+        return format!("{before} {} {after}", text[title].trim())
+            .trim()
+            .to_owned();
+    }
+    strip_schedule(text)
+}
+
 // A duration without a relative marker can be part of the task itself.
 // Remove only the selected schedule, including when it follows the subject.
-fn strip_when(text: &str) -> String {
+fn strip_schedule(text: &str) -> String {
     let mut s = text.to_owned();
     let timing = delay()
         .captures_iter(text)
@@ -518,8 +569,9 @@ pub fn parse(text: &str) -> Option<Intent> {
     if assent().is_match(s) {
         return Some(Intent::Confirm);
     }
-    let is_daily = daily().is_match(s);
-    let is_delay = delay().captures_iter(s).any(|c| relative(&c));
+    let timing = timing_text(s);
+    let is_daily = daily().is_match(&timing);
+    let is_delay = delay().captures_iter(&timing).any(|c| relative(&c));
     if !is_daily && !is_delay {
         return None;
     }
@@ -546,6 +598,7 @@ pub fn parse(text: &str) -> Option<Intent> {
     if topic(text).is_empty() {
         return Some(Intent::Clarify("Quelle tâche faut-il prévoir ?".into()));
     }
+    let s = timing.as_ref();
     if is_delay {
         if rx!(r"(?i)\d[.,]\d|\b[àa] partir").is_match(s)
             || clock()
@@ -631,6 +684,8 @@ pub fn confirms(text: &str, original: &str) -> bool {
         return false;
     };
     let mut body = clean(&s[approval.end()..]).to_owned();
+    let timing = timing_text(s);
+    let s = timing.as_ref();
     match when {
         When::After(secs) => {
             if kind(s) == Some(Kind::Daily)
@@ -850,6 +905,23 @@ mod tests {
             "Dans 1 heure, rappelle-moi de sortir dans 2 heures.",
         ] {
             assert!(!matches!(parse(text), Some(Intent::Create(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn named_sources_are_independent_of_the_schedule() {
+        for (text, title, zone) in [
+            ("Chaque matin à 8 h, recherche les tarifs dans le document local UTC.", "UTC", None),
+            ("Chaque jour à 8 h UTC, recherche les tarifs dans le document local Europe/Paris.", "Europe/Paris", Some("UTC")),
+            ("Recherche les tarifs dans le document local GMT chaque matin à 8 h.", "GMT", None),
+            ("Recherche les tarifs dans le document local «Demain à 9 h GMT» à 8 h UTC chaque jour.", "«Demain à 9 h GMT»", Some("UTC")),
+        ] {
+            assert_eq!(parse(text), Some(Intent::Create(When::Daily {
+                hour: 8, minute: 0, timezone: zone.map(str::to_owned), tomorrow: false,
+            })), "{text}");
+            assert_eq!(topic(text), format!("les tarifs dans le document local {title}"));
+            assert!(confirms(&format!("Je confirme la recherche dans le document local {title}."), text));
+            assert!(!confirms(&format!("Je confirme la recherche dans le document local {title} à 9 h."), text));
         }
     }
 

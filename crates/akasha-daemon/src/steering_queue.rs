@@ -131,7 +131,7 @@ impl SteeringQueueStore {
         item
     }
 
-    pub(crate) async fn seed_policy(&self, id: Uuid, policy: &Privacy) {
+    async fn seed_policy(&self, id: Uuid, policy: &Privacy) {
         if policy.active() {
             self.inner
                 .write()
@@ -243,6 +243,18 @@ impl SteeringQueueStore {
     }
 
     pub async fn register_active(&self, task_id: Uuid, session_id: String, is_root: bool) {
+        self.register_with_policy(task_id, session_id, is_root, &Privacy::default())
+            .await;
+    }
+
+    pub(crate) async fn register_with_policy(
+        &self,
+        task_id: Uuid,
+        session_id: String,
+        is_root: bool,
+        policy: &Privacy,
+    ) {
+        self.seed_policy(task_id, policy).await;
         let mut a = self.active.write().await;
         a.insert(
             task_id,
@@ -362,7 +374,23 @@ mod tests {
                 studio_project_id: None,
             })
             .unwrap();
-        q.register_active(id, "chat".into(), true).await;
+        let history = Privacy::from_sources(["Code privé : SOLEIL_9."]);
+        assert!(q.resolve_running_task("chat", Some(id)).await.is_none());
+        q.register_with_policy(id, "chat".into(), true, &history)
+            .await;
+        let first = q
+            .enqueue_active(
+                id,
+                "chat",
+                QueueMode::FollowUp,
+                "Suite SOLEIL_9".into(),
+                Privacy::default(),
+                &db,
+            )
+            .await
+            .unwrap();
+        assert!(!first.text.contains("SOLEIL_9"));
+        assert!(!q.snapshot(id).await.to_string().contains("SOLEIL_9"));
         let text = "Ne publie pas AZUR_42.";
         let policy = Privacy::from_sources([text]);
         let item = q
