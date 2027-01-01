@@ -9,6 +9,7 @@ pub mod security;
 pub mod service_discovery;
 pub mod spec_dir;
 pub mod spec_loader;
+pub mod updates;
 
 pub use config_merge::{merge_json_fill_missing, merge_yaml_fill_missing};
 pub use env_file::{

@@ -90,11 +90,43 @@ pub struct TaskStore {
 }
 
 impl TaskStore {
-    pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+    fn connect(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
         let conn = crate::memory_protection::open_connection(path)?;
         // Multiple TaskStore connections hit the same file (API + persistence threads); wait on locks
         // instead of failing immediately with SQLITE_BUSY.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    /// Poll an already-persisted task without running schema setup or reading
+    /// its message. Each probe checks the protected connection and the current
+    /// committed status, even if a different worker cancelled the task.
+    pub fn is_running(path: impl AsRef<Path>, id: Uuid) -> anyhow::Result<bool> {
+        let conn = Self::connect(path)?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND status = ?2)",
+            rusqlite::params![id.to_string(), TaskStatus::Running.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Open an existing task after dispatch. The dispatcher has already run
+    /// migrations. Do not repeat schema initialization for each stream event.
+    /// Always recheck memory protection, including across provider awaits.
+    pub fn for_task(path: impl AsRef<Path>, id: Uuid) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        anyhow::ensure!(path.is_file(), "missing task store");
+        let conn = Self::connect(path)?;
+        conn.query_row(
+            "SELECT 1 FROM tasks WHERE id = ?1",
+            [id.to_string()],
+            |_| Ok(()),
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+        let conn = Self::connect(path)?;
         // WAL: readers (API) can proceed while the writer persists; reduces "database is locked" vs rollback journal.
         if let Err(err) = conn.execute_batch("PRAGMA journal_mode=WAL;") {
             eprintln!("warning: failed to enable SQLite WAL mode; continuing without WAL: {err}");
@@ -108,7 +140,8 @@ impl TaskStore {
                 assigned_agent TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                initial_message TEXT
+                initial_message TEXT,
+                requires_private_context INTEGER NOT NULL DEFAULT 0 CHECK (requires_private_context IN (0, 1))
             );
             CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
             CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
@@ -168,6 +201,24 @@ impl TaskStore {
                     [], |r| r.get(0),
                 )?;
                 if migrated == 0 { return Err(error.into()); }
+            }
+        }
+        let has_private_context = || {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='requires_private_context')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        if !has_private_context()? {
+            if let Err(error) = conn.execute(
+                "ALTER TABLE tasks ADD COLUMN requires_private_context INTEGER NOT NULL DEFAULT 0 CHECK (requires_private_context IN (0, 1))",
+                [],
+            ) {
+                // A concurrent opener may have added the column after our probe.
+                if !has_private_context()? {
+                    return Err(error.into());
+                }
             }
         }
         crate::todos::create_task_todos_table(&conn)?;
@@ -401,19 +452,55 @@ impl TaskStore {
     }
 
     pub fn insert(&self, task: &Task) -> anyhow::Result<()> {
-        self.insert_task(task, false).map(|_| ())
+        self.insert_with_private_context(task, false)
+    }
+
+    /// Persist only the requirement for in-memory context, never the omitted values.
+    pub fn insert_with_private_context(&self, task: &Task, private: bool) -> anyhow::Result<()> {
+        self.insert_task(task, false, private).map(|_| ())
+    }
+
+    /// Missing tasks or unreadable flags must not authorize a resume.
+    pub fn requires_private_context(&self, id: Uuid) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT requires_private_context FROM tasks WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// A worker may discover omissions after dispatch. Protect existing descendants
+    /// in the same write so a concurrent child insert is covered in either order.
+    pub fn require_private_context(&self, id: Uuid) -> anyhow::Result<()> {
+        let changed = self.conn.execute(
+            r#"
+            UPDATE tasks SET requires_private_context = 1 WHERE id IN (
+                WITH RECURSIVE lineage(id) AS (
+                    SELECT id FROM tasks WHERE id = ?1
+                    UNION
+                    SELECT child.id FROM tasks child JOIN lineage ON child.parent_task_id = lineage.id
+                )
+                SELECT id FROM lineage
+            )
+            "#,
+            [id.to_string()],
+        )?;
+        anyhow::ensure!(changed > 0, "task not found");
+        Ok(())
     }
 
     /// Register the child and check the parent in one statement.
     pub fn insert_child_if_parent_running(&self, task: &Task) -> anyhow::Result<bool> {
-        self.insert_task(task, true)
+        self.insert_task(task, true, false)
     }
 
-    fn insert_task(&self, task: &Task, require_running_parent: bool) -> anyhow::Result<bool> {
+    fn insert_task(&self, task: &Task, require_running_parent: bool, private: bool) -> anyhow::Result<bool> {
         let changed = self.conn.execute(
             r#"
-            INSERT INTO tasks (id, parent_task_id, status, assigned_agent, created_at, updated_at, initial_message, studio_project_id)
-            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+            INSERT INTO tasks (id, parent_task_id, status, assigned_agent, created_at, updated_at,
+                               initial_message, studio_project_id, requires_private_context)
+            SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                   ?10 OR EXISTS (SELECT 1 FROM tasks WHERE id = ?2 AND requires_private_context = 1)
             WHERE NOT ?9 OR EXISTS (
                 SELECT 1 FROM tasks WHERE id = ?2 AND status IN ('running', 'waiting_user_input')
             )
@@ -428,6 +515,7 @@ impl TaskStore {
                 task.initial_message.as_deref(),
                 task.studio_project_id.as_deref(),
                 require_running_parent,
+                private,
             ],
         )?;
         Ok(changed == 1)
@@ -628,6 +716,141 @@ impl TaskStore {
 mod tests {
     use super::*;
 
+    fn running_task(parent_task_id: Option<Uuid>) -> Task {
+        Task {
+            id: Uuid::new_v4(),
+            parent_task_id,
+            status: TaskStatus::Running,
+            assigned_agent: "conversation".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            initial_message: None,
+            studio_project_id: None,
+        }
+    }
+
+    #[test]
+    fn private_context_is_inherited_at_insert_and_survives_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let store = TaskStore::open(&db).unwrap();
+        let ordinary = running_task(None);
+        store.insert(&ordinary).unwrap();
+        let ordinary_child = running_task(Some(ordinary.id));
+        assert!(store.insert_child_if_parent_running(&ordinary_child).unwrap());
+        // Reject even transiently unprotected rows, including on the guarded insert.
+        store.conn.execute_batch(
+            "CREATE TEMP TRIGGER require_flag BEFORE INSERT ON tasks
+             WHEN NEW.requires_private_context != 1
+             BEGIN SELECT RAISE(ABORT, 'missing private context flag'); END;",
+        ).unwrap();
+        let root = running_task(None);
+        store.insert_with_private_context(&root, true).unwrap();
+        let child = running_task(Some(root.id));
+        store.insert(&child).unwrap();
+        let grandchild = running_task(Some(child.id));
+        assert!(store.insert_child_if_parent_running(&grandchild).unwrap());
+        let sibling = running_task(Some(root.id));
+        store.insert_with_private_context(&sibling, false).unwrap();
+        store.update_status(root.id, TaskStatus::Interrupted).unwrap();
+        let late = running_task(Some(root.id));
+        assert!(!store.insert_child_if_parent_running(&late).unwrap());
+        drop(store);
+
+        let reopened = TaskStore::for_task(&db, root.id).unwrap();
+        for id in [root.id, child.id, grandchild.id, sibling.id] {
+            assert!(reopened.requires_private_context(id).unwrap());
+        }
+        assert!(!reopened.requires_private_context(ordinary.id).unwrap());
+        assert!(!reopened.requires_private_context(ordinary_child.id).unwrap());
+        assert!(reopened.requires_private_context(late.id).is_err());
+        assert!(reopened.require_private_context(late.id).is_err());
+    }
+
+    #[test]
+    fn private_context_upgrade_covers_children_created_before_and_after_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let store = TaskStore::open(&db).unwrap();
+        let parent = running_task(None);
+        let child = running_task(Some(parent.id));
+        let grandchild = running_task(Some(child.id));
+        let other = running_task(None);
+        for task in [&parent, &child, &grandchild, &other] {
+            store.insert(task).unwrap();
+        }
+        let worker = TaskStore::for_task(&db, parent.id).unwrap();
+        assert!(!worker.requires_private_context(parent.id).unwrap());
+        worker.require_private_context(parent.id).unwrap();
+        worker.require_private_context(parent.id).unwrap();
+        let late = running_task(Some(parent.id));
+        assert!(store.insert_child_if_parent_running(&late).unwrap());
+        for id in [parent.id, child.id, grandchild.id, late.id] {
+            assert!(store.requires_private_context(id).unwrap());
+        }
+        assert!(!store.requires_private_context(other.id).unwrap());
+    }
+
+    #[test]
+    fn private_context_migrates_legacy_rows_without_resetting_upgrades() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let legacy = TaskStore::connect(&db).unwrap();
+        legacy.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, parent_task_id TEXT, status TEXT NOT NULL,
+                assigned_agent TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                initial_message TEXT, studio_project_id TEXT, outcome_json TEXT
+            );",
+        ).unwrap();
+        let id = Uuid::new_v4();
+        legacy.execute(
+            "INSERT INTO tasks (id, status, assigned_agent, created_at, updated_at)
+             VALUES (?1, 'running', 'conversation', ?2, ?2)",
+            rusqlite::params![id.to_string(), Utc::now().to_rfc3339()],
+        ).unwrap();
+        drop(legacy);
+        let migrated = TaskStore::open(&db).unwrap();
+        assert!(!migrated.requires_private_context(id).unwrap());
+        migrated.require_private_context(id).unwrap();
+        drop(migrated);
+        let reopened = TaskStore::open(&db).unwrap();
+        assert!(reopened.requires_private_context(id).unwrap());
+        assert_eq!(reopened.get(id).unwrap().unwrap().status, TaskStatus::Running);
+    }
+
+    #[test]
+    fn running_probe_reads_committed_changes_without_migrating_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let writer = TaskStore::connect(&db).unwrap();
+        let id = Uuid::new_v4();
+        assert!(TaskStore::is_running(&db, id).is_err());
+        writer
+            .execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+            .unwrap();
+        assert!(!TaskStore::is_running(&db, id).unwrap());
+        writer
+            .execute("INSERT INTO tasks VALUES (?1, 'running')", [id.to_string()])
+            .unwrap();
+        assert!(TaskStore::is_running(&db, id).unwrap());
+        assert!(!TaskStore::is_running(&db, Uuid::new_v4()).unwrap());
+        for state in ["paused", "running", "cancelled", "unknown"] {
+            writer
+                .execute("UPDATE tasks SET status = ?1", [state])
+                .unwrap();
+            assert_eq!(TaskStore::is_running(&db, id).unwrap(), state == "running");
+        }
+        let columns: i64 = writer
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('tasks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 2);
+    }
+
     #[test]
     fn human_input_extends_existing_lease_only() {
         let directory = tempfile::tempdir().unwrap();
@@ -662,6 +885,33 @@ mod tests {
         assert_eq!(events[0].event_type, "studio_ticket_link");
         assert_eq!(events[0].payload.as_ref(), Some(&link));
         assert_eq!(events.last().unwrap().event_type, "tool_call_finished");
+    }
+
+    #[test]
+    fn dispatched_tasks_reopen_without_migrations_or_implicit_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let id = Uuid::new_v4();
+        assert!(TaskStore::for_task(&db, id).is_err());
+        assert!(!db.exists());
+        let initial = TaskStore::open(&db).unwrap();
+        assert!(TaskStore::for_task(&db, id).is_err());
+        initial.insert(&Task {
+            id,
+            parent_task_id: None,
+            status: TaskStatus::Running,
+            assigned_agent: "conversation".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            initial_message: None,
+            studio_project_id: None,
+        }).unwrap();
+        let store = TaskStore::for_task(&db, id).unwrap();
+        store.insert_event(id, "stage", None, &Utc::now().to_rfc3339()).unwrap();
+        assert!(initial.has_event(id, "stage").unwrap());
+        initial.finalize_outcome(id, TaskStatus::Cancelled, serde_json::json!({})).unwrap();
+        let (actual, _) = store.finalize_outcome(id, TaskStatus::Completed, serde_json::json!({})).unwrap();
+        assert_eq!(actual, TaskStatus::Cancelled);
     }
 
     #[test]

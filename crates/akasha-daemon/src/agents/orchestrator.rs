@@ -1705,6 +1705,8 @@ impl Orchestrator {
                     short_term,
                     execution_mode,
                     preferred_task_type,
+                    task.omissions,
+                    task.incognito,
                 ))
                 .await
                 {
@@ -1733,6 +1735,8 @@ async fn process_root_task(
     short_term: Option<Arc<ShortTermStore>>,
     execution_mode: Option<ExecutionMode>,
     preferred_task_type: Option<String>,
+    omissions: crate::inline_reply::privacy::Privacy,
+    incognito: bool,
 ) -> anyhow::Result<()> {
     if !akasha_core::Role::OrchestratorAgent.can_spawn_agents() {
         anyhow::bail!("RBAC: orchestrator not allowed to spawn agents");
@@ -2210,7 +2214,8 @@ async fn process_root_task(
                 image_data_urls,
                 execution_mode: None,
                 preferred_task_type: None,
-                incognito: false,
+                incognito,
+                omissions: omissions.clone(),
             })
             .await
             .map_err(|_| anyhow::anyhow!("conversation channel closed"))?;
@@ -2583,7 +2588,8 @@ async fn process_root_task(
                         image_data_urls: None,
                         execution_mode: None,
                         preferred_task_type: None,
-                        incognito: false,
+                        incognito,
+                        omissions: omissions.clone(),
                     })
                     .await
                     .is_err()
@@ -2729,7 +2735,8 @@ async fn process_root_task(
                                     image_data_urls: None,
                                     execution_mode: None,
                                     preferred_task_type: None,
-                                    incognito: false,
+                                    incognito,
+                                    omissions: omissions.clone(),
                                 })
                                 .await;
                             let retry_wait = wait_for_child(
@@ -2825,7 +2832,8 @@ Use TOOL: write_file <exact_path> with real, substantive content for each entry 
                                 image_data_urls: None,
                                 execution_mode: None,
                                 preferred_task_type: None,
-                                incognito: false,
+                                incognito,
+                                omissions: omissions.clone(),
                             })
                             .await;
                         let retry_wait = wait_for_child(
@@ -3081,7 +3089,8 @@ Reply with SHORT actionable guidance only: what the user should provide, which p
                                 image_data_urls: None,
                                 execution_mode: None,
                                 preferred_task_type: None,
-                                incognito: false,
+                                incognito,
+                                omissions: omissions.clone(),
                             })
                             .await;
                         let recovery_wait = wait_for_child(
@@ -3227,7 +3236,8 @@ Do not only describe the files — execute the tools."#,
                         image_data_urls: None,
                         execution_mode: None,
                         preferred_task_type: None,
-                        incognito: false,
+                        incognito,
+                        omissions: omissions.clone(),
                     })
                     .await;
                 let remediation_wait = wait_for_child(
@@ -3541,7 +3551,8 @@ Formatting rules (Markdown):
                         image_data_urls: None,
                         execution_mode: None,
                         preferred_task_type: None,
-                        incognito: false,
+                        incognito,
+                        omissions: omissions.clone(),
                     })
                     .await;
                 let refinement_wait = wait_for_child(

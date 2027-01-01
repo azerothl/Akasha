@@ -1,7 +1,12 @@
-use crate::desktop_update_core::{check_release, Channel, CheckedRelease, Offer, PackageVerifier, Release};
+use crate::desktop_update_core::{
+    check_release, Channel, CheckedRelease, Offer, PackageVerifier, Release,
+};
 use semver::Version;
 use serde::Serialize;
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const API: &str = "https://api.github.com/repos/azerothl/Akasha_app/releases";
@@ -21,14 +26,23 @@ pub struct Download {
     filename: String,
 }
 
-fn describe(error: impl std::fmt::Display) -> String { error.to_string() }
+fn describe(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
 
 fn permitted_archive_host(url: &reqwest::Url) -> bool {
     url.scheme() == "https"
         && url.port_or_known_default() == Some(443)
         && url.username().is_empty()
         && url.password().is_none()
-        && matches!(url.host_str(), Some("github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com"))
+        && matches!(
+            url.host_str(),
+            Some(
+                "github.com"
+                    | "release-assets.githubusercontent.com"
+                    | "objects.githubusercontent.com"
+            )
+        )
 }
 
 fn client(archive: bool) -> Result<reqwest::Client, String> {
@@ -49,26 +63,37 @@ fn client(archive: bool) -> Result<reqwest::Client, String> {
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(if archive { 60 * 60 } else { 45 }))
-        .build().map_err(describe)
+        .build()
+        .map_err(describe)
 }
 
 pub async fn inspect_release(
     current: &Version,
     package: Option<&'static str>,
 ) -> Result<Option<CheckedRelease>, String> {
-    let channel = Channel::from_version(&current);
+    let channel = Channel::from_version(current);
     let endpoint = match channel {
         Channel::Stable => format!("{API}/latest"),
         Channel::Preview => format!("{API}?per_page=20"),
     };
-    let mut response = client(false)?.get(endpoint)
+    let mut response = client(false)?
+        .get(endpoint)
         .header("Accept", "application/vnd.github+json")
-        .send().await.map_err(|_| "Could not reach the Akasha release catalogue")?;
+        .send()
+        .await
+        .map_err(|_| "Could not reach the Akasha release catalogue")?;
     if !response.status().is_success() {
-        return Err(format!("Akasha release catalogue returned HTTP {}", response.status().as_u16()));
+        return Err(format!(
+            "Akasha release catalogue returned HTTP {}",
+            response.status().as_u16()
+        ));
     }
     let mut metadata = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Could not read the Akasha release catalogue")? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read the Akasha release catalogue")?
+    {
         if chunk.len() > MAX_METADATA - metadata.len() {
             return Err("The Akasha release catalogue was too large".into());
         }
@@ -90,7 +115,9 @@ async fn verified_cache(root: &Path) -> Result<PathBuf, String> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(describe(error)),
     }
-    let metadata = tokio::fs::symlink_metadata(&directory).await.map_err(describe)?;
+    let metadata = tokio::fs::symlink_metadata(&directory)
+        .await
+        .map_err(describe)?;
     if !metadata.is_dir() || has_redirect(&metadata) {
         return Err("The Desktop update cache is not a regular directory".into());
     }
@@ -122,19 +149,7 @@ fn available_bytes(path: &Path) -> std::io::Result<u64> {
     Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
-#[cfg(windows)]
-fn available_bytes(path: &Path) -> std::io::Result<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::{core::PCWSTR, Win32::Storage::FileSystem::GetDiskFreeSpaceExW};
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut available = 0_u64;
-    // The path is NUL-terminated and the output lives through this call.
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(path.as_ptr()), Some(&mut available), None, None) }
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    Ok(available)
-}
-
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 fn available_bytes(_: &Path) -> std::io::Result<u64> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
@@ -148,7 +163,9 @@ enum CachedArchive {
 
 async fn inspect_cached_archive(path: &Path, offer: &Offer) -> Result<CachedArchive, String> {
     match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() && !has_redirect(&metadata) && metadata.len() == offer.size => {
+        Ok(metadata)
+            if metadata.is_file() && !has_redirect(&metadata) && metadata.len() == offer.size =>
+        {
             let mut file = tokio::fs::File::open(path).await.map_err(describe)?;
             let mut buffer = vec![0_u8; 64 * 1024];
             let mut verifier = PackageVerifier::new(offer);
@@ -161,7 +178,11 @@ async fn inspect_cached_archive(path: &Path, offer: &Offer) -> Result<CachedArch
                     return Ok(CachedArchive::Invalid);
                 }
             }
-            Ok(if verifier.finish().is_ok() { CachedArchive::Verified } else { CachedArchive::Invalid })
+            Ok(if verifier.finish().is_ok() {
+                CachedArchive::Verified
+            } else {
+                CachedArchive::Invalid
+            })
         }
         Ok(_) => Ok(CachedArchive::Invalid),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CachedArchive::Missing),
@@ -169,7 +190,10 @@ async fn inspect_cached_archive(path: &Path, offer: &Offer) -> Result<CachedArch
     }
 }
 
-async fn select_cache_slot(directory: &Path, offer: &Offer) -> Result<(PathBuf, String, bool), String> {
+async fn select_cache_slot(
+    directory: &Path,
+    offer: &Offer,
+) -> Result<(PathBuf, String, bool), String> {
     let identity = format!("v{}-{}", offer.version, &offer.digest[..12]);
     let mut vacant = None;
     for attempt in 0..16 {
@@ -191,7 +215,11 @@ async fn select_cache_slot(directory: &Path, offer: &Offer) -> Result<(PathBuf, 
     if let Some(slot) = vacant {
         return Ok(slot);
     }
-    let filename = format!("{identity}-{}-{}", uuid::Uuid::new_v4().simple(), offer.package);
+    let filename = format!(
+        "{identity}-{}-{}",
+        uuid::Uuid::new_v4().simple(),
+        offer.package
+    );
     Ok((directory.join(&filename), filename, false))
 }
 
@@ -212,15 +240,27 @@ pub async fn ensure_archive(
     if !verified {
         let available = available_bytes(&directory).map_err(describe)?;
         require_download_space(available, offer.size)?;
-        let response = client(true)?.get(&offer.archive_url).send().await
+        let response = client(true)?
+            .get(&offer.archive_url)
+            .send()
+            .await
             .map_err(|_| "Could not download the Desktop update from GitHub")?;
         if response.status() != reqwest::StatusCode::OK || !permitted_archive_host(response.url()) {
-            return Err(format!("Unexpected Desktop package response (HTTP {})", response.status().as_u16()));
+            return Err(format!(
+                "Unexpected Desktop package response (HTTP {})",
+                response.status().as_u16()
+            ));
         }
         stage_archive(response, &directory, &path, offer, &progress).await?;
     }
-    progress(Progress { downloaded: offer.size, total: offer.size });
-    Ok(Download { directory, filename })
+    progress(Progress {
+        downloaded: offer.size,
+        total: offer.size,
+    });
+    Ok(Download {
+        directory,
+        filename,
+    })
 }
 
 async fn stage_archive(
@@ -230,22 +270,38 @@ async fn stage_archive(
     offer: &Offer,
     progress: impl Fn(Progress),
 ) -> Result<(), String> {
-    if response.content_length().is_some_and(|length| length != offer.size) {
+    if response
+        .content_length()
+        .is_some_and(|length| length != offer.size)
+    {
         return Err("The server advertised a different package size".into());
     }
     // Keep the part beside the final archive so publication is an atomic rename/link.
     // On interruption the RAII path is removed; an existing archive is never overwritten.
-    let (file, part) = tempfile::Builder::new().prefix(".akasha-download-")
-        .tempfile_in(directory).map_err(describe)?.into_parts();
+    let (file, part) = tempfile::Builder::new()
+        .prefix(".akasha-download-")
+        .tempfile_in(directory)
+        .map_err(describe)?
+        .into_parts();
     let mut file = tokio::fs::File::from_std(file);
     let mut verifier = PackageVerifier::new(offer);
     let mut last_update = Instant::now();
-    progress(Progress { downloaded: 0, total: offer.size });
-    while let Some(chunk) = response.chunk().await.map_err(|_| "The Desktop update download was interrupted")? {
+    progress(Progress {
+        downloaded: 0,
+        total: offer.size,
+    });
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "The Desktop update download was interrupted")?
+    {
         let count = verifier.add(&chunk)?;
         file.write_all(&chunk).await.map_err(describe)?;
-        if last_update.elapsed() >= Duration::from_millis(250) {
-            progress(Progress { downloaded: count, total: offer.size });
+        if count < offer.size && last_update.elapsed() >= Duration::from_millis(250) {
+            progress(Progress {
+                downloaded: count,
+                total: offer.size,
+            });
             last_update = Instant::now();
         }
     }
@@ -295,13 +351,44 @@ mod tests {
         std::fs::write(&profile, b"saved data").unwrap();
         let cache = verified_cache(&root.path().join("cache")).await.unwrap();
         assert_eq!(cache.file_name().unwrap(), "verified-desktop-updates");
+        #[cfg(unix)]
         assert!(available_bytes(&cache).unwrap() > 0);
-        let mut fixture = tempfile::Builder::new().prefix(".akasha-download-").tempfile_in(&cache).unwrap();
+        let mut fixture = tempfile::Builder::new()
+            .prefix(".akasha-download-")
+            .tempfile_in(&cache)
+            .unwrap();
         std::io::Write::write_all(&mut fixture, b"unpublished test").unwrap();
         let part = fixture.path().to_owned();
         drop(fixture);
         assert!(!part.exists());
         assert_eq!(std::fs::read(&profile).unwrap(), b"saved data");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_redirected_cache_and_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(other.path(), root.path().join("verified-desktop-updates"))
+            .unwrap();
+        assert!(verified_cache(root.path()).await.is_err());
+        let target = other.path().join("target");
+        std::fs::write(&target, b"abc").unwrap();
+        let link = other.path().join("archive");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let offer = Offer {
+            version: "0.13.2".into(),
+            package: "archive.zip",
+            channel: "stable",
+            size: 3,
+            digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+            release_url: String::new(),
+            archive_url: String::new(),
+        };
+        assert_eq!(
+            inspect_cached_archive(&link, &offer).await.unwrap(),
+            CachedArchive::Invalid
+        );
     }
 
     #[test]
@@ -321,14 +408,23 @@ mod tests {
             while reader.read_until(b'\n', &mut line).await.unwrap() > 0 && line != b"\r\n" {
                 line.clear();
             }
-            stream.write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-            ).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
             stream.write_all(body).await.unwrap();
             stream.shutdown().await.unwrap();
         });
-        reqwest::Client::builder().no_proxy().build().unwrap()
-            .get(format!("http://{address}")).send().await.unwrap()
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -347,31 +443,46 @@ mod tests {
         let stale = root.path().join(".akasha-download-stale");
         std::fs::write(&stale, b"preserve").unwrap();
         for response in [
-            b"2\r\nab\r\n".as_slice(),                    // connection interrupted mid-transfer
-            b"2\r\nab\r\n0\r\n\r\n".as_slice(), // complete HTTP response, incomplete archive
+            b"2\r\nab\r\n".as_slice(),            // connection interrupted mid-transfer
+            b"2\r\nab\r\n0\r\n\r\n".as_slice(),   // complete HTTP response, incomplete archive
             b"4\r\nabcd\r\n0\r\n\r\n".as_slice(), // size overflow
-            b"3\r\nabd\r\n0\r\n\r\n".as_slice(), // same size, invalid content
+            b"3\r\nabd\r\n0\r\n\r\n".as_slice(),  // same size, invalid content
         ] {
             let response = synthetic_response(response).await;
-            assert!(stage_archive(response, root.path(), &destination, &offer, |_| {}).await.is_err());
+            assert!(
+                stage_archive(response, root.path(), &destination, &offer, |_| {})
+                    .await
+                    .is_err()
+            );
             assert!(!destination.exists());
             let entries: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
             assert_eq!(entries.len(), 1);
             assert_eq!(std::fs::read(&stale).unwrap(), b"preserve");
         }
         let response = synthetic_response(b"1\r\na\r\n2\r\nbc\r\n0\r\n\r\n").await;
-        stage_archive(response, root.path(), &destination, &offer, |_| {}).await.unwrap();
+        stage_archive(response, root.path(), &destination, &offer, |_| {})
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
-        assert_eq!(inspect_cached_archive(&destination, &offer).await.unwrap(), CachedArchive::Verified);
+        assert_eq!(
+            inspect_cached_archive(&destination, &offer).await.unwrap(),
+            CachedArchive::Verified
+        );
 
         // An existing archive is revalidated; invalid cached data is never accepted or overwritten.
         std::fs::write(&destination, b"bad").unwrap();
-        assert_eq!(inspect_cached_archive(&destination, &offer).await.unwrap(), CachedArchive::Invalid);
+        assert_eq!(
+            inspect_cached_archive(&destination, &offer).await.unwrap(),
+            CachedArchive::Invalid
+        );
         let response = synthetic_response(b"3\r\nabc\r\n0\r\n\r\n").await;
-        assert!(stage_archive(response, root.path(), &destination, &offer, |_| {}).await.is_err());
+        assert!(
+            stage_archive(response, root.path(), &destination, &offer, |_| {})
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&destination).unwrap(), b"bad");
     }
-
 
     #[tokio::test]
     async fn damaged_cache_uses_a_fresh_slot_without_deleting_old_entries() {
@@ -388,13 +499,19 @@ mod tests {
         let (original, _, cached) = select_cache_slot(root.path(), &offer).await.unwrap();
         assert!(!cached);
         std::fs::write(&original, b"wrong").unwrap();
-        let (retry_path, retry_name, cached) = select_cache_slot(root.path(), &offer).await.unwrap();
+        let (retry_path, retry_name, cached) =
+            select_cache_slot(root.path(), &offer).await.unwrap();
         assert!(!cached);
         assert!(retry_name.contains("-retry1-"));
         assert_ne!(original, retry_path);
         let response = synthetic_response(b"3\r\nabc\r\n0\r\n\r\n").await;
-        stage_archive(response, root.path(), &retry_path, &offer, |_| {}).await.unwrap();
+        stage_archive(response, root.path(), &retry_path, &offer, |_| {})
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&original).unwrap(), b"wrong");
-        assert_eq!(select_cache_slot(root.path(), &offer).await.unwrap(), (retry_path, retry_name, true));
+        assert_eq!(
+            select_cache_slot(root.path(), &offer).await.unwrap(),
+            (retry_path, retry_name, true)
+        );
     }
 }

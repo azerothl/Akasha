@@ -230,6 +230,7 @@ fn studio_turn_preference(
 }
 
 pub struct LLMRouter {
+    ollama_status_client: std::sync::OnceLock<reqwest::Client>,
     free_catalog: crate::free_models::FreeCatalog,
     config: Arc<RwLock<RoutingConfig>>,
     fallback: FallbackEngine,
@@ -264,6 +265,7 @@ impl LLMRouter {
         };
         Self {
             config: Arc::new(RwLock::new(config)),
+            ollama_status_client: Default::default(),
             free_catalog: Default::default(),
             fallback,
             metrics,
@@ -284,6 +286,15 @@ impl LLMRouter {
     /// Returns true if the given provider name is registered with the router.
     pub fn is_provider_registered(&self, provider: &str) -> bool {
         self.providers.contains_key(provider)
+    }
+
+    /// Check the registered transport without probing it. Ollama still verifies
+    /// the actual model destination and its consent before each inference.
+    pub fn supports_private_drafts(&self, provider: &str, model: &str) -> bool {
+        provider == "ollama"
+            && !model.contains(":cloud")
+            && !model.ends_with("-cloud")
+            && self.providers.get(provider).is_some_and(|p| p.is_local())
     }
 
     pub fn fallback_enabled(&self) -> bool {
@@ -461,7 +472,18 @@ impl LLMRouter {
             return false;
         }
         let probe = async {
-            let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().ok()?;
+            // Keep the loopback transport hot, but fetch fresh residency status
+            // on every turn. A model can be evicted between two requests.
+            let client = match self.ollama_status_client.get() {
+                Some(client) => client,
+                None => {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build().ok()?;
+                    self.ollama_status_client.get_or_init(|| client)
+                }
+            };
             let mut response = client.get(format!("{}/api/ps", endpoint.trim_end_matches('/')))
                 .send().await.ok()?.error_for_status().ok()?;
             let mut bytes = Vec::new();
@@ -728,6 +750,28 @@ impl LLMRouter {
         entry: &crate::config::RouteEntry,
         chunk_tx: std::sync::mpsc::Sender<String>,
     ) -> Result<CompletionResponse, String> {
+        self.stream_entry(request, entry, chunk_tx, None).await
+    }
+
+    /// One accounted attempt on a pinned route. The caller owns the deadline
+    /// and any repair. Never replay a failed stream as a new completion.
+    pub async fn complete_stream_once(
+        &self,
+        request: &CompletionRequest,
+        entry: &crate::config::RouteEntry,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        remaining: std::time::Duration,
+    ) -> Result<CompletionResponse, String> {
+        self.stream_entry(request, entry, chunk_tx, Some(remaining)).await
+    }
+
+    async fn stream_entry(
+        &self,
+        request: &CompletionRequest,
+        entry: &crate::config::RouteEntry,
+        chunk_tx: std::sync::mpsc::Sender<String>,
+        remaining: Option<std::time::Duration>,
+    ) -> Result<CompletionResponse, String> {
         let guarded = self.strict_entry(request, entry).await?;
         let entry = &guarded;
         let resolve = self.resolve();
@@ -750,7 +794,7 @@ impl LLMRouter {
             .global
             .default_timeout_secs
             .unwrap_or(300);
-        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let timeout = remaining.unwrap_or_else(|| std::time::Duration::from_secs(timeout_secs));
         let mut req = request.clone();
         let model_options = self
             .config
@@ -758,13 +802,36 @@ impl LLMRouter {
             .unwrap_or_else(|e| e.into_inner())
             .model_options
             .clone();
-        entry.apply_config_to_request(&mut req);
+        // Comparison slots use route defaults. Budgeted conversation turns
+        // preserve the caller's thinking mode just like complete_stream_for_usage.
+        if remaining.is_none() {
+            entry.apply_config_to_request(&mut req);
+        }
         prepare_ollama_request(entry, &mut req, &model_options);
         if let Some(limit)=request.max_tokens { req.max_tokens=Some(req.max_tokens.unwrap_or(limit).min(limit)); }
-        provider
+        let started = std::time::Instant::now();
+        let result = provider
             .complete_stream(&req, timeout, Some(entry.model.as_str()), chunk_tx)
-            .await
-            .map_err(|e| crate::provider::format_provider_error(entry.provider.as_str(), &e))
+            .await;
+        if remaining.is_some() {
+            match result {
+                Ok(mut response) => {
+                    response.provider_used = Some(entry.provider.clone());
+                    if let Some(usage) = &response.usage {
+                        response.cost_usd.get_or_insert_with(|| provider.get_cost(usage));
+                    }
+                    self.metrics.record_success(
+                        &entry.provider, &entry.model, started.elapsed().as_millis() as u64,
+                        response.usage.as_ref().map_or(0, |u| u.prompt_tokens + u.completion_tokens),
+                        response.cost_usd.unwrap_or_default(),
+                    );
+                    return Ok(response);
+                }
+                Err(crate::provider::ProviderError::ConsentRequired(_)) => (),
+                Err(_) => self.metrics.record_failure(&entry.provider, &entry.model),
+            }
+        }
+        result.map_err(|e| crate::provider::format_provider_error(entry.provider.as_str(), &e))
     }
 
     /// Set the primary provider/model for a task type (e.g. conversation, code_generation). Applied immediately.
@@ -998,6 +1065,28 @@ impl LLMRouter {
         candle_prompt: Option<String>,
         preference: Option<&crate::config::RouteEntry>,
     ) -> Result<(CompletionResponse, bool), String> {
+        self.stream_for_usage(request, Some(chunk_tx), startup, candle_prompt, preference).await
+    }
+
+    /// First pass only. A capped draft is billable and may be discarded by
+    /// the caller. Transport failures still use the ordinary local retry path.
+    pub async fn complete_private_draft(
+        &self,
+        request: &CompletionRequest,
+        startup: std::time::Duration,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<CompletionResponse, String> {
+        self.stream_for_usage(request, None, startup, None, preference).await.map(|r| r.0)
+    }
+
+    async fn stream_for_usage(
+        &self,
+        request: &CompletionRequest,
+        chunk_tx: Option<std::sync::mpsc::Sender<String>>,
+        startup: std::time::Duration,
+        candle_prompt: Option<String>,
+        preference: Option<&crate::config::RouteEntry>,
+    ) -> Result<(CompletionResponse, bool), String> {
         let task_type = match request.preferred_task_type.as_deref().filter(|s| !s.is_empty()) {
             Some(p) => self.resolve_preferred_task_type(p),
             None => classify_task_type(&request.prompt).0.as_str().to_owned(),
@@ -1042,7 +1131,20 @@ impl LLMRouter {
             .unwrap_or_else(|e| e.into_inner())
             .model_options
             .clone();
-        let task_config = tool_compatible_config(request, task_config, &model_options)?;
+        let mut task_config = tool_compatible_config(request, task_config, &model_options)?;
+        if chunk_tx.is_none() {
+            // A preference can move the configured primary into the fallback chain.
+            // Keep legitimate local retries, never forward a draft to a remote route.
+            let local = |entry: &crate::config::RouteEntry| {
+                self.supports_private_drafts(&entry.provider, &entry.model)
+            };
+            if request.require_tool || request.tools.is_some()
+                || !task_config.primary.as_ref().is_some_and(local)
+            {
+                return Err("Private drafts require a local tool-free route".into());
+            }
+            task_config.fallback.retain(local);
+        }
         // A non-streaming provider goes through a fresh route resolution
         // below, so that path must always use the original request.
         let legacy_request = request;
@@ -1086,28 +1188,25 @@ impl LLMRouter {
                     // Apply route config + Ollama num_ctx (stream path previously skipped this).
                     let mut stream_req = request.clone();
                     prepare_ollama_request(entry, &mut stream_req, &model_options);
-                    // Use a proxy channel to detect whether streaming emitted any chunks before a failure.
-                    // This prevents sending the full fallback text on top of already-streamed partial content.
-                    let chunk_tx_fallback = chunk_tx.clone();
-                    let (proxy_tx, proxy_rx) = std::sync::mpsc::channel::<String>();
-                    let any_chunk_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let flag_bridge = any_chunk_sent.clone();
-                    let real_tx = chunk_tx;
-                    let bridge_handle = tokio::task::spawn_blocking(move || {
-                        for chunk in proxy_rx {
-                            flag_bridge.store(true, std::sync::atomic::Ordering::Relaxed);
-                            let _ = real_tx.send(chunk);
-                        }
-                    });
                     let started = std::time::Instant::now();
-                    match provider
-                        .complete_stream(&stream_req, timeout, Some(&entry.model), proxy_tx)
-                        .await
-                    {
+                    let (result, any_chunk_sent) = if let Some(tx) = chunk_tx.clone() {
+                        // Drain the bridge before deciding whether fallback text can be sent.
+                        let (proxy_tx, proxy_rx) = std::sync::mpsc::channel();
+                        let bridge = tokio::task::spawn_blocking(move || {
+                            let mut sent = false;
+                            for chunk in proxy_rx {
+                                sent = true;
+                                let _ = tx.send(chunk);
+                            }
+                            sent
+                        });
+                        let result = provider.complete_stream(&stream_req, timeout, Some(&entry.model), proxy_tx).await;
+                        (result, bridge.await.unwrap_or(true))
+                    } else {
+                        (provider.complete_private_draft(&stream_req, timeout, Some(&entry.model)).await, false)
+                    };
+                    match result {
                         Ok(mut resp) => {
-                            // proxy_tx was moved into complete_stream and is now dropped.
-                            // Await the bridge so all queued chunks are forwarded before returning.
-                            let _ = bridge_handle.await;
                             resp.provider_used = Some(entry.provider.clone());
                             if let Some(usage) = resp.usage.as_ref() {
                                 resp.cost_usd.get_or_insert_with(|| provider.get_cost(usage));
@@ -1130,27 +1229,26 @@ impl LLMRouter {
                             {
                                 // The unchanged native schema will repeat this parse failure.
                                 // Let the agent repair its transport before trying again.
-                                let _ = bridge_handle.await;
                                 return Err(crate::provider::format_provider_error(&entry.provider, &e));
                             }
                             let context_exceeded = provider_error_is_context_window_exceeded(&e);
+                            // Transport diagnostics may quote private generated content.
+                            let diagnostic = if chunk_tx.is_some() { detail.as_str() } else { "private draft failed" };
                             if context_exceeded {
                                 warn!(
-                                    error = %e,
+                                    error = %diagnostic,
                                     provider = %entry.provider,
                                     model = %entry.model,
                                     "Streaming failed: prompt exceeds this model's context window; falling back to non-streaming chain which may include larger-context providers."
                                 );
                             } else {
                                 warn!(
-                                    error = %e,
+                                    error = %diagnostic,
                                     provider = %entry.provider,
                                     model = %entry.model,
                                     "Streaming failed; falling back to non-streaming completion (retries + fallback providers)"
                                 );
                             }
-                            // Wait for the bridge to drain any already-queued chunks before checking.
-                            let _ = bridge_handle.await;
                             let mut task_config = task_config.clone();
                             let incompatible = request.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                                 && provider_error_is_tool_incompatible(&e);
@@ -1186,8 +1284,8 @@ impl LLMRouter {
                                 .await?;
                             // Only forward the fallback as a chunk if streaming emitted nothing;
                             // otherwise partial chunks + full fallback would duplicate content.
-                            if !any_chunk_sent.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = chunk_tx_fallback.send(response.text.clone());
+                            if let Some(tx) = chunk_tx.filter(|_| !any_chunk_sent) {
+                                let _ = tx.send(response.text.clone());
                             }
                             return Ok((response, canonical_candle_turn));
                         }
@@ -1196,6 +1294,8 @@ impl LLMRouter {
             }
         }
 
+        // A private draft must never be resubmitted to a freshly resolved route.
+        let chunk_tx = chunk_tx.ok_or("Private draft route unavailable")?;
         // Primary does not support streaming: complete then send full text once
         let response = self.complete_for_usage(legacy_request, None, preference).await?;
         let _ = chunk_tx.send(response.text.clone());
@@ -1452,6 +1552,33 @@ mod tests {
         assert_eq!(router.ollama_windows_for_task("code_generation"), [("small".into(), Some(8192))]);
         config.model_options.insert("small".into(), serde_json::from_value(serde_json::json!({"num_ctx": 12288})).unwrap());
         assert_eq!(LLMRouter::new(config).window_for_new_ollama_route("small"), Some(12288));
+    }
+
+    #[test]
+    fn private_drafts_follow_the_registered_ollama_transport() {
+        use crate::provider::OllamaProvider;
+
+        let mut router = LLMRouter::new(RoutingConfig::default_config());
+        assert!(!router.supports_private_drafts("ollama", "local"));
+        for (endpoint, allowed) in [
+            ("http://127.0.0.1:11434", true),
+            ("https://ollama.example.invalid", false),
+            ("http://[::1]:11434", true),
+        ] {
+            router.register_provider(Arc::new(OllamaProvider::new(Some(endpoint.into()))));
+            assert_eq!(router.supports_private_drafts("ollama", "local"), allowed);
+        }
+    }
+
+    #[test]
+    fn private_drafts_reject_cloud_names_even_on_loopback() {
+        let mut router = LLMRouter::new(RoutingConfig::default_config());
+        router.register_provider(Arc::new(crate::provider::OllamaProvider::new(None)));
+        assert!(router.supports_private_drafts("ollama", "model:9b"));
+        for name in ["model:cloud", "model:cloud-latest", "model:9b-cloud"] {
+            assert!(!router.supports_private_drafts("ollama", name));
+        }
+        assert!(!router.supports_private_drafts("openai", "model:9b"));
     }
 
     #[test]
@@ -1738,6 +1865,37 @@ fn ollama_model_missing(entries: &[serde_json::Value], model: &str) -> bool {
 mod ollama_startup_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn reused_status_transport_still_detects_eviction() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = LLMRouter::new(serde_json::from_value(json!({
+            "providers": {"ollama": {"base_url":base}}
+        })).unwrap());
+        let server = tokio::spawn(async move {
+            for body in [r#"{"models":[{"name":"demo:latest"}]}"#, r#"{"models":[]}"#] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("GET /api/ps "));
+                while line != "\r\n" {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        assert!(!router.ollama_model_is_cold("ollama", "demo").await);
+        assert!(router.ollama_model_is_cold("ollama", "demo").await);
+        server.await.unwrap();
+    }
 
     #[test]
     fn startup_probe_distinguishes_the_requested_model_from_other_loaded_models() {

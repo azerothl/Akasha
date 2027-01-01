@@ -21,6 +21,7 @@ pub async fn maybe_run_hierarchical_compaction(
     session_id: &str,
     max_context_tokens: usize,
 ) {
+    let token = short_term.compaction_token(session_id).await;
     let turns = short_term.get_turns(session_id).await;
     if turns.len() < 6 {
         return;
@@ -74,7 +75,9 @@ pub async fn maybe_run_hierarchical_compaction(
         let l1_summary_owned = l1_summary.clone();
         let turn_count = turns.len();
         let token_estimate = max_context_tokens / 10;
+        let Some(guard) = token.guard().await else { return };
         if tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let source = if trigger_l2 {
                 "session_checkpoint_l2"
             } else {

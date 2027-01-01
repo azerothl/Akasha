@@ -545,10 +545,15 @@ impl<'de> Deserialize<'de> for StrictJson {
     }
 }
 
+/// Parse structured output without allowing later keys to shadow earlier ones.
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    serde_json::from_slice(bytes).map(|StrictJson(value)| value)
+}
+
 fn read_json(root: &Path, path: &Path, policy: &ToolsPolicy) -> Result<Value> {
     let bytes = read_scoped(root, path, policy)?;
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-    let StrictJson(value) = serde_json::from_slice(bytes).with_context(|| {
+    let value = parse_strict_json(bytes).with_context(|| {
         format!(
             "JSON invalide pendant la vérification de {}.",
             display_path(path)

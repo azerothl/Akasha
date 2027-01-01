@@ -1,9 +1,10 @@
 //! Memory model (spec 06): short-term (session), persisted per session when persistence_dir is set; compaction when over context, optional long-term.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 mod history;
 pub(crate) mod continuity;
@@ -18,8 +19,11 @@ pub fn is_safe_session_id(session_id: &str) -> bool {
 }
 
 /// One turn in the conversation (user or assistant).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationTurn {
+    /// Stable only for scheduler deliveries. Old sessions have no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<uuid::Uuid>,
     pub role: String, // "user" | "assistant" | "system"
     pub content: String,
 }
@@ -101,6 +105,8 @@ pub const MAX_COMPACTIONS_PER_SESSION: u32 = 5;
 pub struct ShortTermStore {
     /// session_id -> list of turns (oldest first)
     sessions: RwLock<HashMap<String, Vec<ConversationTurn>>>,
+    // Process-local only, separate from transcript, memory indexing and session forks.
+    chat_documents: RwLock<VecDeque<(String, Vec<crate::chat_attachments::ChatDocument>)>>,
     /// session_id -> number of compactions already done this session (ceiling to avoid infinite compaction loops).
     compaction_count: RwLock<HashMap<String, u32>>,
     pub max_turns_per_session: usize,
@@ -108,17 +114,27 @@ pub struct ShortTermStore {
     pub compaction_trigger_ratio: f64,
     /// If set, all sessions are saved to this dir as {session_id}.json; day-* is loaded at startup, others on demand.
     persistence_dir: Option<PathBuf>,
+    /// Only the lock lookup is shared. Never hold the registry or sessions over disk I/O.
+    writers: Mutex<HashMap<String, Weak<Mutex<u64>>>>,
+}
+
+// A compaction keeps the session's writer alive, but never locked during model I/O.
+// Redaction and deletion invalidate all pending summaries, even after installation.
+pub(crate) struct CompactionToken {
+    lock: Arc<Mutex<u64>>,
+    revision: u64,
+}
+
+impl CompactionToken {
+    pub(crate) async fn guard(&self) -> Option<OwnedMutexGuard<u64>> {
+        let guard = self.lock.clone().lock_owned().await;
+        (*guard == self.revision).then_some(guard)
+    }
 }
 
 impl ShortTermStore {
     pub fn new(max_turns_per_session: usize, compaction_trigger_ratio: f64) -> Self {
-        Self {
-            sessions: RwLock::new(HashMap::new()),
-            compaction_count: RwLock::new(HashMap::new()),
-            max_turns_per_session,
-            compaction_trigger_ratio,
-            persistence_dir: None,
-        }
+        Self::with_persistence(max_turns_per_session, compaction_trigger_ratio, None)
     }
 
     /// New with optional persistence: when persistence_dir is Some, day-* sessions are persisted to JSON files.
@@ -129,10 +145,32 @@ impl ShortTermStore {
     ) -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            chat_documents: RwLock::new(VecDeque::new()),
             compaction_count: RwLock::new(HashMap::new()),
             max_turns_per_session,
             compaction_trigger_ratio,
             persistence_dir,
+            writers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) async fn chat_documents_for(
+        &self, session_id: &str, request: &str,
+    ) -> Vec<crate::chat_attachments::ChatDocument> {
+        self.chat_documents.read().await.iter().find(|(id, _)| id == session_id)
+            .map(|(_, documents)| crate::chat_attachments::relevant(request, documents))
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn set_chat_documents(
+        &self, session_id: &str, documents: Vec<crate::chat_attachments::ChatDocument>,
+    ) {
+        if !is_safe_session_id(session_id) { return }
+        let mut entries = self.chat_documents.write().await;
+        entries.retain(|(id, _)| id != session_id);
+        entries.push_back((session_id.to_owned(), documents));
+        if entries.len() > crate::chat_attachments::MAX_CACHED_SESSIONS {
+            entries.pop_front();
         }
     }
 
@@ -191,14 +229,39 @@ impl ShortTermStore {
         (c / div).ceil() as usize
     }
 
-    async fn ensure_loaded(&self, session_id: &str) {
-        if self.persistence_dir.is_some() && !self.sessions.read().await.contains_key(session_id) {
-            self.load_session_from_disk(session_id).await;
+    // Take the session lock before reading or mutating a persisted session.
+    // Locking only the write would allow an older snapshot to overtake a redaction.
+    async fn session_lock(&self, session_id: &str) -> Arc<Mutex<u64>> {
+        let mut writers = self.writers.lock().await;
+        writers.retain(|_, lock| lock.strong_count() > 0);
+        writers.get(session_id).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(0));
+            writers.insert(session_id.to_owned(), Arc::downgrade(&lock));
+            lock
+        })
+    }
+
+    fn persisted(&self, session_id: &str) -> bool {
+        self.persistence_dir.is_some() && is_safe_session_id(session_id)
+    }
+
+    async fn writer(&self, session_id: &str) -> Option<OwnedMutexGuard<u64>> {
+        if !self.persisted(session_id) {
+            return None;
         }
+        Some(self.session_lock(session_id).await.lock_owned().await)
+    }
+
+    pub(crate) async fn compaction_token(&self, session_id: &str) -> CompactionToken {
+        let lock = self.session_lock(session_id).await;
+        let revision = *lock.lock().await;
+        CompactionToken { lock, revision }
     }
 
     pub async fn get_turns(&self, session_id: &str) -> Vec<ConversationTurn> {
-        self.ensure_loaded(session_id).await;
+        if self.persistence_dir.is_some() && !self.sessions.read().await.contains_key(session_id) {
+            self.load_session_from_disk(session_id).await;
+        }
         let g = self.sessions.read().await;
         g.get(session_id)
             .cloned()
@@ -208,12 +271,24 @@ impl ShortTermStore {
     /// Append a turn and trim if over max_turns_per_session.
     /// When persistence_dir is set, the session is persisted to disk.
     pub async fn append(&self, session_id: &str, role: &str, content: String) {
+        self.append_turn(session_id, role, content, None).await;
+    }
+
+    pub(crate) async fn append_delivery(&self, session_id: &str, content: String, id: uuid::Uuid) {
+        self.append_turn(session_id, "assistant", content, Some(id)).await;
+    }
+
+    async fn append_turn(&self, session_id: &str, role: &str, content: String, delivery_id: Option<uuid::Uuid>) {
         // A local answer may be the first operation after restarting the daemon.
-        self.ensure_loaded(session_id).await;
+        let writer = self.session_lock(session_id).await.lock_owned().await;
+        if self.persisted(session_id) {
+            self.load_if_missing(session_id).await;
+        }
         let to_persist = {
             let mut g = self.sessions.write().await;
             let turns = g.entry(session_id.to_string()).or_default();
             turns.push(ConversationTurn {
+                delivery_id,
                 role: role.to_string(),
                 content,
             });
@@ -226,6 +301,7 @@ impl ShortTermStore {
                     turns.drain(..=excess);
                     if let Some(tag) = tag {
                         turns.insert(0, ConversationTurn {
+                            delivery_id: None,
                             role: "format".into(),
                             content: format!("Start every answer with {tag}."),
                         });
@@ -234,40 +310,114 @@ impl ShortTermStore {
                     turns.drain(..excess);
                 }
             }
-            if self.persistence_dir.is_some() {
-                turns.clone()
-            } else {
-                Vec::new()
-            }
+            if !self.persisted(session_id) { return; }
+            turns.clone()
         };
-        if !to_persist.is_empty() {
-            if let Some(ref dir) = self.persistence_dir {
-                if is_safe_session_id(session_id) {
-                    let path = dir.join(format!("{}.json", session_id));
-                    if let Ok(json) = serde_json::to_string(&to_persist) {
-                        let _ = tokio::fs::create_dir_all(dir).await;
-                        let _ = tokio::fs::write(&path, json).await;
-                    }
+        self.persist_turns(session_id, to_persist, Some(writer)).await;
+    }
+
+    /// A later omission can apply to an older public statement. Scrub the
+    /// working context, including replies, without keeping a copy of the value.
+    pub(crate) async fn redact_context(&self, session_id: &str, privacy: &crate::inline_reply::privacy::Privacy) {
+        if !privacy.active() { return; }
+        let mut writer = self.session_lock(session_id).await.lock_owned().await;
+        *writer += 1;
+        if self.persisted(session_id) {
+            self.load_if_missing(session_id).await;
+        }
+        let snapshot = {
+            let mut sessions = self.sessions.write().await;
+            let Some(turns) = sessions.get_mut(session_id) else { return };
+            let mut changed = false;
+            for turn in turns.iter_mut() {
+                if privacy.contains(&turn.content) {
+                    turn.content = privacy.redact(&turn.content);
+                    changed = true;
                 }
             }
+            if !changed || !self.persisted(session_id) { return; }
+            turns.clone()
+        };
+        self.persist_turns(session_id, snapshot, Some(writer)).await;
+    }
+
+    async fn persist_turns(
+        &self,
+        session_id: &str,
+        turns: Vec<ConversationTurn>,
+        writer: Option<OwnedMutexGuard<u64>>,
+    ) {
+        let (Some(dir), Some(writer)) = (self.persistence_dir.clone(), writer) else { return };
+        if turns.is_empty() { return; }
+        let path = dir.join(format!("{session_id}.json"));
+        // A cancelled async caller cannot stop an in-flight filesystem write.
+        // Keep ownership of the lock until the replacement itself is complete.
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let _writer = writer;
+            std::fs::create_dir_all(&dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(&serde_json::to_vec(&turns)?)?;
+            file.persist(path)?;
+            Ok(())
+        }).await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("Failed to persist short-term session");
         }
     }
 
     /// Replace the oldest `count` turns with a single "system" summary turn.
     /// Persists to disk when persistence_dir is set.
     pub async fn replace_oldest_with_summary(&self, session_id: &str, summary: String, count: usize) {
+        let writer = self.session_lock(session_id).await.lock_owned().await;
+        self.install_summary(session_id, summary, count, writer).await;
+    }
+
+    /// The prefix and its archive are committed under the same session lock.
+    /// No session data is replaced unless the archive accepted the entire batch.
+    pub(crate) async fn commit_compaction(
+        &self,
+        session_id: &str,
+        summary: String,
+        token: &CompactionToken,
+        prefix: Vec<ConversationTurn>,
+        tasks_db: &std::path::Path,
+    ) -> bool {
+        let Some(writer) = token.guard().await else { return false };
+        let count = prefix.len();
+        if count == 0 || self.sessions.read().await.get(session_id)
+            .and_then(|turns| turns.get(..count)) != Some(prefix.as_slice())
+        {
+            return false;
+        }
+        let sid = session_id.to_owned();
+        let db = tasks_db.to_path_buf();
+        // Keep ownership in the blocking job even if the caller is cancelled.
+        let archive = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let batch: Vec<_> = prefix.into_iter().enumerate()
+                .map(|(i, turn)| (i, turn.role, turn.content)).collect();
+            akasha_store::ConversationArchiveStore::open(db)?.archive_turns(&sid, &batch)?;
+            Ok(writer)
+        }).await;
+        let Ok(Ok(writer)) = archive else {
+            tracing::warn!("Compaction archive unavailable, retaining conversation turns");
+            return false;
+        };
+        self.install_summary(session_id, summary, count, writer).await;
+        true
+    }
+
+    async fn install_summary(&self, session_id: &str, summary: String, count: usize, writer: OwnedMutexGuard<u64>) {
         let to_persist = {
             let mut g = self.sessions.write().await;
-            let turns = match g.get_mut(session_id) {
-                Some(t) => t,
-                None => return,
-            };
+            let Some(turns) = g.get_mut(session_id) else { return };
             // Carry forward only a validated display token. A generated
             // summary is never parsed as a user preference.
             let tag = continuity::prefix(&turns[..count.min(turns.len())], "");
             if count >= turns.len() {
                 turns.clear();
                 turns.push(ConversationTurn {
+                    delivery_id: None,
                     role: "system".to_string(),
                     content: summary,
                 });
@@ -276,6 +426,7 @@ impl ShortTermStore {
                 turns.insert(
                     0,
                     ConversationTurn {
+                        delivery_id: None,
                         role: "system".to_string(),
                         content: format!("Summary of previous conversation: {}", summary),
                     },
@@ -283,27 +434,15 @@ impl ShortTermStore {
             }
             if let Some(tag) = tag {
                 turns.insert(1, ConversationTurn {
+                    delivery_id: None,
                     role: "format".into(),
                     content: format!("Start every answer with {tag}."),
                 });
             }
-            if self.persistence_dir.is_some() {
-                turns.clone()
-            } else {
-                Vec::new()
-            }
+            if !self.persisted(session_id) { return; }
+            turns.clone()
         };
-        if !to_persist.is_empty() {
-            if let Some(ref dir) = self.persistence_dir {
-                if is_safe_session_id(session_id) {
-                    let path = dir.join(format!("{}.json", session_id));
-                    if let Ok(json) = serde_json::to_string(&to_persist) {
-                        let _ = tokio::fs::create_dir_all(dir).await;
-                        let _ = tokio::fs::write(&path, json).await;
-                    }
-                }
-            }
-        }
+        self.persist_turns(session_id, to_persist, Some(writer)).await;
     }
 
     /// Total estimated tokens for a list of turns.
@@ -379,7 +518,13 @@ impl ShortTermStore {
 
     /// Load a session from disk ({session_id}.json). Used on demand in get_turns for any session; day-* can also be loaded at startup via load_day_from_disk.
     pub async fn load_session_from_disk(&self, session_id: &str) {
-        if !is_safe_session_id(session_id) {
+        let Some(_writer) = self.writer(session_id).await else { return };
+        self.load_if_missing(session_id).await;
+    }
+
+    // Caller holds the session writer, including across a cold start or deletion.
+    async fn load_if_missing(&self, session_id: &str) {
+        if self.sessions.read().await.contains_key(session_id) {
             return;
         }
         let dir = match &self.persistence_dir {
@@ -398,7 +543,6 @@ impl ShortTermStore {
             return;
         }
         let mut g = self.sessions.write().await;
-        // A concurrent first append may already have populated this session.
         g.entry(session_id.to_string()).or_insert(turns);
     }
 
@@ -426,17 +570,23 @@ impl ShortTermStore {
         if !is_safe_session_id(session_id) {
             return false;
         }
+        let mut writer = self.session_lock(session_id).await.lock_owned().await;
+        *writer += 1;
         {
             let mut g = self.sessions.write().await;
             g.remove(session_id);
         }
+        self.chat_documents.write().await.retain(|(id, _)| id != session_id);
         {
             let mut g = self.compaction_count.write().await;
             g.remove(session_id);
         }
-        if let Some(ref dir) = self.persistence_dir {
+        if let Some(dir) = &self.persistence_dir {
             let path = dir.join(format!("{}.json", session_id));
-            let _ = tokio::fs::remove_file(path).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                std::fs::remove_file(path)
+            }).await;
         }
         true
     }
@@ -446,8 +596,153 @@ impl ShortTermStore {
 mod tests {
     use super::{ConversationTurn, ShortTermStore};
 
+    #[tokio::test]
+    async fn later_omission_covers_prior_turns_in_only_one_session() {
+        let store = ShortTermStore::new(10, 0.8);
+        for id in ["one", "two"] {
+            store.append(id, "user", "Identifiant S83, couleur cuivre".into()).await;
+            store.append(id, "assistant", "S83".into()).await;
+        }
+        let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+        store.redact_context("one", &privacy).await;
+        assert!(store.get_turns("one").await.iter().all(|t| !privacy.contains(&t.content)));
+        assert!(store.get_turns("one").await[0].content.contains("cuivre"));
+        assert_eq!(store.get_turns("two").await[1].content, "S83");
+    }
+
+    #[tokio::test]
+    async fn redaction_invalidates_pending_installation_and_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [None, Some(dir.path().to_owned())] {
+            let store = ShortTermStore::with_persistence(10, 0.8, path.clone());
+            let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+            store.append("one", "user", "Identifiant S83".into()).await;
+            let pending = store.compaction_token("one").await;
+            let old = store.get_turns("one").await;
+            let unrelated = store.compaction_token("two").await;
+            store.redact_context("one", &privacy).await;
+            let db = dir.path().join(if path.is_none() { "ram.db" } else { "disk.db" });
+            assert!(!store.commit_compaction("one", "S83".into(), &pending, old, &db).await);
+            assert!(!db.exists());
+            assert!(unrelated.guard().await.is_some());
+            assert_eq!(store.get_turns("one").await[0].content, "Identifiant [masqué]");
+
+            let active = store.compaction_token("one").await;
+            let current = store.get_turns("one").await;
+            store.append("one", "user", "Suite".into()).await;
+            assert!(!store.commit_compaction("one", "Résumé".into(), &active, current.clone(), dir.path()).await);
+            assert_eq!(store.get_turns("one").await[0], current[0]);
+            assert!(store.commit_compaction("one", "Résumé".into(), &active, current, &db).await);
+            let archived = akasha_store::ConversationArchiveStore::open(&db).unwrap()
+                .search(Some("one"), "", 5).unwrap();
+            assert_eq!(archived.len(), 1);
+            assert_eq!(archived[0].content, "Identifiant [masqué]");
+            assert!(active.guard().await.is_some());
+            // A second omission between installation and promotion cancels promotion too.
+            store.redact_context("one", &privacy).await;
+            assert!(active.guard().await.is_none());
+            assert_eq!(store.get_turns("one").await[1].content, "Suite");
+            if path.is_some() {
+                let restored = ShortTermStore::with_persistence(10, 0.8, path);
+                assert_eq!(restored.get_turns("one").await, store.get_turns("one").await);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_writes_preserve_redaction_and_new_turns_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ShortTermStore::with_persistence(10, 0.8, Some(dir.path().to_owned()));
+        let store = open();
+        store.append("one", "user", "Identifiant S83".into()).await;
+        let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+        let gate = store.writer("one").await.unwrap();
+        // Poll all three operations in order before releasing the writer.
+        // No sleeps or assumptions about the filesystem's relative speed.
+        let pending = async {
+            tokio::join!(
+                biased;
+                store.append("one", "assistant", "S83".into()),
+                store.redact_context("one", &privacy),
+                store.append("one", "user", "Suite".into()),
+            );
+        };
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a session write bypassed its lock"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(store.get_turns("one").await.len(), 1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.append("two", "user", "S83".into()),
+        ).await.expect("unrelated session blocked");
+        drop(gate);
+        pending.await;
+
+        let restored = open();
+        let turns = restored.get_turns("one").await;
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].content, "Identifiant [masqué]");
+        assert_eq!(turns[1].content, "[masqué]");
+        assert_eq!(turns[2].content, "Suite");
+        assert_eq!(restored.get_turns("two").await[0].content, "S83");
+    }
+
+    #[tokio::test]
+    async fn session_deletion_orders_compaction_before_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ShortTermStore::with_persistence(10, 0.8, Some(dir.path().to_owned()));
+        let store = open();
+        store.append("one", "user", "Ancien".into()).await;
+        let (_, deleted, _) = tokio::join!(
+            biased;
+            store.replace_oldest_with_summary("one", "Résumé".into(), 1),
+            store.delete_session("one"),
+            store.append("one", "user", "Nouveau".into()),
+        );
+        assert!(deleted);
+        let turns = open().get_turns("one").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "Nouveau");
+        assert!(ShortTermStore::new(10, 0.8).writer("one").await.is_none());
+    }
+
     fn turn(role: &str, content: &str) -> ConversationTurn {
-        ConversationTurn { role: role.into(), content: content.into() }
+        ConversationTurn { delivery_id: None, role: role.into(), content: content.into() }
+    }
+
+    #[tokio::test]
+    async fn chat_upload_cache_is_per_session_and_not_transcript_or_disk() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShortTermStore::with_persistence(10, 0.8, Some(dir.path().into()));
+        let parsed = |sentinel| crate::chat_attachments::parse(Some(&serde_json::json!([{
+            "name": "reference.txt",
+            "mime_type": "text/plain",
+            "content_base64": base64::engine::general_purpose::STANDARD.encode(sentinel),
+        }]))).unwrap().documents;
+        store.set_chat_documents("a", parsed("AMBRE-5728")).await;
+        store.set_chat_documents("b", parsed("CITRINE-3924")).await;
+        store.append("a", "user", "Lis le document joint.".into()).await;
+        let a = crate::chat_attachments::context(&store.chat_documents_for("a", "Quel est le code du document joint ?").await);
+        assert!(a.contains("AMBRE-5728"));
+        assert!(!a.contains("CITRINE-3924"));
+        assert!(store.chat_documents_for("new-thread", "Quel est le code du document joint ?").await.is_empty());
+        assert!(!std::fs::read_to_string(dir.path().join("a.json")).unwrap().contains("AMBRE-5728"));
+        assert!(ShortTermStore::with_persistence(10, 0.8, Some(dir.path().into()))
+            .chat_documents_for("a", "Quel est le code du document joint ?").await.is_empty());
+        assert!(store.delete_session("a").await);
+        assert!(store.chat_documents_for("a", "Quel est le code du document joint ?").await.is_empty());
+        assert!(!store.chat_documents_for("b", "Quel est le code du document joint ?").await.is_empty());
+        for i in 0..crate::chat_attachments::MAX_CACHED_SESSIONS {
+            store.set_chat_documents(&format!("other-{i}"), parsed("AUTRE-DOC-7843")).await;
+        }
+        assert!(store.chat_documents_for("b", "Que dit ce document ?").await.is_empty());
+        assert!(!crate::chat_attachments::requires_upload("Que dit ce document ?"));
+        assert!(crate::chat_attachments::requires_upload("Que dit le document joint ?"));
+        assert!(!crate::chat_attachments::requires_upload("Quel temps fait-il ?"));
     }
 
     #[test]

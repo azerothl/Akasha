@@ -17,21 +17,38 @@ test.beforeEach(async ({ page }) => {
     Object.assign(window, {
       EventSource: class {
         onmessage?: (event: MessageEvent) => void;
+        onerror?: (event: Event) => void;
+        disconnect = (event: Event) => this.onerror?.(event);
         progress = (event: Event) => this.onmessage?.(new MessageEvent("message", {
           data: JSON.stringify({ event_type: "progress_update", payload: {
             task_id: "example", message: (event as CustomEvent).detail,
           } }),
         }));
-        constructor() { window.addEventListener("test-token", this.progress); }
-        close() { window.removeEventListener("test-token", this.progress); }
+        delivery = (event: Event) => this.onmessage?.(new MessageEvent("message", {
+          data: JSON.stringify({ event_type: "chat_delivery", payload: (event as CustomEvent).detail }),
+        }));
+        constructor() {
+          window.addEventListener("test-token", this.progress);
+          window.addEventListener("test-delivery", this.delivery);
+          window.addEventListener("test-disconnect", this.disconnect);
+        }
+        close() {
+          window.removeEventListener("test-token", this.progress);
+          window.removeEventListener("test-delivery", this.delivery);
+          window.removeEventListener("test-disconnect", this.disconnect);
+        }
       },
       __TAURI_INTERNALS__: {
-        invoke: async (command: string, args: { sessionId: string; newSession?: boolean }) => {
+        invoke: async (command: string, args: { sessionId: string; newSession?: boolean; attachments?: unknown[] }) => {
           if (command === "check_health") return { ok: true, port: 3876 };
           if (command === "get_memory_short_term") {
             if (args.sessionId === "two" || sessionStorage.getItem("test-hold-history") === args.sessionId) {
               await new Promise(resolve =>
                 window.addEventListener("release-" + args.sessionId, resolve, { once: true }));
+            }
+            if (sessionStorage.getItem("test-fail-history-once") === args.sessionId) {
+              sessionStorage.removeItem("test-fail-history-once");
+              throw new Error("transient history read failure");
             }
             if (sessionStorage.getItem("test-fail-history") === args.sessionId) throw new Error("offline");
             if (sessionStorage.getItem("test-old-choice")) {
@@ -44,12 +61,16 @@ test.beforeEach(async ({ page }) => {
               session_id: args.sessionId,
               turns: Array.from({ length: 40 }, (_, i) => ({
                 role: i % 2 ? "assistant" : "user", content: "**" + args.sessionId + "-" + i + "**\n\nExample",
-              })),
+              })).concat(JSON.parse(sessionStorage.getItem("test-deliveries-" + args.sessionId) ?? "[]")),
             };
           }
           if (command === "send_message_ack") {
             const sent = JSON.parse(sessionStorage.getItem("test-sent") ?? "[]");
             sessionStorage.setItem("test-sent", JSON.stringify([...sent, args.newSession ? "new" : args.sessionId]));
+            sessionStorage.setItem("test-last-attachment-payload", JSON.stringify(args.attachments ?? []));
+            if (sessionStorage.getItem("test-reject-attachment") && args.attachments?.length) {
+              throw "scan.pdf: Ce PDF ne contient pas de texte lisible.";
+            }
             if (sessionStorage.getItem("test-hold-ack")) await new Promise(resolve =>
               window.addEventListener("release-ack", resolve, { once: true }));
             const message = sessionStorage.getItem("test-approval")
@@ -82,6 +103,53 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/__e2e_daemon/**", route => route.fulfill({ json: { status: "ok", tasks: [] } }));
   await page.goto("/");
   await expect(page.locator(".message strong").last()).toHaveText("one-39");
+});
+
+test("scheduled messages reach the open conversation once without replacing its draft", async ({ page }) => {
+  const draft = page.locator("#chat-input");
+  await draft.fill("Brouillon en cours");
+  await page.evaluate(() => {
+    for (const session_id of ["three", "one"]) {
+      const delivery_id = crypto.randomUUID();
+      const content = session_id === "one" ? "Rappel du matin" : "Autre conversation privée";
+      sessionStorage.setItem("test-deliveries-" + session_id, JSON.stringify([
+        { role: "assistant", delivery_id, content },
+      ]));
+      for (let i = 0; i < 2; i++) {
+        window.dispatchEvent(new CustomEvent("test-delivery", { detail: { session_id, delivery_id } }));
+      }
+    }
+  });
+  const messages = page.locator(".message");
+  await expect(messages.last()).toContainText("Rappel du matin");
+  await expect(messages.filter({ hasText: "Rappel du matin" })).toHaveCount(1);
+  await expect(messages.filter({ hasText: "Autre conversation privée" })).toHaveCount(0);
+  await expect(draft).toHaveValue("Brouillon en cours");
+});
+
+test("scheduled messages survive one failed read and an interrupted event stream", async ({ page }) => {
+  const draft = page.locator("#chat-input");
+  await draft.fill("À conserver");
+  await page.evaluate(() => {
+    const delivery_id = crypto.randomUUID();
+    sessionStorage.setItem("test-fail-history-once", "one");
+    sessionStorage.setItem("test-deliveries-one", JSON.stringify([
+      { role: "assistant", delivery_id, content: "Premier rappel" },
+    ]));
+    window.dispatchEvent(new CustomEvent("test-delivery", { detail: { session_id: "one", delivery_id } }));
+  });
+  const messages = page.locator(".message");
+  await expect(messages.last()).toContainText("Premier rappel", { timeout: 10000 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("test-disconnect"));
+    const turns = JSON.parse(sessionStorage.getItem("test-deliveries-one")!);
+    turns.push({ role: "assistant", delivery_id: crypto.randomUUID(), content: "Pendant la coupure" });
+    sessionStorage.setItem("test-deliveries-one", JSON.stringify(turns));
+  });
+  await expect(messages.last()).toContainText("Pendant la coupure", { timeout: 13500 });
+  await expect(messages.filter({ hasText: "Premier rappel" })).toHaveCount(1);
+  await expect(messages.filter({ hasText: "Pendant la coupure" })).toHaveCount(1);
+  await expect(draft).toHaveValue("À conserver");
 });
 
 for (const width of [1440, 390, 320]) {
@@ -466,4 +534,66 @@ test("Fusion keeps Markdown headings intact and follows only the selected sessio
   await page.locator(".fusion-doc-tab").click();
   await expect(page.locator(".fusion-document")).toContainText("Entretien");
   await expect(mission).toBeHidden();
+});
+
+test("uploads send file bytes and a rejected upload preserves a retryable draft", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  const composer = page.locator("#chat-input");
+  const send = page.getByRole("button", { name: "Envoyer le message" });
+  await page.evaluate(() => sessionStorage.setItem("test-reject-attachment", "1"));
+  await file.setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.from("%PDF-1.4") });
+  await composer.fill("Donne la référence exacte du document joint.");
+  await send.click();
+  await expect(page.getByRole("alert").filter({ hasText: "pas de texte lisible" })).toBeVisible();
+  await expect(composer).toHaveValue("Donne la référence exacte du document joint.");
+  await expect(page.locator(".message").filter({ hasText: "Donne la référence exacte" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Retirer scan.pdf" }).click();
+  const sentinel = "Référence de contrôle : NEIGE-TXT-1829.";
+  await page.evaluate(() => sessionStorage.removeItem("test-reject-attachment"));
+  await file.evaluate((el, text) => {
+    // setInputFiles('*.txt') infers text/plain in Chromium, even with an empty
+    // fixture MIME. Supply an actual untyped File to exercise the fallback.
+    const data = new DataTransfer();
+    data.items.add(new File([text], "preuve.txt"));
+    (el as HTMLInputElement).files = data.files;
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }, sentinel);
+  await send.click();
+  await expect(page.locator(".message").last()).toContainText("Accepted");
+  const payload = await page.evaluate(() => JSON.parse(sessionStorage.getItem("test-last-attachment-payload")!));
+  expect(payload).toEqual([{ name: "preuve.txt", type: "document",
+    mime_type: "application/octet-stream", content_base64: Buffer.from(sentinel).toString("base64") }]);
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+});
+
+test("pending and late file reads cannot cross chat threads", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  const picker = page.locator(".chat-thread-picker");
+  const selected = { name: "private.txt", mimeType: "text/plain", buffer: Buffer.from("AMBRE-9012") };
+  await file.setInputFiles(selected);
+  await expect(page.locator(".chat-attachment-chip")).toContainText("private.txt");
+  await page.evaluate(() => {
+    const original = FileReader.prototype.readAsDataURL;
+    FileReader.prototype.readAsDataURL = function (blob) {
+      window.addEventListener("release-file", () => original.call(this, blob), { once: true });
+    };
+  });
+  await file.setInputFiles({ ...selected, name: "late.txt" });
+  await picker.selectOption("three");
+  await expect(page.locator(".message strong").last()).toHaveText("three-39");
+  await page.evaluate(() => window.dispatchEvent(new Event("release-file")));
+  const input = page.locator("#chat-input");
+  await input.fill("Message sans pièce jointe");
+  await page.getByRole("button", { name: "Envoyer le message" }).click();
+  await expect(page.locator(".message").last()).toContainText("Accepted");
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("test-last-attachment-payload"))).toBe("[]");
+});
+
+test("unsupported local inputs report an error without uploading bytes", async ({ page }) => {
+  const file = page.locator('input[accept="image/*,.txt,.md,.pdf,.csv"]');
+  await file.setInputFiles({ name: "document.docx", mimeType: "application/octet-stream", buffer: Buffer.from("not uploaded") });
+  await expect(page.getByRole("alert").filter({ hasText: "Format de pièce jointe non pris en charge" })).toBeVisible();
+  await expect(page.locator(".chat-attachment-chip")).toHaveCount(0);
+  expect(await page.evaluate(() => sessionStorage.getItem("test-sent"))).toBeNull();
 });

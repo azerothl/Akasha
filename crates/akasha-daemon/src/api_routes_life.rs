@@ -352,6 +352,9 @@ async fn post_schedules_from_nl(store_path: &Path, body: Option<&[u8]>) -> Strin
         return json_response("400 Bad Request", r#"{"error":"text_required"}"#);
     }
     let commit = json.get("commit").and_then(|v| v.as_bool()).unwrap_or(false);
+    if let Some(result) = crate::temporal_chat::from_nl(store_path, text, commit) {
+        return result;
+    }
     let preview = parse_nl_schedule(text);
     if !commit {
         return json_response(

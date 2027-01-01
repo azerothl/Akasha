@@ -15,7 +15,11 @@ pub enum Channel {
 
 impl Channel {
     pub fn from_version(version: &Version) -> Self {
-        if version.pre.is_empty() { Self::Stable } else { Self::Preview }
+        if version.pre.is_empty() {
+            Self::Stable
+        } else {
+            Self::Preview
+        }
     }
 }
 
@@ -43,7 +47,7 @@ pub struct Offer {
     pub channel: &'static str,
     pub size: u64,
     pub release_url: String,
-    #[serde(skip)]
+    #[serde(rename = "fingerprint")]
     pub(crate) digest: String,
     #[serde(skip)]
     pub(crate) archive_url: String,
@@ -64,15 +68,19 @@ pub enum CheckedRelease {
     Notice(ReleaseNotice),
 }
 
-pub fn package_for(os: &str, arch: &str, windows_target: Option<&str>) -> Result<&'static str, &'static str> {
-    match (os, arch, windows_target) {
-        ("windows", "x86_64", Some("windows-x86_64")) => Ok("akasha-full-windows-x86_64.zip"),
-        ("windows", "x86_64", Some("windows-x86_64-cuda")) => Ok("akasha-full-windows-x86_64-cuda.zip"),
-        ("windows", "x86_64", _) => Err("Akasha could not verify the installed Windows CPU/CUDA package"),
-        ("linux", "x86_64", _) => Ok("akasha-full-linux-x86_64.zip"),
-        ("macos", "x86_64", _) => Ok("akasha-full-macos-x86_64.zip"),
-        ("macos", "aarch64", _) => Ok("akasha-full-macos-aarch64.zip"),
-        _ => Err("No Akasha Desktop update package for this platform"),
+pub fn package_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("linux", "x86_64") => Some("akasha-full-linux-x86_64.zip"),
+        ("macos", "x86_64") => Some("akasha-full-macos-x86_64.zip"),
+        ("macos", "aarch64") => Some("akasha-full-macos-aarch64.zip"),
+        _ => None,
+    }
+}
+
+impl Offer {
+    // The UI can reject a changed offer but never choose a URL, hash or path.
+    pub fn matches_selection(&self, version: &str, fingerprint: &str) -> bool {
+        self.version == version && self.digest == fingerprint
     }
 }
 
@@ -85,7 +93,8 @@ fn candidate<'a>(current: &Version, releases: &'a [Release]) -> Option<(Version,
             let tag = release.tag_name.strip_prefix('v')?;
             let version = Version::parse(tag).ok()?;
             // Only canonical release path segments; build metadata is not used by packaging.
-            (version.to_string() == tag && version.build.is_empty()
+            (version.to_string() == tag
+                && version.build.is_empty()
                 && Channel::from_version(&version) == channel
                 && version.cmp_precedence(current).is_gt())
             .then_some((version, release))
@@ -106,14 +115,19 @@ pub fn check_release(
     releases: &[Release],
 ) -> Result<Option<CheckedRelease>, &'static str> {
     if let Some(package) = package {
-        select_offer(current, package, releases).map(|offer| offer.map(CheckedRelease::Download))
-    } else {
-        Ok(candidate(current, releases).map(|(version, release)| CheckedRelease::Notice(ReleaseNotice {
+        // Missing or malformed asset metadata must never enable a download.
+        // The canonical tag itself is still suitable for a release-page link.
+        if let Ok(offer) = select_offer(current, package, releases) {
+            return Ok(offer.map(CheckedRelease::Download));
+        }
+    }
+    Ok(candidate(current, releases).map(|(version, release)| {
+        CheckedRelease::Notice(ReleaseNotice {
             version: version.to_string(),
             channel: channel_name(&version),
             release_url: format!("{RELEASE_REPO_URL}/releases/tag/{}", release.tag_name),
-        })))
-    }
+        })
+    }))
 }
 
 pub fn select_offer(
@@ -121,17 +135,27 @@ pub fn select_offer(
     package: &'static str,
     releases: &[Release],
 ) -> Result<Option<Offer>, &'static str> {
-    let Some((version, release)) = candidate(current, releases) else { return Ok(None); };
+    let Some((version, release)) = candidate(current, releases) else {
+        return Ok(None);
+    };
     let mut matching_assets = release.assets.iter().filter(|asset| asset.name == package);
-    let asset = matching_assets.next().ok_or("The new release does not provide the matching Desktop package")?;
+    let asset = matching_assets
+        .next()
+        .ok_or("The new release does not provide the matching Desktop package")?;
     if matching_assets.next().is_some() || !(1..=MAX_ARCHIVE_BYTES).contains(&asset.size) {
         return Err("Invalid Desktop package metadata");
     }
-    let digest = asset.digest.as_deref().and_then(|value| value.strip_prefix("sha256:"))
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|value| value.strip_prefix("sha256:"))
         .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .ok_or("The Desktop package does not have a published SHA-256 digest")?;
     let release_url = format!("{RELEASE_REPO_URL}/releases/tag/{}", release.tag_name);
-    let archive_url = format!("{RELEASE_REPO_URL}/releases/download/{}/{package}", release.tag_name);
+    let archive_url = format!(
+        "{RELEASE_REPO_URL}/releases/download/{}/{package}",
+        release.tag_name
+    );
     if asset.browser_download_url != archive_url {
         return Err("The Desktop package is not hosted at the expected release URL");
     }
@@ -153,10 +177,18 @@ pub(crate) struct PackageVerifier<'a> {
 }
 
 impl<'a> PackageVerifier<'a> {
-    pub fn new(offer: &'a Offer) -> Self { Self { offer, count: 0, hash: Sha256::new() } }
+    pub fn new(offer: &'a Offer) -> Self {
+        Self {
+            offer,
+            count: 0,
+            hash: Sha256::new(),
+        }
+    }
 
     pub fn add(&mut self, bytes: &[u8]) -> Result<u64, &'static str> {
-        self.count = self.count.checked_add(bytes.len() as u64)
+        self.count = self
+            .count
+            .checked_add(bytes.len() as u64)
             .filter(|size| *size <= self.offer.size)
             .ok_or("The download exceeded the published package size")?;
         self.hash.update(bytes);
@@ -179,8 +211,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const CPU: &str = "akasha-full-windows-x86_64.zip";
-    const CUDA: &str = "akasha-full-windows-x86_64-cuda.zip";
+    const LINUX: &str = "akasha-full-linux-x86_64.zip";
+    const INTEL: &str = "akasha-full-macos-x86_64.zip";
+    const ARM: &str = "akasha-full-macos-aarch64.zip";
     const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
     fn release(version: &str, preview: bool, draft: bool, package: &str) -> Release {
@@ -198,78 +231,129 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_matching_package_and_never_guesses_cuda() {
-        assert_eq!(package_for("windows", "x86_64", Some("windows-x86_64-cuda")), Ok(CUDA));
-        assert_eq!(package_for("windows", "x86_64", Some("windows-x86_64")), Ok(CPU));
-        assert!(package_for("windows", "x86_64", None).is_err());
-        assert!(package_for("windows", "aarch64", Some("windows-x86_64")).is_err());
-        assert_eq!(package_for("macos", "aarch64", None), Ok("akasha-full-macos-aarch64.zip"));
-        assert_eq!(package_for("macos", "x86_64", None), Ok("akasha-full-macos-x86_64.zip"));
-        assert_eq!(package_for("linux", "x86_64", None), Ok("akasha-full-linux-x86_64.zip"));
-        assert!(select_offer(&Version::new(0, 13, 1), CUDA, &[release("0.13.2", false, false, CPU)]).is_err());
+    fn selects_only_matching_portable_package() {
+        for (os, arch, name) in [
+            ("linux", "x86_64", LINUX),
+            ("macos", "x86_64", INTEL),
+            ("macos", "aarch64", ARM),
+        ] {
+            let package = package_for(os, arch).unwrap();
+            assert_eq!(package, name);
+            let offer = select_offer(
+                &Version::new(0, 13, 1),
+                package,
+                &[release("0.13.2", false, false, name)],
+            )
+            .unwrap()
+            .unwrap();
+            assert!(offer.matches_selection("0.13.2", ABC));
+            assert!(!offer.matches_selection("0.13.3", ABC));
+            assert!(!offer.matches_selection("0.13.2", &"f".repeat(64)));
+        }
+        assert!(package_for("windows", "x86_64").is_none());
+        assert!(package_for("linux", "aarch64").is_none());
+        assert!(select_offer(
+            &Version::new(0, 13, 1),
+            ARM,
+            &[release("0.13.2", false, false, INTEL)]
+        )
+        .is_err());
     }
 
     #[test]
     fn unknown_edition_announces_only_a_newer_release_on_the_same_channel() {
         let releases = [
-            release("0.14.0-beta.1", true, false, CUDA),
-            release("0.13.2", false, false, CPU),
+            release("0.14.0-beta.1", true, false, ARM),
+            release("0.13.2", false, false, LINUX),
         ];
-        let notice = check_release(&Version::new(0, 13, 1), None, &releases).unwrap().unwrap();
+        let notice = check_release(&Version::new(0, 13, 1), None, &releases)
+            .unwrap()
+            .unwrap();
         let notice = serde_json::to_value(notice).unwrap();
         assert_eq!(notice["kind"], "notice");
         assert_eq!(notice["version"], "0.13.2");
         assert_eq!(notice["channel"], "stable");
-        assert_eq!(notice["releaseUrl"], format!("{RELEASE_REPO_URL}/releases/tag/v0.13.2"));
+        assert_eq!(
+            notice["releaseUrl"],
+            format!("{RELEASE_REPO_URL}/releases/tag/v0.13.2")
+        );
         assert!(notice.get("package").is_none() && notice.get("archiveUrl").is_none());
-        assert!(check_release(&Version::new(0, 13, 2), None, &releases).unwrap().is_none());
+        assert!(check_release(&Version::new(0, 13, 2), None, &releases)
+            .unwrap()
+            .is_none());
 
-        let valid = check_release(&Version::new(0, 13, 1), Some(CPU), &releases).unwrap().unwrap();
+        let valid = check_release(&Version::new(0, 13, 1), Some(LINUX), &releases)
+            .unwrap()
+            .unwrap();
         let valid = serde_json::to_value(valid).unwrap();
         assert_eq!(valid["kind"], "download");
-        assert_eq!(valid["package"], CPU);
+        assert_eq!(valid["package"], LINUX);
         assert!(valid.get("digest").is_none() && valid.get("archiveUrl").is_none());
     }
 
     #[test]
     fn keeps_channels_separate_and_rejects_drafts_and_downgrades() {
         let releases = [
-            release("0.14.0-beta.10", true, false, CPU),
-            release("0.14.0-beta.9", true, false, CPU),
-            release("0.20.0", false, true, CPU),
-            release("0.13.2", false, false, CPU),
-            release("0.90.0", true, false, CPU),
+            release("0.14.0-beta.10", true, false, LINUX),
+            release("0.14.0-beta.9", true, false, LINUX),
+            release("0.20.0", false, true, LINUX),
+            release("0.13.2", false, false, LINUX),
+            release("0.90.0", true, false, LINUX),
         ];
-        let stable = select_offer(&Version::new(0, 13, 1), CPU, &releases).unwrap().unwrap();
-        assert_eq!((stable.version.as_str(), stable.channel), ("0.13.2", "stable"));
-        let preview = select_offer(&Version::parse("0.14.0-beta.2").unwrap(), CPU, &releases).unwrap().unwrap();
-        assert_eq!((preview.version.as_str(), preview.channel), ("0.14.0-beta.10", "preview"));
-        assert!(select_offer(&Version::new(0, 13, 2), CPU, &releases).unwrap().is_none());
+        let stable = select_offer(&Version::new(0, 13, 1), LINUX, &releases)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (stable.version.as_str(), stable.channel),
+            ("0.13.2", "stable")
+        );
+        let preview = select_offer(&Version::parse("0.14.0-beta.2").unwrap(), LINUX, &releases)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (preview.version.as_str(), preview.channel),
+            ("0.14.0-beta.10", "preview")
+        );
+        assert!(select_offer(&Version::new(0, 13, 2), LINUX, &releases)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn refuses_missing_or_ambiguous_metadata_and_untrusted_urls() {
         let current = Version::new(0, 13, 1);
-        let mut no_digest = release("0.13.2", false, false, CPU);
+        let mut no_digest = release("0.13.2", false, false, LINUX);
         no_digest.assets[0].digest = None;
-        assert!(select_offer(&current, CPU, &[no_digest]).is_err());
-        let mut wrong_url = release("0.13.2", false, false, CPU);
-        wrong_url.assets[0].browser_download_url = "https://github.example.com/v0.13.2/archive.zip".into();
-        assert!(select_offer(&current, CPU, &[wrong_url]).is_err());
-        let mut duplicate = release("0.13.2", false, false, CPU);
+        assert!(matches!(
+            check_release(&current, Some(LINUX), std::slice::from_ref(&no_digest)),
+            Ok(Some(CheckedRelease::Notice(_)))
+        ));
+        assert!(select_offer(&current, LINUX, &[no_digest]).is_err());
+        let mut wrong_url = release("0.13.2", false, false, LINUX);
+        wrong_url.assets[0].browser_download_url =
+            "https://github.example.com/v0.13.2/archive.zip".into();
+        assert!(select_offer(&current, LINUX, &[wrong_url]).is_err());
+        let mut duplicate = release("0.13.2", false, false, LINUX);
         let duplicate_asset = serde_json::from_value(json!({
-            "name": CPU,
+            "name": LINUX,
             "size": 3,
             "digest": format!("sha256:{ABC}"),
-            "browser_download_url": format!("{RELEASE_REPO_URL}/releases/download/v0.13.2/{CPU}")
-        })).unwrap();
+            "browser_download_url": format!("{RELEASE_REPO_URL}/releases/download/v0.13.2/{LINUX}")
+        }))
+        .unwrap();
         duplicate.assets.push(duplicate_asset);
-        assert!(select_offer(&current, CPU, &[duplicate]).is_err());
+        assert!(select_offer(&current, LINUX, &[duplicate]).is_err());
     }
 
     #[test]
     fn rejects_truncated_oversized_and_corrupt_downloads() {
-        let offer = select_offer(&Version::new(0, 13, 1), CPU, &[release("0.13.2", false, false, CPU)]).unwrap().unwrap();
+        let offer = select_offer(
+            &Version::new(0, 13, 1),
+            LINUX,
+            &[release("0.13.2", false, false, LINUX)],
+        )
+        .unwrap()
+        .unwrap();
         let mut complete = PackageVerifier::new(&offer);
         assert_eq!(complete.add(b"a"), Ok(1));
         assert_eq!(complete.add(b"bc"), Ok(3));

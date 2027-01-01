@@ -1,5 +1,12 @@
 //! Structured per-session working memory (goals, facts, plan id).
 
+pub(crate) mod calculation;
+mod events;
+pub(crate) mod ledger;
+mod notice;
+mod routes;
+mod stock;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 

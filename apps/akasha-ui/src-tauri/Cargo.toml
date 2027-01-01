@@ -1,6 +1,6 @@
 [package]
 name = "akasha-ui"
-version = "0.13.2"
+version = "0.13.3"
 description = "Akasha desktop UI"
 edition = "2021"
 
@@ -33,7 +33,7 @@ sha2 = "0.10"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61.3", features = ["Win32_System_WinRT", "Security_Credentials_UI", "Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows = { version = "0.61.3", features = ["Win32_System_WinRT", "Security_Credentials_UI", "Win32_Foundation"] }
 windows-future = "0.2.1"
 ring = "0.17.14"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }

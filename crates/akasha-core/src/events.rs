@@ -70,6 +70,8 @@ pub enum EventType {
     /// Session working memory (structured). Phase C.
     SessionStateSnapshot,
     SessionStateDelta,
+    /// A scheduled turn is available in session history. No message content is broadcast.
+    ChatDelivery,
     /// Agent reply did not match declared contract (soft validation). Phase D.
     ContractViolation,
 }
@@ -126,6 +128,7 @@ impl EventType {
             Self::TimelineMilestone => "timeline_milestone",
             Self::SessionStateSnapshot => "session_state_snapshot",
             Self::SessionStateDelta => "session_state_delta",
+            Self::ChatDelivery => "chat_delivery",
             Self::ContractViolation => "contract_violation",
         }
     }
@@ -181,6 +184,7 @@ impl EventType {
             "timeline_milestone" => Some(Self::TimelineMilestone),
             "session_state_snapshot" => Some(Self::SessionStateSnapshot),
             "session_state_delta" => Some(Self::SessionStateDelta),
+            "chat_delivery" => Some(Self::ChatDelivery),
             "contract_violation" => Some(Self::ContractViolation),
             _ => None,
         }

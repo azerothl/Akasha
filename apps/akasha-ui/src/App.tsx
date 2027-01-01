@@ -2,7 +2,6 @@ import { RouterDashboard, useRouterFilters, type Timeline } from "./components/R
 import { useState, useEffect, useCallback, useRef, lazy, Suspense, useMemo, type CSSProperties, type MutableRefObject, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
 import { defaultExportBasename, exportChatPlainText, heuristicToolBatchSummary } from "./chatTranscriptExport";
 import { invoke } from "@tauri-apps/api/core";
-import { DesktopUpdateBanner, DesktopUpdateSettings, useDesktopUpdates } from "./components/DesktopUpdates";
 import { E2E_WEB, e2eDaemonGetJson, e2eDaemonHttpUrl } from "./e2eDaemon";
 import { taskTitle, taskStatus } from "./tasks/presentation";
 import { useHumanReply, type PendingQuestion } from "./tasks/useHumanReply";
@@ -16,6 +15,7 @@ import {
 } from "./taskEvents";
 import { getCached, setCached } from "./useTabCache";
 import { useI18n } from "./useI18n";
+import { useDesktopUpdates } from "./components/useDesktopUpdates";
 
 
 import { AppNavigation, SidebarToggle } from "./components/AppNavigation";
@@ -38,6 +38,7 @@ import { NotificationCenter } from "./components/NotificationCenter";
 import { AppNotificationsSync } from "./components/AppNotificationsSync";
 import { useNotify } from "./notifications/useNotifyOnMessage";
 import { useVoiceMessage } from "./hooks/useVoiceMessage";
+import { useChatDeliveries, type ChatHistory } from "./hooks/useChatDeliveries";
 import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
 import { FusionIcon, FusionMark } from "./components/FusionMark";
@@ -702,20 +703,20 @@ function extractAdvancedViewData(payload: unknown): EventAdvancedView | null {
 type ChatMessageRow = {
   role: "user" | "assistant" | "system";
   text: string;
+  deliveryId?: string;
   error?: boolean;
   streaming?: boolean;
   taskId?: string;
   mapVisual?: ChatMapVisual;
   usage?: ModelUsageStats;
+  pendingAttachmentSend?: number;
 };
 
-type ChatHistory = { session_id?: string; turns?: Array<{ role: string; content: string }> };
-
 function historyRows(sid: string, turns: ChatHistory["turns"] = []): ChatMessageRow[] {
-  return turns.map(({ role, content: text }) => {
+  return turns.map(({ role, content: text, delivery_id: deliveryId }) => {
     if (role !== "assistant") return { role: role === "user" ? "user" : "system", text };
     const mapVisual = extractChatMapVisualFromAssistantText(text) ?? tryLoadCachedChatMapVisual(sid, text);
-    return mapVisual ? { role, text, mapVisual } : { role, text };
+    return { role, text, deliveryId, mapVisual: mapVisual ?? undefined };
   });
 }
 
@@ -1390,20 +1391,6 @@ function formatDurationSec(sec: number): string {
   const m = Math.floor(total / 60);
   const s = total % 60;
   return s > 0 ? `${m} min ${s} s` : `${m} min`;
-}
-
-/** Compare version strings "X.Y.Z"; returns true if remote > current. */
-function versionGt(remote: string, current: string): boolean {
-  const parse = (s: string) => {
-    const t = s.replace(/^v/, "").trim();
-    const parts = t.split(".").map((p) => parseInt(p, 10) || 0);
-    return [parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0] as const;
-  };
-  const [r0, r1, r2] = parse(remote);
-  const [c0, c1, c2] = parse(current);
-  if (r0 !== c0) return r0 > c0;
-  if (r1 !== c1) return r1 > c1;
-  return r2 > c2;
 }
 
 /** Parse "TOOL: ask_user" + JSON from assistant message text. Returns null if not present or invalid. */
@@ -2628,11 +2615,17 @@ function App() {
   const [cannotDoDraft, setCannotDoDraft] = useState("");
   /** Attachments for the next message: images (vision) and documents (text appended to message). */
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; typ: "image" | "document"; content_base64: string; mime_type: string }>>([]);
+  const attachmentEpoch = useRef(0);
+  const [attachmentReads, setAttachmentReads] = useState(0);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   // IPC reads cannot be aborted; only the latest requested history may populate the chat.
   const historyVersion = useRef(0);
-  // History turns have no stable IDs. Keep the draft editable, but do not
+  // Ordinary history turns have no stable IDs. Keep the draft editable, but do not
   // race a send against a read or try to deduplicate equal message texts.
   const [historyLoading, setHistoryLoading] = useState(true);
+  const { receive: receiveChatDelivery, reconcile: reconcileChatDeliveries } = useChatDeliveries({
+    sessionId, incognito: chatIncognito, historyLoading, messages, historyRows, setMessages,
+  });
   // Slash results are not part of daemon history. Hold late confirmations only
   // in memory until the originating thread is visible and its history is ready.
   const [lateSlashResults, setLateSlashResults] = useState<Array<{ sid: string; row: ChatMessageRow }>>([]);
@@ -2655,18 +2648,6 @@ function App() {
   /** Whether the "pending actions" notification dropdown is open. */
   const [pendingNotifOpen, setPendingNotifOpen] = useState(false);
   const pendingNotifRef = useRef<HTMLDivElement>(null);
-  /** Update banner: when set, a new version is available. Null when dismissed or no update. */
-  const desktopUpdate = useDesktopUpdates(DAEMON_PORT, health?.ok === true);
-  const [updateBannerInfo, setUpdateBannerInfo] = useState<{
-    remote_version: string;
-    current_version: string;
-    runtime_state: string;
-    runtime_error?: string;
-  } | null>(null);
-  const [runtimeUpdateBusy, setRuntimeUpdateBusy] = useState(false);
-  const [runtimeUpdateError, setRuntimeUpdateError] = useState("");
-  const dismissedUpdateVersion = useRef("");
-
   const [chatTipsEnabled, setChatTipsEnabled] = useState(() => {
     try {
       return localStorage.getItem(CHAT_TIPS_STORAGE_KEY) !== "0";
@@ -2831,39 +2812,6 @@ function App() {
     setTipBannerDismissed(false);
   }, [locale]);
 
-  // The installed Windows runtime has a separate component updater.
-  useEffect(() => {
-    let cancelled = false;
-    const check = async () => {
-      try {
-        const status = await invoke<{ runtime_update?: { supported?: boolean; state?: string; remote_version?: string; installed_version?: string; error?: string; recovery_required?: boolean } }>("get_update_status", {
-          port: DAEMON_PORT,
-        });
-        if (cancelled) return;
-        const runtime = status?.runtime_update;
-        if (runtime?.supported && runtime.remote_version && runtime.installed_version &&
-            (versionGt(runtime.remote_version, runtime.installed_version) || runtime.state === "applying" || runtime.recovery_required)) {
-          if (runtime.state === "failed") setRuntimeUpdateBusy(false);
-          if (dismissedUpdateVersion.current !== runtime.remote_version) {
-            setUpdateBannerInfo({ remote_version: runtime.remote_version, current_version: runtime.installed_version,
-              runtime_state: runtime.state ?? "checking", runtime_error: runtime.error });
-          }
-          return;
-        }
-        setRuntimeUpdateBusy(false);
-        setUpdateBannerInfo(null);
-      } catch {
-        /* daemon may be down; preserve the last runtime status while it restarts */
-      }
-    };
-    void check();
-    const timer = window.setInterval(() => void check(), 5000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, []);
-
   // Voice (TTS/STT): fetch status when daemon is up so we can show "message vocal" button when STT is configured.
   useEffect(() => {
     if (!health?.ok) {
@@ -2984,6 +2932,16 @@ function App() {
             setMessages(historyRows(data.session_id, data.turns));
           } else if (!chatOwner(data.session_id)) {
             // Session empty: onboarding, proactive check-in, or first-today greeting.
+            const showGreeting = (sid: string, text: string) => {
+              // Keep deliveries that arrived while waiting for the greeting, only in their thread.
+              setMessages(prev => [{ role: "assistant", text }, ...(sid === data.session_id ? prev : [])]);
+              setSessionId(sid);
+              try {
+                localStorage.setItem(AKASHA_SESSION_ID_KEY, sid);
+              } catch {
+                /* ignore */
+              }
+            };
             try {
               const profile = await invoke<{ how_to_call?: string; onboarding_completed?: boolean }>("get_user_profile", { port: DAEMON_PORT });
               if (stale()) return;
@@ -2994,13 +2952,7 @@ function App() {
                 const msg = first?.message?.trim();
                 // A late greeting must not switch the thread after a privacy choice.
                 if (msg && first?.session_id && (!consentEditedDuringStartup.current || first.session_id === data.session_id)) {
-                  setMessages([{ role: "assistant", text: msg }]);
-                  setSessionId(first.session_id);
-                  try {
-                    localStorage.setItem(AKASHA_SESSION_ID_KEY, first.session_id);
-                  } catch {
-                    /* ignore */
-                  }
+                  showGreeting(first.session_id, msg);
                 }
               } else {
                 const proactive = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "proactive", port: DAEMON_PORT });
@@ -3014,13 +2966,7 @@ function App() {
                   sid = firstToday?.session_id;
                 }
                 if (msg && sid && (!consentEditedDuringStartup.current || sid === data.session_id)) {
-                  setMessages([{ role: "assistant", text: msg }]);
-                  setSessionId(sid);
-                  try {
-                    localStorage.setItem(AKASHA_SESSION_ID_KEY, sid);
-                  } catch {
-                    /* ignore */
-                  }
+                  showGreeting(sid, msg);
                 }
               }
             } catch {
@@ -3142,6 +3088,10 @@ function App() {
     resetView();
     setChatResearchContext(null);
     setChatNoteContext(null);
+    attachmentEpoch.current++;
+    setAttachments([]);
+    setAttachmentReads(0);
+    setAttachmentError(null);
     setOneShotConsents([]);
     movePendingModels(null);
     setNotePickerOpen(false);
@@ -4340,11 +4290,11 @@ function App() {
   }, []);
 
   // SSE: subscribe to daemon events for real-time updates (< 1s) when daemon is healthy.
-  // On disconnect, fall back to polling task list every 5s (see agent_client_event_contract.md).
+  // Poll tasks and missed deliveries every 5s only while the event stream is unavailable.
   useEffect(() => {
     if (!health?.ok) return;
     const sseTypes =
-      "progress_update,task_completed,task_failed,task_cancelled,todo_list_updated,user_steering_queued,user_follow_up_queued,user_steering_applied,user_follow_up_applied,user_queue_flushed";
+      "progress_update,task_completed,task_failed,task_cancelled,todo_list_updated,user_steering_queued,user_follow_up_queued,user_steering_applied,user_follow_up_applied,user_queue_flushed,chat_delivery";
     const base = E2E_WEB
       ? e2eDaemonHttpUrl("/api/events")
       : `http://127.0.0.1:${health.port ?? DAEMON_PORT}/api/events`;
@@ -4356,6 +4306,8 @@ function App() {
       pollFallbackId = window.setInterval(() => {
         void fetchTasksList({ silent: true });
         void fetchPendingHumanInput();
+        reconcileChatDeliveries();
+        if (!es) connect();
       }, 5000);
     };
     const stopPollFallback = () => {
@@ -4364,16 +4316,32 @@ function App() {
         pollFallbackId = null;
       }
     };
-    try {
-      es = new EventSource(url);
-      es.onopen = () => stopPollFallback();
-      es.onmessage = (msgEv) => {
+    const connect = () => {
+      let source: EventSource;
+      try {
+        source = new EventSource(url);
+      } catch {
+        startPollFallback();
+        return;
+      }
+      es = source;
+      source.onopen = () => {
+        if (es !== source) return;
+        stopPollFallback();
+        reconcileChatDeliveries();
+      };
+      source.onmessage = (msgEv) => {
+        if (es !== source) return;
         try {
           const d = JSON.parse(msgEv.data) as {
             event_type?: string;
             payload?: { task_id?: string; message?: string; text?: string } | Record<string, unknown>;
             correlation_id?: string | null;
           };
+          if (d.event_type === "chat_delivery") {
+            receiveChatDelivery(d.payload);
+            return;
+          }
           const shouldRefreshTaskList =
             d.event_type === "task_completed" ||
             d.event_type === "task_failed" ||
@@ -4437,19 +4405,24 @@ function App() {
           /* ignore */
         }
       };
-      es.onerror = () => {
-        es?.close();
-        es = null;
+      source.onerror = () => {
+        if (es !== source) return;
+        // EventSource retries transient disconnects. Recreate a terminally closed stream on the next poll.
+        if (source.readyState === EventSource.CLOSED) {
+          es = null;
+          source.close();
+        }
         startPollFallback();
       };
-    } catch {
-      startPollFallback();
-    }
+    };
+    connect();
     return () => {
-      es?.close();
+      const source = es;
+      es = null;
+      source?.close();
       stopPollFallback();
     };
-  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress]);
+  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress, receiveChatDelivery, reconcileChatDeliveries]);
 
   useEffect(() => {
     const task = tasksList[tasksSelected];
@@ -5768,37 +5741,57 @@ function App() {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => {
-        const dataUrl = reader.result as string;
-        const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
-        if (match) {
-          resolve({ content_base64: match[2], mime_type: match[1] });
-        } else {
-          reject(new Error("Invalid data URL"));
-        }
+        const data = typeof reader.result === "string" ? reader.result.split(";base64,", 2)[1] : "";
+        if (data) resolve({ content_base64: data, mime_type: file.type || "application/octet-stream" });
+        else reject(new Error("Empty or invalid data URL"));
       };
-      reader.onerror = () => reject(reader.error);
+      reader.onerror = () => reject(new Error("File could not be read"));
+      reader.onabort = () => reject(new Error("File read was cancelled"));
       reader.readAsDataURL(file);
     });
   };
 
   const onAttachFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files?.length) return;
-    const imageMimes = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      try {
-        const { content_base64, mime_type } = await readFileAsBase64(file);
-        const typ = imageMimes.includes(mime_type) ? "image" : "document";
-        setAttachments((prev) => [
-          ...prev,
-          { id: `${Date.now()}-${i}-${file.name}`, name: file.name, typ, content_base64, mime_type },
-        ]);
-      } catch (err) {
-        console.error("Failed to read file", file.name, err);
+    const input = e.currentTarget;
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (!files.length) return;
+    const epoch = attachmentEpoch.current;
+    setAttachmentError(null);
+    setAttachmentReads((count) => count + 1);
+    const additions: typeof attachments = [];
+    const errors: string[] = [];
+    try {
+      for (const file of files) {
+        const ext = file.name.split(".").pop()?.toLowerCase();
+        const allowed = file.type.startsWith("image/") || file.type.startsWith("text/") ||
+          file.type === "application/pdf" || ["txt", "md", "pdf", "csv"].includes(ext ?? "");
+        const details = file.size === 0
+          ? (locale === "en" ? "File is empty." : "Fichier vide.")
+          : file.size > 24 * 1024 * 1024
+            ? (locale === "en" ? "File exceeds 24 MiB." : "Fichier trop volumineux (24 Mio maximum).")
+            : !allowed
+              ? (locale === "en" ? "Unsupported attachment format." : "Format de pièce jointe non pris en charge.")
+              : null;
+        if (details) {
+          errors.push(`${file.name}: ${details}`);
+          continue;
+        }
+        try {
+          const { content_base64, mime_type } = await readFileAsBase64(file);
+          if (epoch !== attachmentEpoch.current) return;
+          additions.push({ id: crypto.randomUUID(), name: file.name,
+            typ: mime_type.startsWith("image/") ? "image" : "document", content_base64, mime_type });
+        } catch {
+          errors.push(`${file.name}: ${locale === "en" ? "File could not be read." : "Impossible de lire le fichier."}`);
+        }
       }
+      if (epoch !== attachmentEpoch.current) return;
+      setAttachments((prev) => [...prev, ...additions]);
+      setAttachmentError(errors.join("\n") || null);
+    } finally {
+      if (epoch === attachmentEpoch.current) setAttachmentReads((count) => count - 1);
     }
-    e.target.value = "";
   };
 
   const handlePathClick = useCallback((path: string, openFolder?: boolean) => {
@@ -5897,7 +5890,7 @@ function App() {
   const handleSend = async (overrideMessage?: string, playReply?: (reply: string) => void, deliveryOverride?: "immediate" | "steering" | "follow_up") => {
     const content = overrideMessage ?? message;
     const hasContent = content.trim() || attachments.length > 0;
-    if (!hasContent || loading || historyLoading) return;
+    if (!hasContent || loading || historyLoading || attachmentReads > 0) return;
 
     studio.setView("discussion");
     const versionAtSend = ++historyVersion.current;
@@ -5920,7 +5913,7 @@ function App() {
     if (noteCtx) setChatNoteContext(null);
     setMessages((prev) => {
       const cleaned = prev.filter((m) => !(m.role === "assistant" && m.streaming));
-      return [...cleaned, { role: "user", text: userMessage }];
+      return [...cleaned, { role: "user", text: userMessage, pendingAttachmentSend: attachments.length ? versionAtSend : undefined }];
     });
     if (sessionId) {
       setChatThreads((prev) =>
@@ -5963,14 +5956,15 @@ function App() {
     const attachmentsPayload = attachments.length > 0
       ? attachments.map((a) => ({ type: a.typ, name: a.name, content_base64: a.content_base64, mime_type: a.mime_type }))
       : undefined;
+    const sentAttachmentIds = new Set(attachments.map((attachment) => attachment.id));
     const taskConsents = remoteConsents;
     setOneShotConsents([]);
-    setAttachments([]);
+    setAttachmentError(null);
     setLoading(true);
+    // An explicit thread selection after /newsession takes precedence.
+    const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
+    pendingNewSessionAfterSlashRef.current = false;
     try {
-      // An explicit thread selection after /newsession takes precedence.
-      const useNewSession = pendingNewSessionAfterSlashRef.current && !sessionId;
-      pendingNewSessionAfterSlashRef.current = false;
       const sessionAtSend = sessionId;
       const deliveryMode = deliveryOverride ?? chatDeliveryMode;
       const steerTarget =
@@ -5996,6 +5990,7 @@ function App() {
       // Changing conversations before IPC acknowledges must not switch us back
       // or display a reply in the wrong thread. Tracking still uses the original ID.
       const current = versionAtSend === historyVersion.current;
+      if (current) setAttachments(prev => prev.filter(attachment => !sentAttachmentIds.has(attachment.id)));
       if (current && ack?.queued) {
         setMessages((prev) => [
           ...prev,
@@ -6093,7 +6088,16 @@ function App() {
         notify({ level: "error", source: "chat", title: locale === "en" ? "Message failed in another conversation" : "Échec de l’envoi dans une autre discussion" });
         return;
       }
-      setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+      if (attachmentsPayload) {
+        if (useNewSession) pendingNewSessionAfterSlashRef.current = true;
+        // The daemon may reject the entire upload. Keep the files removable
+        // and restore only the original draft, without replacing newer text.
+        if (overrideMessage === undefined) setMessage(prev => prev || content);
+        setMessages(prev => prev.filter(row => row.pendingAttachmentSend !== versionAtSend));
+        setAttachmentError(String(err));
+      } else {
+        setMessages((prev) => [...prev, { role: "assistant", text: `Erreur : ${String(err)}`, error: true }]);
+      }
     }
     if (versionAtSend === historyVersion.current) chatInputRef.current?.focus();
   };
@@ -6113,6 +6117,14 @@ function App() {
   });
   const voiceRecording = voice.phase === "recording";
   const voiceBusy = voice.phase === "requesting" || voice.phase === "transcribing";
+  const updates = useDesktopUpdates({
+    busy: loading || !!runningCount || tasksList.some(task => isTaskActiveStatus(task.status))
+      || !!pendingHumanInputKeys.length || !!devicePendingRequest || voiceRecording || voiceBusy
+      || missionSaving || agentProfileSaving || userProfileSaving || memoryAdvancedSaving || !!savingDraft,
+    unsaved: !!message || !!attachments.length || missionDirty || studio.hasDocuments || !!studio.proposal
+      || (tab !== "chat" && !(tab === "settings" && settingsSection === "system" && systemSubTab === "general")),
+    launching: !!health?.ok && !showOnboarding && tab === "chat",
+  });
   const lightTheme = theme === "light" || theme === "light_latte";
   // Remember the user's preferred variant on each side of the quick switch.
   const quickThemes = useRef<{ light: ThemeId; dark: ThemeId }>({ light: "light", dark: "dark_akasha" });
@@ -6190,45 +6202,7 @@ function App() {
         projectGraphError={projectGraphError}
       />
       <a href="#main-content" className="skip-link">{locale === "en" ? "Skip to main content" : "Aller au contenu principal"}</a>
-      <DesktopUpdateBanner update={desktopUpdate} en={locale === "en"} />
-      {updateBannerInfo && (
-        <div className="update-banner" role="region" aria-label={t("update.banner_label")}>
-          <div className="update-banner-inner">
-            <p className="update-banner-text">
-              {t("update.runtime_available")} <strong>{updateBannerInfo.remote_version}</strong> ({t("update.you_have")} {updateBannerInfo.current_version}). {t(`update.runtime_${updateBannerInfo.runtime_state}`)}
-            </p>
-            <div className="update-banner-actions">
-              <button
-                type="button"
-                className="update-banner-download-btn"
-                disabled={!["ready", "failed"].includes(updateBannerInfo.runtime_state) || runtimeUpdateBusy}
-                onClick={async () => {
-                  try {
-                    if (!window.confirm(t("update.runtime_confirm"))) return;
-                    setRuntimeUpdateBusy(true);
-                    setRuntimeUpdateError("");
-                    await invoke("install_runtime_update", { confirmed: true, port: DAEMON_PORT });
-                  } catch (e) {
-                    setRuntimeUpdateBusy(false);
-                    setRuntimeUpdateError(String(e));
-                    console.error(e);
-                  }
-                }}
-              >
-                {t("update.runtime_install")}
-              </button>
-              <button
-                type="button"
-                className="update-banner-dismiss-btn"
-                onClick={() => { dismissedUpdateVersion.current = updateBannerInfo.remote_version; setUpdateBannerInfo(null); }}
-              >
-                {t("update.later")}
-              </button>
-            </div>
-            {(runtimeUpdateError || updateBannerInfo.runtime_error) && <p role="alert">{runtimeUpdateError || updateBannerInfo.runtime_error}</p>}
-          </div>
-        </div>
-      )}
+      {updates.banner}
       <div className="app-body">
         {mobileSidebarOpen ? (
           <button
@@ -7418,6 +7392,11 @@ function App() {
                 )}
               </div>
             ) : null}
+            {attachmentError && (
+              <div role="alert" className="chat-attachment-error" style={{ whiteSpace: "pre-line" }}>
+                {attachmentError}
+              </div>
+            )}
             {attachments.length > 0 && (
               <div className="chat-attachments">
                 {attachments.map((a) => (
@@ -7662,7 +7641,7 @@ function App() {
                       type="button"
                       className="input-group-btn btn-primary"
                       onClick={() => handleSend()}
-                      disabled={loading || historyLoading || (!message.trim() && attachments.length === 0)}
+                      disabled={loading || historyLoading || attachmentReads > 0 || (!message.trim() && attachments.length === 0)}
                       aria-label={locale === "en" ? "Send message" : "Envoyer le message"}
                       title={en ? "Send message" : "Envoyer le message"}
                     >
@@ -10551,7 +10530,7 @@ function App() {
 
                 {systemSubTab === "general" && (
                   <>
-                    <DesktopUpdateSettings update={desktopUpdate} en={locale === "en"} />
+                    {updates.settings}
                     <dl className="settings-list">
                       <dt>{t("settings.daemon_port")}</dt>
                       <dd><code>{DAEMON_PORT}</code> ({t("settings.daemon_default")})</dd>

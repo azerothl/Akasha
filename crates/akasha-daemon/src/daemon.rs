@@ -28,23 +28,7 @@ const DEFAULT_PORT: u16 = 3876;
 
 // #region agent log
 fn agent_debug_log_daemon(location: &str, message: &str, hypothesis_id: &str, data: serde_json::Value) {
-    let payload = serde_json::json!({
-        "sessionId": "0d82aa",
-        "timestamp": chrono::Utc::now().timestamp_millis(),
-        "location": location,
-        "message": message,
-        "hypothesisId": hypothesis_id,
-        "data": data,
-    });
-    let log_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../debug-0d82aa.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", payload);
-    }
+    tracing::debug!(location, hypothesis_id, data = %data, "{message}");
 }
 // #endregion
 
@@ -999,21 +983,22 @@ impl Daemon {
                         // #endregion
                         // Phase 4: skip if task was cancelled (e.g. via POST /api/tasks/:id/cancel) before worker started.
                         // Phase 2 AI OS: skip if task was paused.
-                        if let Ok(store) = akasha_store::TaskStore::open(store_path.as_path()) {
-                            if let Ok(Some(t)) = store.get(task.task_id) {
-                                if t.status == akasha_store::TaskStatus::Cancelled {
-                                    let _ = bus.send(
-                                        akasha_core::EventEnvelope::new(
-                                            akasha_core::EventType::TaskCancelled,
-                                            Some(serde_json::json!({ "task_id": task.task_id.to_string() })),
-                                        )
-                                        .with_correlation(task.task_id),
-                                    );
-                                    continue;
-                                }
-                                if t.status == akasha_store::TaskStatus::Paused {
-                                    continue;
-                                }
+                        let snapshot = akasha_store::TaskStore::open(store_path.as_path())
+                            .ok()
+                            .and_then(|store| store.get(task.task_id).ok().flatten());
+                        if let Some(t) = &snapshot {
+                            if t.status == akasha_store::TaskStatus::Cancelled {
+                                let _ = bus.send(
+                                    akasha_core::EventEnvelope::new(
+                                        akasha_core::EventType::TaskCancelled,
+                                        Some(serde_json::json!({ "task_id": task.task_id.to_string() })),
+                                    )
+                                    .with_correlation(task.task_id),
+                                );
+                                continue;
+                            }
+                            if t.status == akasha_store::TaskStatus::Paused {
+                                continue;
                             }
                         }
                         let span = tracing::info_span!(
@@ -1022,11 +1007,7 @@ impl Daemon {
                             session_id = %task.session_id,
                             otel.name = "akasha.task.llm"
                         );
-                        let is_subagent = akasha_store::TaskStore::open(store_path.as_path())
-                            .ok()
-                            .and_then(|s| s.get(task.task_id).ok().flatten())
-                            .map(|t| t.parent_task_id.is_some())
-                            .unwrap_or(false);
+                        let is_subagent = snapshot.is_some_and(|t| t.parent_task_id.is_some());
                         if is_subagent {
                             let subtask_llm_sem = subtask_llm_sem.clone();
                             let bus = bus.clone();
@@ -1130,6 +1111,7 @@ impl Daemon {
                                     studio_reg,
                                     studio_worktree_registry,
                                     incognito,
+                                    task.omissions,
                                 ))
                                 .instrument(span)
                                 .await;
@@ -1238,6 +1220,7 @@ impl Daemon {
                                     studio_reg,
                                     studio_worktree_registry,
                                     incognito,
+                                    task.omissions,
                                 ))
                                 .instrument(span)
                                 .await;
@@ -1391,14 +1374,15 @@ impl Daemon {
                 let store_path = db_path.clone();
                 let bus = bus.clone();
                 let scheduler_tx = normal_tx;
+                let sessions = short_term.clone();
                 async move {
                     crate::process_watch::configure_store_path(store_path.clone()).await;
                     crate::cron_watch::configure_store_path(store_path.clone()).await;
-                    crate::scheduler::run_scheduler(store_path, scheduler_tx, bus).await;
+                    crate::scheduler::run_with_sessions(store_path, scheduler_tx, bus, Some(sessions)).await;
                 }
             });
 
-            // Metadata and selective background downloads; application always requires confirmation.
+            // The desktop helper owns the integrated feed. Never combine it with the site version.
             const UPDATE_CHECK_INTERVAL_SECS: u64 = 86_400;
             if !cfg!(feature="consumer-beta") {tokio::spawn({
                 let cache = update_check_cache.clone();
@@ -1410,8 +1394,11 @@ impl Daemon {
                         tokio::time::interval(std::time::Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS));
                     loop {
                         interval.tick().await;
-                        run_update_check_once(&cache, &base_url).await;
-                        crate::runtime_update::prepare(&update_data_dir).await;
+                        if crate::runtime_update::use_site_feed(&update_data_dir) {
+                            run_update_check_once(&cache, &base_url).await;
+                        } else {
+                            crate::runtime_update::prepare(&update_data_dir).await;
+                        }
                     }
                 }
             });}

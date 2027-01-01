@@ -42,4 +42,5 @@ events:
   - id: tool_call_finished
   - id: session_state_snapshot
   - id: session_state_delta
+  - id: chat_delivery
   - id: contract_violation
