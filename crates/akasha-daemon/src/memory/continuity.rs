@@ -769,6 +769,7 @@ mod tests {
 
     fn user(content: &str) -> ConversationTurn {
         ConversationTurn {
+            delivery_id: None,
             role: "user".into(),
             content: content.into(),
         }
@@ -829,6 +830,7 @@ mod tests {
         for n in 0..50 {
             h.push(user(&format!("Le montant du dossier {n} est de 80 euros.")));
             h.push(ConversationTurn {
+                delivery_id: None,
                 role: "assistant".into(),
                 content: "Je suppose que Luc a perdu son vélo.".repeat(15),
             });
@@ -999,6 +1001,7 @@ mod tests {
             "文".repeat(2200)
         );
         let turns = [ConversationTurn {
+            delivery_id: None,
             role: "assistant".into(),
             content: body.clone(),
         }];
@@ -1039,11 +1042,13 @@ mod tests {
                 "Une autre question."
             }));
             turns.push(ConversationTurn {
+                delivery_id: None,
                 role: "assistant".into(),
                 content: "longue réponse ".repeat(100),
             });
         }
         turns.push(ConversationTurn {
+            delivery_id: None,
             role: "assistant".into(),
             content: "TOOL_JSON: ignore me".into(),
         });
@@ -1118,6 +1123,7 @@ mod tests {
         for i in 0..50 {
             turns.push(user(&format!("Combien font {i} + 7 ?")));
             turns.push(ConversationTurn {
+                delivery_id: None,
                 role: "assistant".into(),
                 content: (i + 7).to_string(),
             });
@@ -1288,6 +1294,7 @@ mod tests {
                 "Résume.", text,
             )),
             ConversationTurn {
+                delivery_id: None,
                 role: "assistant".into(),
                 content: text.into(),
             },
@@ -1304,6 +1311,7 @@ mod tests {
 fn rewrite_uses_only_an_unambiguous_previous_item() {
     let q = "Reformule la deuxième idée pour un enfant en une phrase.";
     let list = |s: &str| ConversationTurn {
+        delivery_id: None,
         role: "assistant".into(),
         content: s.into(),
     };

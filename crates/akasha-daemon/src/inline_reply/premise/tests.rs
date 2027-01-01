@@ -167,6 +167,7 @@ fn no_capacity_cliff_and_no_partial_unicode_clause() {
 fn local_hint_does_not_change_facts_or_restore_an_assistant_or_reset() {
     fn turn(role: &str, text: &str) -> ConversationTurn {
         ConversationTurn {
+            delivery_id: None,
             role: role.to_owned(),
             content: text.to_owned(),
         }

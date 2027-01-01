@@ -223,15 +223,18 @@ fn action() -> &'static Regex {
     )
 }
 
+// A duration without a relative marker can be part of the task itself.
+// Remove only the selected schedule, including when it follows the subject.
 fn strip_when(text: &str) -> String {
-    let s = if daily().is_match(text)
-        || !rx!(r"(?i)\b(?:dans|d['’]ici|apr[eè]s|au bout de)\b").is_match(text)
-    {
-        clock().replace_all(text, " ")
-    } else {
-        delay().replace_all(text, " ")
-    };
-    let s = delay().replace_all(&s, " ");
+    let mut s = text.to_owned();
+    let timing = delay()
+        .captures_iter(text)
+        .find(relative)
+        .and_then(|c| c.get(0))
+        .or_else(|| clock().find(text));
+    if let Some(span) = timing {
+        s.replace_range(span.range(), " ");
+    }
     let s = zone_pattern().replace_all(&s, " ");
     let s = daily().replace_all(&s, " ");
     let s = tomorrow().replace_all(&s, " ");
@@ -515,16 +518,32 @@ pub fn parse(text: &str) -> Option<Intent> {
         return Some(Intent::Clarify("Quelle tâche faut-il prévoir ?".into()));
     }
     if is_delay {
-        if rx!(r"(?i)\d[.,]\d|\b(?:[àa] partir|[àa] \d+[:h])").is_match(s) {
+        if rx!(r"(?i)\d[.,]\d|\b[àa] partir").is_match(s)
+            || clock()
+                .find_iter(s)
+                .any(|m| rx!(r"(?i)^[àa]\s").is_match(m.as_str()))
+            || delay()
+                .find_iter(s)
+                .any(|m| rx!(r"(?i)\b[àa]\s+$").is_match(&s[..m.start()]))
+        {
             return Some(Intent::Clarify(
                 "Précise un seul délai en unités entières.".into(),
             ));
         }
-        let mut delays = delay().captures_iter(s);
-        let value = delays.next().filter(relative).and_then(|c| seconds(&c));
-        if let Some(secs) = value {
-            if !is_daily && delays.next().is_none() && !tomorrow().is_match(s) {
-                return Some(Intent::Create(When::After(secs)));
+        let mut delays = delay().captures_iter(s).filter(relative);
+        if let Some(c) = delays.next() {
+            let span = c.get(0).expect("matched delay");
+            let rest = &s[span.end()..];
+            let continuation = rx!(r"(?i)^[\s,;:/-]*(?:(?:et|ou|[àa])\s+)?");
+            let tail = continuation.replace(rest, "");
+            let additional = delay().find(&tail).is_some_and(|m| m.start() == 0)
+                || (c.get(4).is_some()
+                    && rx!(r"(?i)^\s*(?:jours?|semaines?|heures?|h|secondes?|s|sec)\b")
+                        .is_match(rest));
+            if let Some(secs) = seconds(&c) {
+                if !is_daily && delays.next().is_none() && !tomorrow().is_match(s) && !additional {
+                    return Some(Intent::Create(When::After(secs)));
+                }
             }
         }
         return Some(Intent::Clarify(
@@ -679,6 +698,48 @@ mod tests {
                 "{text}"
             );
             assert_eq!(topic(text), "couper le four", "{text}");
+        }
+    }
+
+    #[test]
+    fn durations_in_the_subject_survive_schedule_extraction() {
+        let search =
+            "Chaque matin à 8 h, recherche les tarifs dans le document local Formation 2 jours.";
+        assert!(matches!(
+            parse(search),
+            Some(Intent::Create(When::Daily { hour: 8, .. }))
+        ));
+        assert_eq!(
+            topic(search),
+            "les tarifs dans le document local Formation 2 jours"
+        );
+        assert!(confirms("Je confirme la recherche à 8 h.", search));
+        assert!(!confirms("Je confirme la recherche dans 2 jours.", search));
+
+        for reminder in [
+            "Dans 10 minutes, rappelle-moi de lire Formation 2 jours.",
+            "Rappelle-moi de lire Formation 2 jours dans 10 minutes.",
+        ] {
+            assert_eq!(
+                parse(reminder),
+                Some(Intent::Create(When::After(600))),
+                "{reminder}"
+            );
+            assert_eq!(topic(reminder), "lire Formation 2 jours");
+            assert!(confirms("Je confirme ce rappel dans 10 minutes.", reminder));
+            assert!(!confirms("Je confirme ce rappel dans 2 jours.", reminder));
+        }
+        let reminder = "Dans une heure, rappelle-moi de réserver un atelier de 2 heures.";
+        assert_eq!(parse(reminder), Some(Intent::Create(When::After(3600))));
+        assert_eq!(topic(reminder), "réserver un atelier de 2 heures");
+        for text in [
+            "Rappelle-moi de sortir dans 1 heure ou 2 heures.",
+            "Rappelle-moi de sortir dans 1 heure et 2 jours.",
+            "Rappelle-moi dans 10 minutes à 2 h de sortir.",
+            "Rappelle-moi de sortir dans 10 minutes à deux heures.",
+            "Dans 1 heure, rappelle-moi de sortir dans 2 heures.",
+        ] {
+            assert!(matches!(parse(text), Some(Intent::Clarify(_))), "{text}");
         }
     }
 

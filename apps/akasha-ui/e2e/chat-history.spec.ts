@@ -22,8 +22,17 @@ test.beforeEach(async ({ page }) => {
             task_id: "example", message: (event as CustomEvent).detail,
           } }),
         }));
-        constructor() { window.addEventListener("test-token", this.progress); }
-        close() { window.removeEventListener("test-token", this.progress); }
+        delivery = (event: Event) => this.onmessage?.(new MessageEvent("message", {
+          data: JSON.stringify({ event_type: "chat_delivery", payload: (event as CustomEvent).detail }),
+        }));
+        constructor() {
+          window.addEventListener("test-token", this.progress);
+          window.addEventListener("test-delivery", this.delivery);
+        }
+        close() {
+          window.removeEventListener("test-token", this.progress);
+          window.removeEventListener("test-delivery", this.delivery);
+        }
       },
       __TAURI_INTERNALS__: {
         invoke: async (command: string, args: { sessionId: string; newSession?: boolean }) => {
@@ -44,7 +53,7 @@ test.beforeEach(async ({ page }) => {
               session_id: args.sessionId,
               turns: Array.from({ length: 40 }, (_, i) => ({
                 role: i % 2 ? "assistant" : "user", content: "**" + args.sessionId + "-" + i + "**\n\nExample",
-              })),
+              })).concat(JSON.parse(sessionStorage.getItem("test-deliveries-" + args.sessionId) ?? "[]")),
             };
           }
           if (command === "send_message_ack") {
@@ -82,6 +91,28 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/__e2e_daemon/**", route => route.fulfill({ json: { status: "ok", tasks: [] } }));
   await page.goto("/");
   await expect(page.locator(".message strong").last()).toHaveText("one-39");
+});
+
+test("scheduled messages reach the open conversation once without replacing its draft", async ({ page }) => {
+  const draft = page.locator("#chat-input");
+  await draft.fill("Brouillon en cours");
+  await page.evaluate(() => {
+    for (const session_id of ["three", "one"]) {
+      const delivery_id = crypto.randomUUID();
+      const content = session_id === "one" ? "Rappel du matin" : "Autre conversation privée";
+      sessionStorage.setItem("test-deliveries-" + session_id, JSON.stringify([
+        { role: "assistant", delivery_id, content },
+      ]));
+      for (let i = 0; i < 2; i++) {
+        window.dispatchEvent(new CustomEvent("test-delivery", { detail: { session_id, delivery_id } }));
+      }
+    }
+  });
+  const messages = page.locator(".message");
+  await expect(messages.last()).toContainText("Rappel du matin");
+  await expect(messages.filter({ hasText: "Rappel du matin" })).toHaveCount(1);
+  await expect(messages.filter({ hasText: "Autre conversation privée" })).toHaveCount(0);
+  await expect(draft).toHaveValue("Brouillon en cours");
 });
 
 for (const width of [1440, 390, 320]) {

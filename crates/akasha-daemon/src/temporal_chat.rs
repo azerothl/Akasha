@@ -1,6 +1,7 @@
 //! First-party chat scheduling. Record a proposal, then confirm exactly that
 //! proposal. Never ask a language model to guess a delay or to execute the
 //! original user instruction again at delivery time.
+use crate::agents::EventBus;
 use crate::temporal_request::{self as request, Intent, Kind, Target, When};
 use akasha_store::{
     platform_extras::{Wakeup, WakeupStore},
@@ -454,9 +455,21 @@ fn active_plan(path: &Path, id: Uuid) -> Result<Plan> {
     serde_json::from_str(&body).map_err(Into::into)
 }
 
-async fn deliver(memory: Option<&crate::memory::ShortTermStore>, session: &str, message: String) {
+async fn deliver(
+    memory: Option<&crate::memory::ShortTermStore>,
+    bus: &EventBus,
+    session: &str,
+    id: Uuid,
+    message: String,
+) {
     if let Some(memory) = memory.filter(|_| !session.is_empty()) {
-        memory.append(session, "assistant", message).await;
+        // The global stream carries only a hint. Clients fetch the exact
+        // turn from the active session after it is visible in history.
+        memory.append_delivery(session, message, id).await;
+        let _ = bus.send(akasha_core::EventEnvelope::new(
+            akasha_core::EventType::ChatDelivery,
+            Some(json!({"session_id": session, "delivery_id": id})),
+        ));
     }
 }
 
@@ -479,8 +492,20 @@ impl ReminderDelivery {
         })
     }
 
-    pub(super) async fn send(self, path: &Path, memory: Option<&crate::memory::ShortTermStore>) {
-        deliver(memory, &self.session, format!("Rappel — {}", self.topic)).await;
+    pub(super) async fn send(
+        self,
+        path: &Path,
+        memory: Option<&crate::memory::ShortTermStore>,
+        bus: &EventBus,
+    ) {
+        deliver(
+            memory,
+            bus,
+            &self.session,
+            self.id,
+            format!("Rappel — {}", self.topic),
+        )
+        .await;
         if let Ok(db) = akasha_store::memory_protection::open_connection(path) {
             let _ = db.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()]);
         }
@@ -623,6 +648,7 @@ pub(super) async fn run_local(
     run: Uuid,
     task: Uuid,
     memory: Option<&crate::memory::ShortTermStore>,
+    bus: &EventBus,
 ) -> Result<()> {
     let now = Utc::now();
     {
@@ -649,7 +675,7 @@ pub(super) async fn run_local(
         Ok((plan.session, found))
     })
     .await?;
-    finish_local(path, run, task, now, result, memory).await
+    finish_local(path, run, task, now, result, memory, bus).await
 }
 
 async fn finish_local(
@@ -659,6 +685,7 @@ async fn finish_local(
     started: DateTime<Utc>,
     result: Result<(String, String)>,
     memory: Option<&crate::memory::ShortTermStore>,
+    bus: &EventBus,
 ) -> Result<()> {
     let (proposed, session, message) = match result {
         Ok((session, report)) => (TaskStatus::Completed, Some(session), report),
@@ -678,7 +705,7 @@ async fn finish_local(
     let deliverable = actual == TaskStatus::Completed;
     record_local_run(path, run, actual, Some(started))?;
     if let Some(session) = session.filter(|_| deliverable) {
-        deliver(memory, &session, message).await;
+        deliver(memory, bus, &session, run, message).await;
     }
     Ok(())
 }
@@ -867,6 +894,7 @@ mod tests {
         let schedules = ScheduleStore::open(&path)?;
         let watch = schedules.list_enabled_schedules()?[0].id;
         let tasks = TaskStore::open(&path)?;
+        let (bus, mut events) = crate::agents::new_event_bus();
         for (initial, stop) in [
             (TaskStatus::Pending, TaskStatus::Cancelled),
             (TaskStatus::Running, TaskStatus::Cancelled),
@@ -896,7 +924,7 @@ mod tests {
             })?;
             assert!(tasks.transition_if(task, &[initial.clone()], stop.clone())?);
             if initial == TaskStatus::Pending {
-                run_local(&path, watch, run, task, Some(&memory)).await?;
+                run_local(&path, watch, run, task, Some(&memory), &bus).await?;
             } else {
                 // Model a stop after reading the file but before publication.
                 finish_local(
@@ -906,9 +934,11 @@ mod tests {
                     now,
                     Ok(("a".into(), "Extrait privé".into())),
                     Some(&memory),
+                    &bus,
                 )
                 .await?;
             }
+            assert!(events.try_recv().is_err());
             assert!(memory.get_turns("a").await.is_empty());
             assert!(tasks.get_outcome(task)?.unwrap().get("response").is_none());
             let expected = if stop == TaskStatus::Cancelled {
@@ -1002,7 +1032,7 @@ mod tests {
         )
         .unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-        let (bus, _) = crate::agents::new_event_bus();
+        let (bus, mut events) = crate::agents::new_event_bus();
         let memory = ShortTermStore::new(40, 0.8);
         for _ in 0..2 {
             crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&memory))
@@ -1015,6 +1045,27 @@ mod tests {
         assert!(once[0].content.contains("fenêtre"));
         let daily = memory.get_turns("b").await;
         assert_eq!(daily.len(), 1);
+        let mut delivered = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.event_type.as_str() == "chat_delivery" {
+                assert_eq!(
+                    akasha_core::EventType::from_str("chat_delivery"),
+                    Some(event.event_type)
+                );
+                delivered.push(event.payload.unwrap());
+            }
+        }
+        let reminder = once[0].delivery_id.unwrap();
+        let report = daily[0].delivery_id.unwrap();
+        assert_ne!(reminder, report);
+        assert_eq!(
+            delivered,
+            vec![
+                json!({"session_id": "a", "delivery_id": reminder}),
+                json!({"session_id": "b", "delivery_id": report}),
+            ]
+        );
+        assert_eq!(json!(daily[0])["delivery_id"], json!(report));
         assert!(
             daily[0].content.contains("vendredi") && !daily[0].content.contains("moteur"),
             "{}",

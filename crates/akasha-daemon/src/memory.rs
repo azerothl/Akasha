@@ -21,6 +21,9 @@ pub fn is_safe_session_id(session_id: &str) -> bool {
 /// One turn in the conversation (user or assistant).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationTurn {
+    /// Stable only for scheduler deliveries. Old sessions have no such field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<uuid::Uuid>,
     pub role: String, // "user" | "assistant" | "system"
     pub content: String,
 }
@@ -220,6 +223,14 @@ impl ShortTermStore {
     /// Append a turn and trim if over max_turns_per_session.
     /// When persistence_dir is set, the session is persisted to disk.
     pub async fn append(&self, session_id: &str, role: &str, content: String) {
+        self.append_turn(session_id, role, content, None).await;
+    }
+
+    pub(crate) async fn append_delivery(&self, session_id: &str, content: String, id: uuid::Uuid) {
+        self.append_turn(session_id, "assistant", content, Some(id)).await;
+    }
+
+    async fn append_turn(&self, session_id: &str, role: &str, content: String, delivery_id: Option<uuid::Uuid>) {
         // A local answer may be the first operation after restarting the daemon.
         let writer = self.writer(session_id).await;
         if writer.is_some() {
@@ -229,6 +240,7 @@ impl ShortTermStore {
             let mut g = self.sessions.write().await;
             let turns = g.entry(session_id.to_string()).or_default();
             turns.push(ConversationTurn {
+                delivery_id,
                 role: role.to_string(),
                 content,
             });
@@ -241,6 +253,7 @@ impl ShortTermStore {
                     turns.drain(..=excess);
                     if let Some(tag) = tag {
                         turns.insert(0, ConversationTurn {
+                            delivery_id: None,
                             role: "format".into(),
                             content: format!("Start every answer with {tag}."),
                         });
@@ -320,6 +333,7 @@ impl ShortTermStore {
             if count >= turns.len() {
                 turns.clear();
                 turns.push(ConversationTurn {
+                    delivery_id: None,
                     role: "system".to_string(),
                     content: summary,
                 });
@@ -328,6 +342,7 @@ impl ShortTermStore {
                 turns.insert(
                     0,
                     ConversationTurn {
+                        delivery_id: None,
                         role: "system".to_string(),
                         content: format!("Summary of previous conversation: {}", summary),
                     },
@@ -335,6 +350,7 @@ impl ShortTermStore {
             }
             if let Some(tag) = tag {
                 turns.insert(1, ConversationTurn {
+                    delivery_id: None,
                     role: "format".into(),
                     content: format!("Start every answer with {tag}."),
                 });
@@ -569,7 +585,7 @@ mod tests {
     }
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
-        ConversationTurn { role: role.into(), content: content.into() }
+        ConversationTurn { delivery_id: None, role: role.into(), content: content.into() }
     }
 
     #[test]

@@ -37,6 +37,7 @@ import { NotificationCenter } from "./components/NotificationCenter";
 import { AppNotificationsSync } from "./components/AppNotificationsSync";
 import { useNotify } from "./notifications/useNotifyOnMessage";
 import { useVoiceMessage } from "./hooks/useVoiceMessage";
+import { useChatDeliveries, type ChatHistory } from "./hooks/useChatDeliveries";
 import { InfoTip, Tooltip } from "./components/Tooltip";
 import { ChatRenderer } from "./components/ChatRenderer";
 import { FusionIcon, FusionMark } from "./components/FusionMark";
@@ -701,6 +702,7 @@ function extractAdvancedViewData(payload: unknown): EventAdvancedView | null {
 type ChatMessageRow = {
   role: "user" | "assistant" | "system";
   text: string;
+  deliveryId?: string;
   error?: boolean;
   streaming?: boolean;
   taskId?: string;
@@ -708,13 +710,11 @@ type ChatMessageRow = {
   usage?: ModelUsageStats;
 };
 
-type ChatHistory = { session_id?: string; turns?: Array<{ role: string; content: string }> };
-
 function historyRows(sid: string, turns: ChatHistory["turns"] = []): ChatMessageRow[] {
-  return turns.map(({ role, content: text }) => {
+  return turns.map(({ role, content: text, delivery_id: deliveryId }) => {
     if (role !== "assistant") return { role: role === "user" ? "user" : "system", text };
     const mapVisual = extractChatMapVisualFromAssistantText(text) ?? tryLoadCachedChatMapVisual(sid, text);
-    return mapVisual ? { role, text, mapVisual } : { role, text };
+    return { role, text, deliveryId, mapVisual: mapVisual ?? undefined };
   });
 }
 
@@ -2629,9 +2629,12 @@ function App() {
   const [attachments, setAttachments] = useState<Array<{ id: string; name: string; typ: "image" | "document"; content_base64: string; mime_type: string }>>([]);
   // IPC reads cannot be aborted; only the latest requested history may populate the chat.
   const historyVersion = useRef(0);
-  // History turns have no stable IDs. Keep the draft editable, but do not
+  // Ordinary history turns have no stable IDs. Keep the draft editable, but do not
   // race a send against a read or try to deduplicate equal message texts.
   const [historyLoading, setHistoryLoading] = useState(true);
+  const receiveChatDelivery = useChatDeliveries({
+    sessionId, incognito: chatIncognito, historyLoading, historyRows, setMessages,
+  });
   // Slash results are not part of daemon history. Hold late confirmations only
   // in memory until the originating thread is visible and its history is ready.
   const [lateSlashResults, setLateSlashResults] = useState<Array<{ sid: string; row: ChatMessageRow }>>([]);
@@ -3001,6 +3004,16 @@ function App() {
             setMessages(historyRows(data.session_id, data.turns));
           } else if (!chatOwner(data.session_id)) {
             // Session empty: onboarding, proactive check-in, or first-today greeting.
+            const showGreeting = (sid: string, text: string) => {
+              // Keep deliveries that arrived while waiting for the greeting, only in their thread.
+              setMessages(prev => [{ role: "assistant", text }, ...(sid === data.session_id ? prev : [])]);
+              setSessionId(sid);
+              try {
+                localStorage.setItem(AKASHA_SESSION_ID_KEY, sid);
+              } catch {
+                /* ignore */
+              }
+            };
             try {
               const profile = await invoke<{ how_to_call?: string; onboarding_completed?: boolean }>("get_user_profile", { port: DAEMON_PORT });
               if (stale()) return;
@@ -3011,13 +3024,7 @@ function App() {
                 const msg = first?.message?.trim();
                 // A late greeting must not switch the thread after a privacy choice.
                 if (msg && first?.session_id && (!consentEditedDuringStartup.current || first.session_id === data.session_id)) {
-                  setMessages([{ role: "assistant", text: msg }]);
-                  setSessionId(first.session_id);
-                  try {
-                    localStorage.setItem(AKASHA_SESSION_ID_KEY, first.session_id);
-                  } catch {
-                    /* ignore */
-                  }
+                  showGreeting(first.session_id, msg);
                 }
               } else {
                 const proactive = await invoke<{ message?: string; session_id?: string }>("get_first_message", { context: "proactive", port: DAEMON_PORT });
@@ -3031,13 +3038,7 @@ function App() {
                   sid = firstToday?.session_id;
                 }
                 if (msg && sid && (!consentEditedDuringStartup.current || sid === data.session_id)) {
-                  setMessages([{ role: "assistant", text: msg }]);
-                  setSessionId(sid);
-                  try {
-                    localStorage.setItem(AKASHA_SESSION_ID_KEY, sid);
-                  } catch {
-                    /* ignore */
-                  }
+                  showGreeting(sid, msg);
                 }
               }
             } catch {
@@ -4361,7 +4362,7 @@ function App() {
   useEffect(() => {
     if (!health?.ok) return;
     const sseTypes =
-      "progress_update,task_completed,task_failed,task_cancelled,todo_list_updated,user_steering_queued,user_follow_up_queued,user_steering_applied,user_follow_up_applied,user_queue_flushed";
+      "progress_update,task_completed,task_failed,task_cancelled,todo_list_updated,user_steering_queued,user_follow_up_queued,user_steering_applied,user_follow_up_applied,user_queue_flushed,chat_delivery";
     const base = E2E_WEB
       ? e2eDaemonHttpUrl("/api/events")
       : `http://127.0.0.1:${health.port ?? DAEMON_PORT}/api/events`;
@@ -4391,6 +4392,10 @@ function App() {
             payload?: { task_id?: string; message?: string; text?: string } | Record<string, unknown>;
             correlation_id?: string | null;
           };
+          if (d.event_type === "chat_delivery") {
+            receiveChatDelivery(d.payload);
+            return;
+          }
           const shouldRefreshTaskList =
             d.event_type === "task_completed" ||
             d.event_type === "task_failed" ||
@@ -4466,7 +4471,7 @@ function App() {
       es?.close();
       stopPollFallback();
     };
-  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress]);
+  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress, receiveChatDelivery]);
 
   useEffect(() => {
     const task = tasksList[tasksSelected];

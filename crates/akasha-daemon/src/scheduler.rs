@@ -267,7 +267,7 @@ async fn process_schedules(
     for (run_id, task_id, message, session_id) in &pending {
         if let Some(id) = session_id.strip_prefix(crate::temporal_chat::LOCAL_WATCH) {
             let result = match Uuid::parse_str(id) {
-                Ok(watch) => crate::temporal_chat::run_local(store_path, watch, *run_id, *task_id, sessions).await,
+                Ok(watch) => crate::temporal_chat::run_local(store_path, watch, *run_id, *task_id, sessions, bus).await,
                 Err(error) => Err(error.into()),
             };
             if let Err(error) = result {
@@ -379,7 +379,7 @@ async fn process_due_wakeups(
     let fired =
         tokio::task::spawn_blocking(move || dispatch_wakeups(&path, &tx, &events, now)).await??;
     for reminder in fired {
-        reminder.send(store_path, sessions).await;
+        reminder.send(store_path, sessions, bus).await;
     }
     Ok(())
 }

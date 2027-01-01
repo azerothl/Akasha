@@ -969,7 +969,7 @@ mod tests {
         for fragment in ["FLEX94", "Combien", "Note de présentation", "Tableau", "accents graves"] {
             assert!(!source.contains(fragment), "{fragment}");
         }
-        let turns = [crate::memory::ConversationTurn { role: "user".into(), content: source }];
+        let turns = [crate::memory::ConversationTurn { delivery_id: None, role: "user".into(), content: source }];
         let follow = JOB.replace("Le seuil est fixé à 45 cm.", "La bobine Jade est coupée en deux.");
         let plan = super::super::Reply::with_context(&turns, &follow, true);
         let prompt = plan.model_input();

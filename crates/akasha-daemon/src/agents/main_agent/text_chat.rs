@@ -117,7 +117,7 @@ fn missing_source(text: &str, inline_notes: bool) -> bool {
             .unwrap()
     });
     static PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)^\s*(?:(?:fourni(?:e)?s?|ci-dessous)\s*)?(?:\x{fffc}|:\s*\S)").unwrap()
+        Regex::new(r"(?i)^\s*(?:(?:fourni(?:e)?s?|ci-dessous)\s*)?(?::\s*(\S.*)|\x{fffc})").unwrap()
     });
     static DRAFT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?:brouillon (?:de |d['’])|draft (?:a |an )?)$").unwrap()
@@ -137,6 +137,14 @@ fn missing_source(text: &str, inline_notes: bool) -> bool {
             }
             let before = &clause[..source.start()];
             let after = &clause[source.end()..];
+            // The transformation can introduce its input in the same clause.
+            // A response instruction after a colon is not source material.
+            if let Some(payload) = PAYLOAD.captures(after) {
+                let body = payload.get(1).map_or("", |m| m.as_str());
+                if !REPLY.is_match(body) && !ACTION.is_match(body) && !body.ends_with('?') {
+                    continue;
+                }
+            }
             if clause.ends_with('?') {
                 return true;
             }
@@ -148,7 +156,7 @@ fn missing_source(text: &str, inline_notes: bool) -> bool {
             }
             let counted =
                 COUNT.is_match(before) && !crate::inline_reply::declaration(clause).is_empty();
-            if !counted && !PAYLOAD.is_match(after) {
+            if !counted {
                 return true;
             }
         }
@@ -202,7 +210,7 @@ fn hypothetical_duration(plain: &str) -> bool {
             .any(|s| lower.contains(s))
 }
 
-fn constrained_text(plain: &str, quoted: bool) -> bool {
+fn constrained_text(plain: &str, has_input: bool) -> bool {
     static OUTPUT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)\b(?:commence chaque réponse|confirme par|(?:re)?donne (?:l['’]ancien|les? nouveaux?)|hh:mm|hhhmm|(?:re)?donne (?:un entier|le prénom|le nom|le code|le nombre|la lettre)|sépare|additionne|lettres? majuscules?|",
@@ -288,7 +296,7 @@ fn constrained_text(plain: &str, quoted: bool) -> bool {
             && !OUTPUT.is_match(s)
             && (s.bytes().any(|b| b.is_ascii_digit()) || QUANTITY.is_match(s))
     });
-    let explicit = quoted || INLINE.is_match(plain) || operands;
+    let explicit = has_input || INLINE.is_match(plain) || operands;
     let flags = crate::api::compute_message_intent_flags(plain);
     if flags.save_file
         || flags.social_feed_fetch
@@ -331,11 +339,15 @@ impl MainAgent {
             Regex::new(r"(?i)^notes? (?:de (?:réunion|cours|lecture|service)|prises? en séance)\s*[.:]\s+[^!?.]{8,}[.]\s+.+").unwrap()
         });
         let inline_notes = INLINE_NOTES.is_match(text) && !PERSONAL.is_match(text);
-        if SOURCE.is_match(&plain) && missing_source(text, inline_notes) {
+        let has_source = SOURCE.is_match(&plain);
+        if has_source && missing_source(text, inline_notes) {
             return false;
         }
         if !text.split_whitespace().any(|w| w.len() > 256)
-            && constrained_text(&plain, matches!(plain, std::borrow::Cow::Owned(_)))
+            && constrained_text(
+                &plain,
+                has_source || matches!(plain, std::borrow::Cow::Owned(_)),
+            )
         {
             return true;
         }
@@ -379,10 +391,7 @@ impl MainAgent {
             .flat_map(|clause| NUMBER.find_iter(clause))
             .nth(1)
             .is_some();
-        let supplied = SUPPLIED.is_match(text) || inline_notes;
-        if SOURCE.is_match(text) && !supplied {
-            return false;
-        }
+        let supplied = has_source || SUPPLIED.is_match(text) || inline_notes;
         // A mention of a date, price or train may be input data. Require
         // actual quantities or a quoted excerpt before treating it as such.
         static BUSINESS: LazyLock<Regex> =
@@ -623,6 +632,9 @@ mod tests {
             "Paul a reçu 6 mails. Combien de mails ai-je reçus ? Réponds en chiffres uniquement.",
             "Extrait du document « Une date. » Donne uniquement la date du rendez-vous.",
             "Lis les 3 mails. Réponds uniquement par un nombre.",
+            "Extrais le montant de la facture : réponds uniquement par un nombre.",
+            "Extrais le montant de la facture. Réponds uniquement par « Total ».",
+            "Extrais le montant de la facture : « Total 42 ». Lis aussi mes mails.",
         ] {
             assert!(!MainAgent::is_text_chat(request), "{request}");
         }
@@ -631,6 +643,10 @@ mod tests {
             "Extrait du mail fourni : « Le rendez-vous est à Tours. » Donne seulement la ville.",
             "Voici le mail : « Départ prévu à Lyon. » Quelle ville ? Un mot seul.",
             "Voici la facture : montant total 35 euros. Extrais uniquement le montant.",
+            "Extrais uniquement le montant de cette facture : « Total 35 euros ».",
+            "Extrais le montant de la facture fournie : « Total 35 euros ».",
+            "Résume ce message : La réunion commence à midi. Une seule ligne.",
+            "Traduis cette note : « Le dossier est prêt. »",
             "Deux messages arrivent puis trois messages suivent. Donne le total, un entier seul.",
             "Rédige un brouillon de mail sans rien envoyer. Une seule ligne.",
         ] {

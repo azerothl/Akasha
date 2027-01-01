@@ -751,6 +751,7 @@ mod tests {
     use super::*;
     fn turn(role: &str, content: &str) -> ConversationTurn {
         ConversationTurn {
+            delivery_id: None,
             role: role.to_owned(),
             content: content.to_owned(),
         }

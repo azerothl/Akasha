@@ -5678,10 +5678,12 @@ mod tests {
     fn build_session_recap_reply_filters_noise() {
         let turns = vec![
             crate::memory::ConversationTurn {
+                delivery_id: None,
                 role: "assistant".to_string(),
                 content: "tools_policy.yaml blocked write_file".to_string(),
             },
             crate::memory::ConversationTurn {
+                delivery_id: None,
                 role: "assistant".to_string(),
                 content: "On a mis en place le fast-path small-talk et ajouté des garde-fous de pertinence.".to_string(),
             },
