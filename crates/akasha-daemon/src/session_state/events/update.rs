@@ -247,10 +247,14 @@ impl Ledger {
         // message. Never carry an implicit subject across separate turns.
         let mut subject = None;
         for sentence in text.split('?').next()?.split(['.', '!', ';']) {
+            let sentence = sentence.trim();
+            if sentence.is_empty() {
+                continue;
+            }
             let clause = sentence.to_lowercase();
             match self.mentions(&clause).as_slice() {
                 [id] => subject = Some(*id),
-                [] => (),
+                [] if rx!(r"^(?:il|elle|ils|elles|on|les autres|les suivants|sa|son|ses|celui-ci|celle-ci|ce dernier|cette dernière|le tarif|le prix|la salle|les places|tous|toutes|[0-9]+)\b").is_match(clause.trim()) => (),
                 _ => {
                     subject = None;
                     continue;
@@ -271,7 +275,7 @@ impl Ledger {
                 if name.len() > 80 {
                     return None;
                 }
-                if rx!(r"(?i)\b(?:pas|non|jamais|plus|ni)\b").is_match(clause) {
+                if rx!(r"(?i)\b(?:pas|non|jamais|ni|(?:ne |n')\w+ plus)\s*$").is_match(clause) {
                     excluded.push(name);
                 } else if assigned.replace(name).is_some_and(|prior| prior != name) {
                     return None;
@@ -298,20 +302,41 @@ impl Ledger {
 
 impl Event {
     fn update_people(&mut self, q: &str) -> Option<()> {
-        let departure = any(q, &["désist", "annulent", "annule ", "retire"]);
-        let arrival = any(q, &["en plus", "supplémentaire", "ajoute", "s'ajoutent"]);
         let people = rx!(
             r"\b([\p{L}\d-]+) (?:(?:personnes?|places?|participants?|inscrits?|spectateurs?) )?(payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?|participants?|inscrits?|spectateurs?|personnes?|places?)\b"
         );
-        let mut changes = people
-            .captures_iter(q)
-            .filter_map(|m| Some((integer(&m[1])?, m.get(2)?.as_str())));
-        if let Some((count, kind)) = changes.next().filter(|_| departure || arrival) {
-            // Multiple quantities need separate roles. Never use a standing
-            // count as the size of a movement or sum only the first group.
-            if changes.next().is_some() || departure == arrival {
+        // A movement is a relation to a quantity, not a keyword anywhere
+        // in a sentence. Count all candidates before parsing any number.
+        let quantities: Vec<_> = people.captures_iter(q).collect();
+        let first = quantities.first();
+        let movement = |group: &regex::Captures<'_>| {
+            let span = group.get(0).expect("quantity");
+            let before = &q[..span.start()];
+            let after = &q[span.end()..];
+            let arrival = rx!(r"\bajout(?:e|ent|er)\s+$").is_match(before)
+                || rx!(r"^\s+(?:en plus|supplémentaires?|(?:(?:de |d')\w+ )?s'ajout(?:e|ent))\b")
+                    .is_match(after);
+            let departure = rx!(r"\b(?:annul|retir)(?:e|ent|er)\s+$").is_match(before)
+                || rx!(r"^\s+(?:(?:de |d')\w+ )?(?:se désist\w*|annul(?:e|ent))\b").is_match(after);
+            (arrival, departure)
+        };
+        let signed = quantities
+            .iter()
+            .any(|group| movement(group) != (false, false));
+        if first.is_some()
+            && (rx!(r"\b(?:pas|jamais|ni|non|aucun)\b").is_match(&q.replace("aucun invité", ""))
+                || (!signed && rx!(r"\b(?:désist\w*|annul\w*|retir\w*|s'ajout\w*)\b").is_match(q)))
+        {
+            return None;
+        }
+        if signed {
+            let change = first?;
+            let (arrival, departure) = movement(&change);
+            if quantities.len() != 1 || departure == arrival {
                 return None;
             }
+            let count = integer(&change[1])?;
+            let kind = change.get(2)?.as_str();
             let delta = if departure { -count } else { count };
             let remaining = self.total?.checked_add(delta)?;
             if remaining < 0 {
@@ -331,6 +356,15 @@ impl Event {
             q,
             rx!(r"\b([\p{L}\d-]+) (?:inscrits?|participants?|spectateurs?)\b"),
         ) {
+            let total = rx!(r"^(?:inscrits?|participants?|spectateurs?)$");
+            if quantities
+                .iter()
+                .filter(|group| total.is_match(&group[2]))
+                .count()
+                > 1
+            {
+                return None;
+            }
             self.total = Some(n);
             self.free = if any(q, &["tous payants", "aucun invité", "toutes payantes"]) {
                 Some(0)

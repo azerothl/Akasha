@@ -149,7 +149,13 @@ fn event_statements(text: &str) -> String {
     crate::inline_reply::sentences(text)
         .into_iter()
         .map(|(part, _)| part.trim())
-        .filter(|part| !part.ends_with('?') && !rx!(r"(?i)^est-ce qu(?:e\b|')").is_match(part))
+        .filter(|part| {
+            let question =
+                rx!(r"(?i)^(?:est-ce qu(?:e\b|')|(?:qui|quels?|quelles?|combien|quand|où)\b)");
+            !part.ends_with('?')
+                && (!question.is_match(part)
+                    || rx!(r"(?i)^(?:quand|où|qui)\b[^,]+,\s+\S").is_match(part))
+        })
         .collect::<Vec<_>>()
         .join(". ")
 }
@@ -282,6 +288,48 @@ mod tests {
                 income
             ),
             None
+        );
+    }
+
+    #[test]
+    fn unrelated_or_ambiguous_clauses_are_not_attendance_movements() {
+        let q = "Combien d'inscrits pour Jazz ?";
+        for change in [
+            "En plus, Jazz compte 31 inscrits dont 4 invités.",
+            "Jazz compte 31 inscrits et ajoute une salle supplémentaire.",
+            "Jazz ajoute une note sur ses 31 inscrits.",
+        ] {
+            assert_eq!(
+                evidence(&[MUSIC, change], q).as_deref(),
+                Some("31"),
+                "{change}"
+            );
+        }
+        for change in [
+            "Jazz ne compte pas 20 inscrits mais 31 inscrits.",
+            "Jazz n'ajoute pas cinq participants payants.",
+            "Sur 31 inscrits de Jazz, vingt-deux participants se désistent.",
+            "Cent participants et deux invités de Jazz annulent.",
+        ] {
+            assert_eq!(evidence(&[MUSIC, change], q), None, "{change}");
+        }
+    }
+
+    #[test]
+    fn a_new_subject_or_question_does_not_replace_the_last_event() {
+        let history = [
+            MUSIC,
+            "Jazz commence à 10:00 et dure une heure. Peinture commence à 12:00 et dure une heure.",
+            "Jazz dure plus longtemps en salle R-2.",
+            "Qui anime Jazz en salle E-2",
+        ];
+        assert_eq!(
+            evidence(&history, "Quelle est l'heure de fin de Jazz ?").as_deref(),
+            Some("11:00")
+        );
+        assert_eq!(
+            evidence(&history, "Quel est le code de salle de Jazz ?").as_deref(),
+            Some("R-2")
         );
     }
 
