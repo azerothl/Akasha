@@ -37,6 +37,7 @@ impl<'a, 's> Formula<'a, 's> {
             } else if group.units != term.units {
                 return None;
             }
+            group.repeated |= term.repeated || group.used & term.used != 0;
             group.used |= term.used;
             values.push(term.value);
             if self.take(')') {
@@ -46,27 +47,10 @@ impl<'a, 's> Formula<'a, 's> {
                 return None;
             }
         }
-        let n = values.len();
-        let sum = || values.iter().copied().try_fold(0i64, i64::checked_add);
-        group.value = match token.to_ascii_lowercase().as_str() {
-            "min" => values.into_iter().min(),
-            "max" => values.into_iter().max(),
-            "count" => {
-                group.units.clear();
-                Some(n as i64)
-            }
-            "sum" => sum(),
-            "avg" => exact_quotient(sum()?, n as i64),
-            "median" => {
-                values.sort_unstable();
-                if n % 2 == 1 {
-                    Some(values[n / 2])
-                } else {
-                    exact_quotient(values[n / 2 - 1].checked_add(values[n / 2])?, 2)
-                }
-            }
-            _ => None,
-        }?;
+        if token.eq_ignore_ascii_case("count") {
+            group.units.clear();
+        }
+        group.value = reduction(token, values)?;
         Some(group)
     }
 
@@ -127,6 +111,34 @@ impl<'a, 's> Formula<'a, 's> {
             }?;
         }
         Some(n)
+    }
+}
+
+// The model can also select an operation over the complete set of
+// retained, compatible scalar operands. Keep one arithmetic implementation
+// for both forms, including overflow and exactness of integer division.
+fn reduction(token: &str, mut values: Vec<i64>) -> Option<i64> {
+    let n = values.len();
+    if !(1..=64).contains(&n) {
+        return None;
+    }
+    let sum = || values.iter().copied().try_fold(0i64, i64::checked_add);
+    match token.to_ascii_lowercase().as_str() {
+        "min" => values.into_iter().min(),
+        "max" => values.into_iter().max(),
+        "count" => Some(n as i64),
+        "range" => values.iter().max()?.checked_sub(*values.iter().min()?),
+        "sum" => sum(),
+        "avg" => exact_quotient(sum()?, n as i64),
+        "median" => {
+            values.sort_unstable();
+            if n % 2 == 1 {
+                Some(values[n / 2])
+            } else {
+                exact_quotient(values[n / 2 - 1].checked_add(values[n / 2])?, 2)
+            }
+        }
+        _ => None,
     }
 }
 

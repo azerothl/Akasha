@@ -5,6 +5,8 @@ use crate::inline_reply::{sentences, vector::CALC};
 use regex::Regex;
 use std::{fmt::Write, sync::LazyLock};
 
+mod scalar;
+
 #[derive(Clone, Default)]
 pub(in crate::inline_reply) struct Sources {
     facts: Vec<Fact>,
@@ -28,6 +30,7 @@ struct Fact {
 pub(super) struct Quantity<'a> {
     pub(super) value: i64,
     pub(super) used: u64,
+    pub(super) repeated: bool,
     pub(super) units: BTreeMap<&'a str, i16>,
 }
 
@@ -36,11 +39,13 @@ impl<'a> Quantity<'a> {
         Self {
             value,
             used: 0,
+            repeated: false,
             units: BTreeMap::new(),
         }
     }
 
     pub(super) fn combine(&mut self, op: char, rhs: &Self) -> Option<()> {
+        self.repeated |= rhs.repeated || self.used & rhs.used != 0;
         self.used |= rhs.used;
         match op {
             '+' | '-' | '%' => (self.units == rhs.units).then_some(()),
@@ -87,13 +92,13 @@ impl Sources {
     }
 
     pub(in crate::inline_reply) fn read_for(source: &str, history: &str, question: &str) -> Self {
-        Self::collect(source, history, question).unwrap_or_else(|| Self {
+        Self::collect(source, history, question, false).unwrap_or_else(|| Self {
             incomplete: true,
             ..Self::default()
         })
     }
 
-    fn collect(source: &str, history: &str, question: &str) -> Option<Self> {
+    fn collect(source: &str, history: &str, question: &str, for_scalar: bool) -> Option<Self> {
         if source.len() > 16384 || history.len() > 16384 || question.len() > 16384 {
             return None;
         }
@@ -107,10 +112,11 @@ impl Sources {
             if turn <= last {
                 return None;
             }
-            register.append(turn, &text)?;
+            register.append(turn, &text, for_scalar)?;
             last = turn;
         }
-        register.append(0, source)?;
+        register.append(0, source, for_scalar)?;
+        let folded = for_scalar.then(|| question.to_lowercase());
         // A series consists of distinct explicitly named records with a
         // common unit. The question can narrow it without adding operands.
         let mut series: BTreeMap<&str, u64> = BTreeMap::new();
@@ -118,10 +124,15 @@ impl Sources {
         for (i, fact) in register.facts.iter().enumerate() {
             if let Some(subject) = fact.subject.as_ref().filter(|_| fact.live) {
                 *series.entry(&fact.unit).or_default() |= 1u64 << i;
-                if question.match_indices(subject.as_str()).any(|(p, s)| {
-                    !question[..p].ends_with(char::is_alphanumeric)
-                        && !question[p + s.len()..].starts_with(char::is_alphanumeric)
-                }) {
+                let named = if let Some(folded) = &folded {
+                    register.prose_match(fact, question, folded)
+                } else {
+                    question.match_indices(subject.as_str()).any(|(p, s)| {
+                        !question[..p].ends_with(char::is_alphanumeric)
+                            && !question[p + s.len()..].starts_with(char::is_alphanumeric)
+                    })
+                };
+                if named {
                     requested |= 1u64 << i;
                 }
             }
@@ -137,13 +148,19 @@ impl Sources {
         Some(register)
     }
 
-    fn append(&mut self, turn: usize, text: &str) -> Option<()> {
+    fn append(&mut self, turn: usize, text: &str, for_scalar: bool) -> Option<()> {
+        let mut correction = false;
         for (sentence, _) in sentences(text) {
             for clause in sentence
                 .split(';')
                 .flat_map(|s| s.split(", "))
+                .flat_map(|s| scalar::parts(s, for_scalar))
                 .map(str::trim)
             {
+                if for_scalar && scalar::revision_heading(clause) {
+                    correction = true;
+                    continue;
+                }
                 // A remaining number next to a redacted name cannot be
                 // attributed to a public subject. Do not expose it as a slot.
                 if clause.contains(CALC) {
@@ -151,12 +168,19 @@ impl Sources {
                     continue;
                 }
                 if let Some(row) = RECORD.captures(clause).filter(|r| !NUMBER.is_match(&r[2])) {
-                    let subject = row[2].trim();
                     let unit = row.get(5).map_or("", |v| v.as_str());
-                    let revised = row.get(1).is_some() || row.get(3).is_some();
+                    let revised = row.get(1).is_some()
+                        || row.get(3).is_some()
+                        || (for_scalar && (correction || scalar::version_word(&row[2])));
+                    correction = false;
+                    let subject = if for_scalar {
+                        self.scalar_label(&row[2], unit, revised)?
+                    } else {
+                        row[2].trim().to_owned()
+                    };
                     let mut live = true;
                     for prior in &mut self.facts {
-                        if prior.subject.as_deref() == Some(subject) {
+                        if prior.subject.as_deref() == Some(subject.as_str()) {
                             // Two unlabeled versions are ambiguous. A later
                             // explicit revision can disambiguate both.
                             prior.live = false;
@@ -169,7 +193,7 @@ impl Sources {
                         let value = row[4].parse::<i64>().ok()?;
                         self.push(Fact {
                             turn,
-                            subject: Some(subject.to_owned()),
+                            subject: Some(subject),
                             value,
                             unit: unit.into(),
                             live,
@@ -179,6 +203,13 @@ impl Sources {
                 }
                 if clause.contains("[masqué]") {
                     continue;
+                }
+                if for_scalar
+                    && NUMBER.is_match(clause)
+                    && (correction || scalar::version_word(clause))
+                {
+                    // A correction that we cannot bind is not a new operand.
+                    return None;
                 }
                 // Compatibility for unstructured operands. Never cut a
                 // date, decimal, time, compound ID or padded code into facts.
@@ -345,6 +376,11 @@ impl Sources {
             };
             let (expr, tail) = after.split_once('}')?;
             let result = self.expression(expr)?;
+            // A single requested scalar may not double-count an input
+            // occurrence. Separate cells may deliberately share a source.
+            if prose && result.repeated {
+                return None;
+            }
             used |= result.used;
             out.push_str(before);
             if prose {

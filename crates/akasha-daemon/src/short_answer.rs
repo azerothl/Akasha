@@ -755,9 +755,11 @@ pub(crate) async fn run(
         let private = review.filter(|_| !privacy.active() && buffer && prefix.is_none());
         let calculation = private.and_then(|reply| reply.calculation_input(question, &request));
         stages.calculation = calculation.is_some();
+        stages.source_count = calculation.as_ref().map(|(_, calc)| calc.source_count());
         let checked_input = private
             .filter(|_| calculation.is_none())
             .and_then(|reply| reply.checked_input(question, &request));
+        stages.checked_input = checked_input.is_some();
         // Only a local, buffered bundle may use the two existing calls to
         // compute common facts and then write the deliverables. The second
         // call has its own budget check. Neither call sees unmasked data.
@@ -811,9 +813,9 @@ pub(crate) async fn run(
         stages.end_call(model_turns);
         if let Some((_, calc)) = &calculation {
             response = response.map(|raw| {
-                let slot = raw.contains("@{");
-                let public = calc.finish(raw);
-                stages.verified_expression = slot && public.is_some();
+                let (public, attempted, accepted) = calc.finish_with_status(raw);
+                stages.attempted_expression = attempted;
+                stages.verified_expression = accepted;
                 public.unwrap_or_default()
             });
         }

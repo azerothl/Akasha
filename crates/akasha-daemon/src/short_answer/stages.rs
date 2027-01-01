@@ -9,6 +9,9 @@ pub(super) struct Stages {
     pub reason: Option<&'static str>,
     pub repeated: bool,
     pub calculation: bool,
+    pub source_count: Option<usize>,
+    pub attempted_expression: bool,
+    pub checked_input: bool,
     pub verified_expression: bool,
 }
 
@@ -43,7 +46,10 @@ impl Stages {
             "review_us":review, "repair_us":repair, "finish_us":finish,
             "retry_reason":self.reason, "repeated_defect":self.repeated,
             "calculation_offered":self.calculation,
-            "expression_checked":self.verified_expression
+            "calculation_sources":self.source_count,
+            "expression_attempted":self.attempted_expression,
+            "expression_checked":self.verified_expression,
+            "verification_offered":self.checked_input
         })
     }
 }
@@ -51,6 +57,23 @@ impl Stages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unverified_and_declined_calculations_stay_distinct() {
+        let rejected = Stages {
+            source_count: Some(3),
+            attempted_expression: true,
+            calculation: true,
+            ..Stages::start()
+        }
+        .report(1, None);
+        assert_eq!(rejected["calculation_sources"], 3);
+        assert_eq!(rejected["expression_attempted"], true);
+        assert_eq!(rejected["expression_checked"], false);
+        let idle = Stages::start().report(0, None);
+        assert!(idle["calculation_sources"].is_null());
+        assert_eq!(idle["expression_attempted"], false);
+    }
+
     #[test]
     fn idle_stages_do_not_absorb_work_from_other_paths() {
         let idle = Stages::start().report(0, None);

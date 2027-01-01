@@ -342,11 +342,33 @@ fn columns(q: &str, text: &str) -> Option<String> {
 
 /// Only offer a private expression for a single, unformatted integer.
 pub(crate) fn single_integer(request: &str) -> bool {
-    instruction(request).is_some_and(|q| !q.contains("json") && integer_shape(&q))
-}
-
-fn integer_shape(q: &str) -> bool {
-    q.contains("un seul entier") || q.contains("entier seul")
+    // Require a single scalar contract. A per-row integer or one field
+    // of a compound answer is not permission to reduce the whole reply.
+    static SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?x)\b(?:un\s+seul\s+(?:nombre\s+)?entier|",
+            r"(?:nombre\s+)?entier\s+(?:seul|uniquement|seulement)|",
+            r"(?:uniquement|seulement)\s+(?:(?:avec|par)\s+)?(?:un\s+|l['’])(?:nombre\s+)?entier)",
+            r"(?:\s*[,]?\s*sans\s+(?:unité|texte|commentaire|explication|espace)s?)*",
+            r"[.!\s]*$"
+        ))
+        .unwrap()
+    });
+    unquoted_instruction(request).is_some_and(|q| {
+        !q.contains(['|', '\n', '\r'])
+            && ![
+                "json",
+                "csv",
+                "séparé",
+                "par ligne",
+                "par colonne",
+                "pour chaque",
+                "par valeur",
+            ]
+            .iter()
+            .any(|token| q.contains(token))
+            && SHAPE.is_match(&q)
+    })
 }
 
 /// Only explicit, mechanically checkable contradictions justify another
@@ -377,7 +399,9 @@ pub(crate) fn defect(request: &str, answer: &str, contextual: bool) -> Option<&'
     {
         return Some("word");
     }
-    if integer_shape(&q) {
+    // A conflicting layout should still be reviewed. It must not enable
+    // the private calculator, which requires an unambiguous single field.
+    if q.contains("un seul entier") || q.contains("entier seul") || single_integer(request) {
         let digits = value.strip_prefix(['+', '-', '−']).unwrap_or(value);
         return (digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()))
             .then_some("integer");
@@ -438,6 +462,27 @@ pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_single_whole_answer_accepts_an_integer_selector() {
+        for q in [
+            "Combien ? Un seul nombre entier, sans unité.",
+            "Donne seulement un entier.",
+            "Entier uniquement.",
+        ] {
+            assert!(single_integer(q), "{q}");
+        }
+        for q in [
+            "Écris un seul entier par ligne.",
+            "Un seul entier puis une phrase.",
+            "Un objet JSON avec un seul entier.",
+            "Répète « un seul entier ».",
+            "Pour chaque colonne, un seul entier.",
+            "Explique en donnant un seul entier.",
+        ] {
+            assert!(!single_integer(q), "{q}");
+        }
+    }
+
     #[test]
     fn review_checks_declared_shape_and_respects_abstention() {
         let conflicts = |request: &str, answer: &str| super::conflicts(request, answer, false);
