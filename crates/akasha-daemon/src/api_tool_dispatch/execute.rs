@@ -1519,7 +1519,7 @@ pub(crate) async fn execute_tool_call_impl(
                     };
                     match TaskStore::open(path) {
                         Ok(store) => {
-                            if store.insert(&task).is_err() {
+                            if store.insert_with_private_context(&task, omissions.active()).is_err() {
                                 return (false, "[sessions_spawn] failed to insert task".to_string(), None);
                             }
                             let sid = if child_session_id.is_empty() {

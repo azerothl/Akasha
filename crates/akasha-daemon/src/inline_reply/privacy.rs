@@ -1,5 +1,7 @@
 //! Literal omissions stated in user-authored text. Keep this policy local to
 //! a reply. Neither a model interpretation nor a generated document adds rules.
+pub(crate) mod resume;
+
 use regex::Regex;
 use std::{collections::BTreeSet, ops::Range, sync::LazyLock};
 
@@ -142,11 +144,18 @@ impl Privacy {
             } else if mark.name("omit").is_some() || !RELATIVE.is_match(right) {
                 // A descriptive adjective inside a sentence is not itself
                 // a field label. Keep explicit values and quoted lists.
-                let label = left
-                    .split_whitespace()
-                    .next_back()
-                    .is_none_or(|w| LABEL.is_match(w) || w.ends_with([':', '=']));
                 let omit = mark.name("omit").is_some();
+                // A bare adjective needs field syntax. A proper name or
+                // quotation after a descriptive noun is not a declaration.
+                let label = left
+                    .rsplit([',', ':', '='])
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .all(|word| LABEL.is_match(word));
+                if !omit && !label && !right.trim_start().starts_with([':', '=']) {
+                    continue;
+                }
                 let single = right.split_whitespace().count() == 1;
                 self.collect(right, if omit { single } else { label });
             }
@@ -389,6 +398,28 @@ mod tests {
             assert!(p.contains(value), "{value}");
         }
         assert!(!p.contains("référence, libellé, moment"));
+    }
+
+    #[test]
+    fn descriptive_adjectives_do_not_redact_the_request_or_its_history() {
+        for text in [
+            "Recherche les écoles privées à Paris.",
+            "Explique le cloud privé Azure.",
+            "Analyse le rapport interne « Atlas ».",
+            "Describe the private collection in Berlin.",
+        ] {
+            let policy = Privacy::for_delivery(text, Some(text));
+            assert!(!policy.active(), "{text}");
+            assert_eq!(policy.redact(text), text);
+        }
+        let policy = Privacy::from_sources([
+            "Explique le cloud privé Azure. Code privé Zénith.",
+            "Dossier confidentiel : Comète. Garde Lisbonne secrète.",
+        ]);
+        assert!(!policy.contains("Azure"));
+        for value in ["Zénith", "Comète", "Lisbonne"] {
+            assert!(policy.contains(value), "{value}");
+        }
     }
 
     #[test]

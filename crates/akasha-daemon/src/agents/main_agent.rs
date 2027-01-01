@@ -708,7 +708,7 @@ User message:\n{}",
                 initial_message,
                 studio_project_id,
             };
-            store.insert(&task)?;
+            store.insert_with_private_context(&task, omissions.active())?;
             if inline_contract {
                 store.insert_event(task_id, crate::inline_reply::EVENT, None, &Utc::now().to_rfc3339())?;
             }
@@ -1145,6 +1145,11 @@ User message:\n{}",
                 anyhow::bail!("orchestration_checkpoint_required: la tâche orchestrée a été interrompue sans point de reprise vérifiable. Examinez les livrables déjà produits et soumettez une demande pour les étapes restantes.");
             }
         }
+        // Resolve privacy before changing any checkpoint, status or queue.
+        // Old masked previews may predate the durable protection flag.
+        let protected = store.requires_private_context(task_id)?
+            || task.initial_message.as_deref().is_some_and(|s| s.contains("[masqué]"));
+        let private = protected.then(|| crate::inline_reply::privacy::resume::load(store_path, task_id)).transpose()?;
         let checkpoint=if studio {Some(crate::studio_recovery::request_resume(store_path,task_id).map_err(anyhow::Error::msg)?)}else{None};
         // Remember the original status so we can roll back on channel closure.
         let original_status = task.status;
@@ -1174,9 +1179,8 @@ User message:\n{}",
                 .clone()
                 .unwrap_or_else(|| "(Reprise)".to_string()),
         };
-        // Session and execution mode are not persisted in the task store; use a
-        // day-scoped session id and direct conversation mode when resuming.
-        let session_id = if blocked_web_read { format!("web-resume-{task_id}") } else {
+        // Preserve the actual chat for protected resumes, never a reconstructed day session.
+        let session_id = if let Some(context) = &private { context.session.clone() } else if blocked_web_read { format!("web-resume-{task_id}") } else {
             checkpoint.as_ref().map(|checkpoint|checkpoint.session_id.clone()).unwrap_or_else(||format!("day-{}", chrono::Utc::now().format("%Y-%m-%d")))
         };
         let execution_mode = None;
@@ -1191,8 +1195,9 @@ User message:\n{}",
             image_data_urls: None,
             execution_mode,
             preferred_task_type: checkpoint.as_ref().and_then(|checkpoint|checkpoint.preferred_task_type.clone()),
-            incognito: blocked_web_read || logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
-            omissions: Default::default(),
+            incognito: blocked_web_read || logistics_incognito || private.as_ref().is_some_and(|context| context.incognito)
+                || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            omissions: private.as_ref().map(|context| context.omissions.clone()).unwrap_or_default(),
         };
         // Update status to Queued BEFORE enqueuing so the conversation worker won't
         // see a Paused/Interrupted status and silently drop the task.
@@ -1210,6 +1215,9 @@ User message:\n{}",
                     anyhow::bail!("conversation channel closed when resuming task")
                 }
             }
+        }
+        if let Some(context) = private {
+            context.handed_off(store_path, task_id);
         }
         let _ = self.bus.send(
             EventEnvelope::new(
@@ -1298,6 +1306,7 @@ mod tests {
         let task = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
             .await.unwrap().unwrap();
         assert_eq!(task.task_id, id);
+        assert!(akasha_store::TaskStore::open(&db).unwrap().requires_private_context(id).unwrap());
         assert!(task.message.contains("Alba"));
         assert!(!format!("{task:?}").to_lowercase().contains("kito"));
         let policy = task.omissions.including(
@@ -1315,6 +1324,51 @@ mod tests {
         assert!(outgoing.contains("alba"));
         assert!(!outgoing.contains("kito") && !outgoing.contains("opale_87"));
         assert!(policy.contains("Réponse pour Kito"));
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_the_original_session_and_never_uses_an_unprotected_preview() {
+        use crate::inline_reply::privacy::{resume, Privacy};
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (queue, _) = tokio::sync::mpsc::channel(1);
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(queue.clone(), queue),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx);
+        let store = TaskStore::open(&db).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        // The stored preview can end before any omission clause.
+        let task = Task {
+            id, parent_task_id: None, status: TaskStatus::Paused, assigned_agent: "conversation".into(),
+            created_at: now, updated_at: now, initial_message: Some("Continue la synthèse.".into()),
+            studio_project_id: None,
+        };
+        store.insert_with_private_context(&task, true).unwrap();
+        let policy = Privacy::from_sources(["Nom privé : Kito."]);
+        resume::on_stop(&db, id, &TaskStatus::Paused, "original", true, &policy);
+        agent.resume_task(&db, id).unwrap();
+        let resumed = rx.try_recv().unwrap();
+        assert_eq!(resumed.session_id, "original");
+        assert!(resumed.incognito);
+        assert!(resumed.omissions.contains("Profil Kito"));
+        assert!(!format!("{resumed:?}").to_lowercase().contains("kito"));
+        // Simulate interruption after handoff. No policy survives a process restart.
+        store.update_status(id, TaskStatus::Interrupted).unwrap();
+        let response = crate::api_routes_tasks::resume_task(&db, id, &agent).await;
+        assert!(response.contains("409 Conflict") && response.contains("private_context_required"));
+        assert!(!response.to_lowercase().contains("kito"));
+        assert_eq!(store.get(id).unwrap().unwrap().status, TaskStatus::Interrupted);
+        assert!(rx.try_recv().is_err());
+        let ordinary = Task { id: uuid::Uuid::new_v4(), ..task };
+        store.insert(&ordinary).unwrap();
+        agent.resume_task(&db, ordinary.id).unwrap();
+        assert!(!rx.try_recv().unwrap().omissions.active());
     }
 
     #[tokio::test]

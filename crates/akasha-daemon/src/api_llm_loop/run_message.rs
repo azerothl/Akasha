@@ -765,6 +765,9 @@ pub(crate) async fn run_message_via_llm(
     let mut logistics_request = None;
     let started=match TaskStore::open(&store_path).and_then(|store| {
         task_snapshot = store.get(task_id).ok().flatten();
+        if store.requires_private_context(task_id)? && !dispatch_omissions.active() {
+            anyhow::bail!("private_context_required");
+        }
         dispatch_ms = task_snapshot.as_ref().map(|task| {
             let now = chrono::Utc::now();
             if task.status == TaskStatus::Queued {
@@ -2028,6 +2031,9 @@ pub(crate) async fn run_message_via_llm(
                 .into_iter().chain([user_request])
         )
     } else { Default::default() });
+    if crate::inline_reply::privacy::resume::require(&store_path, task_id, &omissions).is_err() {
+        abort_recovery!("private_context_unavailable");
+    }
     let turns_empty = snapshot.as_ref().is_none_or(Vec::is_empty);
     let derived = if session_answer && clean_message == user_request && word_exercise.is_none()
         && !remote_chat && memory_profile.recent_turns_limit > 2
@@ -8127,6 +8133,9 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
         let detail=if state=="completed" {"Critères mécaniques vérifiés".to_string()}else{reply_text.chars().take(2000).collect()};
         let _=goal.save(&store_path,task_id,state,&detail);
     }
+    crate::inline_reply::privacy::resume::on_stop(
+        &store_path, task_id, &final_status, &session_id, incognito, &omissions,
+    );
     // Release waiting status readers only after the terminal outcome is committed.
     drop(direct_reply);
     let task_status_snapshot = Some(final_status.clone());

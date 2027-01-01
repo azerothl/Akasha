@@ -1079,7 +1079,7 @@ pub async fn run_delegation_handler(
             initial_message,
             studio_project_id,
         };
-        if store.insert(&child_task).is_err() {
+        if store.insert_with_private_context(&child_task, req.omissions.active()).is_err() {
             let _ = req.reply_tx.send(Err("store insert failed".to_string()));
             continue;
         }

@@ -1126,6 +1126,10 @@ pub(crate) async fn resume_task(store_path: &Path, id: Uuid, main_agent: &crate:
         }
         Err(e) => {
             let detail = e.to_string();
+            if let Some(message) = detail.strip_prefix("private_context_required: ") {
+                let body = serde_json::json!({ "error": "private_context_required", "detail": message });
+                return json_response("409 Conflict", &body.to_string());
+            }
             if let Some(message) = detail.strip_prefix("orchestration_checkpoint_required: ") {
                 let body = serde_json::json!({ "error": "orchestration_checkpoint_required", "detail": message });
                 return json_response("409 Conflict", &body.to_string());

@@ -645,7 +645,8 @@ pub(crate) async fn run(
             .into_iter()
             .chain([question]),
     ));
-    let local = crate::temporal_chat::reply(path, task_id, session_id, question, &privacy)
+    let protected = crate::inline_reply::privacy::resume::require(path, task_id, &privacy).is_ok();
+    let local = protected.then(|| crate::temporal_chat::reply(path, task_id, session_id, question, &privacy)).flatten()
         .map(|answer| (answer, false))
         .or(local);
     let prefix = crate::memory::continuity::prefix(&turns, question);
@@ -657,7 +658,9 @@ pub(crate) async fn run(
         _ => None,
     };
     let mut rejected_source = None;
-    let result = if let Some((answer, _)) = local {
+    let result = if !protected {
+        Err("Impossible de préserver les consignes de confidentialité.".to_owned())
+    } else if let Some((answer, _)) = local {
         let answer = match &prefix {
             Some(tag) if verified => crate::memory::continuity::render_prefix(Some(tag), &answer),
             _ => answer,
@@ -1000,6 +1003,9 @@ pub(crate) async fn run(
             return;
         }
     };
+    crate::inline_reply::privacy::resume::on_stop(
+        path, task_id, &status, session_id, memory.is_none(), &privacy,
+    );
     let event = match status {
         TaskStatus::Completed => {
             if let (Some(memory), Some(response)) = (memory, outcome["response"].as_str()) {
