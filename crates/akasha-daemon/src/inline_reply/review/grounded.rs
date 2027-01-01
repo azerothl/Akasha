@@ -110,9 +110,7 @@ impl Reply {
         let mut req = request.clone();
         // This is the known last hint in continuity::preferences. Keep
         // earlier restrictions, including confidentiality, byte for byte.
-        let prefix = prefix
-            .strip_suffix("Only the requested value or text. No explanation. \n")
-            .unwrap_or(prefix);
+        let prefix = crate::memory::continuity::for_internal_field(prefix);
         let q = crate::inline_reply::grounded_prompt(
             &serde_json::to_string(question).ok()?,
             &self.history,

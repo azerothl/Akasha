@@ -368,6 +368,7 @@ impl<'a> Bundle<'a> {
         original: &'b str,
     ) -> Result<Prepared<'b>, inputs::Fault> {
         let invalid = || inputs::Fault::new("invalid_table");
+        cells::check_identifiers(self.source, tag.eq_ignore_ascii_case("csv"), original)?;
         let constrained = self.inputs.measured() || self.inputs.sources.incomplete();
         let verify = self.linked() && constrained;
         let body = if verify && tag.eq_ignore_ascii_case("json") {
@@ -1070,6 +1071,43 @@ mod tests {
             "```csv\nnom;id;hauteur\nHaie;12;12\n```",
         ] {
             assert!(job.reviewed(bad, data.clone()).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn declared_ids_are_checked_before_binding_drafts_and_full_retries() {
+        let q="lot_id = 67; durée = 15.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — nom, lot_id et durée.\n2. Bloc svg — Graphique du CSV.";
+        let policy = Privacy::default();
+        for format in ["csv", "json"] {
+            let question = q
+                .replace("csv", format)
+                .replace("CSV", &format.to_uppercase());
+            let req = request(&question);
+            let reply = super::super::Reply::prepare(&[], &question);
+            let job = Bundle::for_request(&reply, &question, &req).unwrap();
+            let draft = if format == "csv" {
+                "```csv\nnom;lot_id;durée\nLot;15;15\n```\n```plot\n400 120 hbar A C scale=5 start=8 step=36 size=20\n```".to_owned()
+            } else {
+                job.decode(serde_json::json!({
+                    "json":[{"nom":"Lot","lot_id":15,"durée":15}],
+                    "plot":{"type":"hbar","width":400,"height":120,"label":"nom","value":"durée","scale":5,"positions":[8],"size":20}
+                }).to_string())
+            };
+            assert!(job.complete(&draft, &policy).is_none());
+            assert!(job.reviewed(&draft, None).is_none());
+            let (_, data) = job.writer(&req, &draft, &policy);
+            assert_eq!(
+                data.as_ref().unwrap().repair_reason(),
+                Some("invalid_identifier")
+            );
+            assert!(job.reviewed("[15]", data.clone()).is_none());
+            assert!(job.reviewed(r#"["@{f1}"]"#, data.clone()).is_none());
+            let repaired = job.reviewed("[67]", data).unwrap();
+            assert!(repaired.contains(if format == "csv" {
+                "Lot;67;15"
+            } else {
+                r#""lot_id":67"#
+            }));
         }
     }
 

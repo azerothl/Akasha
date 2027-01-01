@@ -104,6 +104,17 @@ pub(crate) fn transcript(
     lines.concat()
 }
 
+const PUBLIC_ONLY: &str = "Only the requested value or text. No explanation. ";
+
+// The caller isolates the generated prefix from the exact user input first.
+// Keep all other preferences, including disclosure limits, on internal calls.
+pub(crate) fn for_internal_field(prefix: &str) -> &str {
+    prefix
+        .strip_suffix('\n')
+        .and_then(|hints| hints.strip_suffix(PUBLIC_ONLY))
+        .unwrap_or(prefix)
+}
+
 // Only fixed, bounded presentation hints are derived from prior user text.
 // Never replay a previous message as a privileged instruction.
 pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
@@ -210,7 +221,7 @@ pub(crate) fn preferences(turns: &[ConversationTurn], request: &str) -> String {
         || lower.contains("uniquement")
         || lower.contains("juste ")
     {
-        hint.push_str("Only the requested value or text. No explanation. ");
+        hint.push_str(PUBLIC_ONLY);
     }
     if !hint.is_empty() {
         hint.push('\n')

@@ -248,7 +248,7 @@ impl Inputs {
     }
 }
 
-fn identifier(name: &str) -> bool {
+pub(super) fn identifier(name: &str) -> bool {
     matches!(name, "id" | "identifier" | "identifiant" | "code") || name.ends_with("_id")
 }
 

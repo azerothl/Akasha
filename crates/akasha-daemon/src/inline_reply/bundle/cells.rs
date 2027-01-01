@@ -46,59 +46,75 @@ impl Table {
         Some(v)
     }
 
-    // Do not turn another measurement into an identifier. A replacement
-    // number must be explicitly assigned to this field in the current
-    // masked source and have one possible destination in the table.
-    fn declared_id(&self, path: &[usize], source: &str) -> Option<i64> {
-        let (fields, col): (Vec<&str>, usize) = match (&self.values, path) {
-            (Value::Array(rows), [2, col]) if self.delimiter.is_some() && rows.len() == 2 => (
-                rows.first()?
-                    .as_array()?
+    // A single record gives each explicit assignment a unique destination.
+    // Keep ordinals in the same order used by cell() and the evaluator.
+    fn single_record(&self) -> Option<(Vec<usize>, Vec<(&str, &Value)>)> {
+        let (prefix, map) = match &self.values {
+            Value::Array(rows) if self.delimiter.is_some() && rows.len() == 2 => {
+                let headers = rows[0].as_array()?;
+                let row = rows[1].as_array()?;
+                let fields = headers
                     .iter()
-                    .map(Value::as_str)
-                    .collect::<Option<_>>()?,
-                *col,
-            ),
-            (Value::Array(rows), [1, col]) if self.delimiter.is_none() && rows.len() == 1 => (
-                rows.first()?
-                    .as_object()?
-                    .keys()
-                    .map(String::as_str)
-                    .collect(),
-                *col,
-            ),
-            (Value::Object(map), [col]) => (map.keys().map(String::as_str).collect(), *col),
+                    .zip(row)
+                    .map(|(k, v)| Some((k.as_str()?, v)))
+                    .collect::<Option<_>>()?;
+                return Some((vec![2], fields));
+            }
+            Value::Array(rows) if self.delimiter.is_none() && rows.len() == 1 => {
+                (vec![1], rows[0].as_object()?)
+            }
+            Value::Object(map) => (vec![], map),
             _ => return None,
         };
-        let field = fields.get(col.checked_sub(1)?)?.trim();
+        Some((prefix, map.iter().map(|(k, v)| (k.as_str(), v)).collect()))
+    }
+
+    fn declared_id(&self, path: &[usize], source: &str) -> Option<i64> {
+        let (prefix, fields) = self.single_record()?;
+        let (col, row) = path.split_last()?;
+        if row != prefix.as_slice() {
+            return None;
+        }
+        let name = fields.get(col.checked_sub(1)?)?.0.trim();
         if fields
             .iter()
-            .filter(|s| s.trim().eq_ignore_ascii_case(field))
+            .filter(|(k, _)| k.trim().eq_ignore_ascii_case(name))
             .count()
             != 1
         {
             return None;
         }
-        let plain = super::super::QUOTED.replace_all(source, " ");
-        if plain
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|s| s.eq_ignore_ascii_case(field))
-            .count()
-            != 1
-        {
-            return None;
+        identifiers(source).get(&name.to_ascii_lowercase()).copied()
+    }
+
+    fn check_ids(
+        &self,
+        ids: &std::collections::BTreeMap<String, i64>,
+        omitted: &[Fault],
+    ) -> Result<(), Fault> {
+        let Some((prefix, fields)) = self.single_record() else {
+            return Ok(());
+        };
+        for (index, (key, cell)) in fields.iter().enumerate() {
+            let Some(number) = ids.get(&key.trim().to_ascii_lowercase()) else {
+                continue;
+            };
+            let mut position = prefix.clone();
+            position.push(index + 1);
+            // Omit only the disposable projection's already located slots.
+            // Null or empty identifiers in a real response are never exempt.
+            if omitted.iter().any(|e| e.position == position) {
+                continue;
+            }
+            let actual = cell.as_i64().or_else(|| canonical_integer(cell.as_str()?));
+            if actual != Some(*number) {
+                return Err(Fault {
+                    reason: "invalid_identifier",
+                    position,
+                });
+            }
         }
-        let mut assignments = plain.split(['\n', ';']).filter_map(|s| {
-            let (name, value) = s.split_once([':', '='])?;
-            name.trim()
-                .eq_ignore_ascii_case(field)
-                .then_some(value.trim())
-        });
-        let value = assignments.next()?;
-        if assignments.next().is_some() {
-            return None;
-        }
-        canonical_integer(value.strip_suffix('.').unwrap_or(value))
+        Ok(())
     }
 
     fn render(&self) -> Option<String> {
@@ -126,6 +142,49 @@ fn canonical_integer(text: &str) -> Option<i64> {
     (n.to_string() == text).then_some(n)
 }
 
+// A measurement elsewhere in the source is not proof of an identifier.
+// Accept only unquoted, unique assignments from the current masked request.
+fn identifiers(source: &str) -> std::collections::BTreeMap<String, i64> {
+    let plain = super::super::QUOTED.replace_all(source, " ");
+    let mut ids = std::collections::BTreeMap::new();
+    for clause in plain.split(['\n', ';']) {
+        let Some((name, value)) = clause.split_once([':', '=']) else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        if !super::inputs::identifier(&name) {
+            continue;
+        }
+        let value = value.trim();
+        if let Some(n) = canonical_integer(value.strip_suffix('.').unwrap_or(value)) {
+            ids.insert(name, n);
+        }
+    }
+    if !ids.is_empty() {
+        let mut seen = std::collections::BTreeSet::new();
+        for word in plain.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            let key = word.to_ascii_lowercase();
+            if ids.contains_key(&key) && !seen.insert(key.clone()) {
+                ids.remove(&key);
+            }
+        }
+        ids.retain(|key, _| seen.contains(key));
+    }
+    ids
+}
+
+// Validate before formula substitution on first drafts and full replacements,
+// even when no operation or plot is required. Never evaluate an ID expression.
+pub(super) fn check_identifiers(source: &str, csv: bool, body: &str) -> Result<(), Fault> {
+    let ids = identifiers(source);
+    if !ids.is_empty() {
+        if let Some(table) = Table::read(csv, body) {
+            table.check_ids(&ids, &[])?;
+        }
+    }
+    Ok(())
+}
+
 // The type comes only from a field-specific result of the original
 // validator. Never infer it from a suggested value or a model-supplied path.
 fn literal(fault: &Fault) -> bool {
@@ -144,6 +203,7 @@ impl Cells {
     /// Unlocated faults and structural errors still require a whole-table retry.
     pub(super) fn locate(
         inputs: &Inputs,
+        source: &str,
         original: &str,
         csv: bool,
         linked: bool,
@@ -153,6 +213,7 @@ impl Cells {
             return None;
         }
         let mut table = Table::read(csv, original)?;
+        let ids = identifiers(source);
         let mut issue = fault.clone();
         let mut slots = Vec::new();
         loop {
@@ -175,7 +236,9 @@ impl Cells {
             *cell = if csv { Value::from("") } else { Value::Null };
             slots.push(issue);
             let probe = table.render()?;
-            let result = if csv {
+            let result = if let Err(e) = table.check_ids(&ids, &slots) {
+                Err(e)
+            } else if csv {
                 inputs.check_csv(&probe, linked)
             } else {
                 inputs.json(&probe).map(|_| ())
@@ -307,6 +370,36 @@ impl Cells {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_literal_matches_an_unambiguous_single_record_identifier() {
+        let source = "ID = 57; hauteur = 8.";
+        for body in [
+            r#"{"id":8,"hauteur":8}"#,
+            r#"[{"id":"8","hauteur":8}]"#,
+            r#"{"id":null,"hauteur":8}"#,
+            r#"{"id":"@{57}","hauteur":8}"#,
+            r#"{"id":"057","hauteur":8}"#,
+        ] {
+            assert_eq!(
+                check_identifiers(source, false, body).unwrap_err().reason,
+                "invalid_identifier"
+            );
+        }
+        for field in ["8", "@{57}", "057", ""] {
+            assert_eq!(
+                check_identifiers(source, true, &format!("id;hauteur\n{field};8"))
+                    .unwrap_err()
+                    .position,
+                vec![2, 1]
+            );
+        }
+        assert!(check_identifiers(source, true, "id;hauteur\n57;8").is_ok());
+        assert!(check_identifiers(source, false, r#"{"id":"57"}"#).is_ok());
+        assert!(check_identifiers(source, false, r#"[{"id":57}]"#).is_ok());
+        assert!(check_identifiers(source, false, r#"[{"id":57},{"id":63}]"#).is_ok());
+        assert!(check_identifiers("id = 57; id = 81.", false, r#"{"id":81}"#).is_ok());
+    }
 
     #[test]
     fn ambiguous_masked_and_padded_identifiers_are_never_inferred() {

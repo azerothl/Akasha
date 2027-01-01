@@ -828,8 +828,19 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
         .iter()
         .rev()
         .find(|(sentence, _)| sentence.ends_with('?'))
-        .and_then(|(sentence, _)| q.rfind(sentence).map(|pos| &q[..pos + sentence.len()]))
-        .unwrap_or(q);
+        .and_then(|(sentence, _)| q.rfind(sentence).map(|pos| pos + sentence.len()))
+        .map(|end| {
+            // A clarification after the question can carry the only
+            // reference to an otherwise distant source. Keep that data
+            // without also indexing a trailing presentation instruction.
+            let extra = declaration(&q[end..]);
+            if extra.is_empty() {
+                std::borrow::Cow::Borrowed(&q[..end])
+            } else {
+                std::borrow::Cow::Owned(format!("{} {extra}", &q[..end]))
+            }
+        });
+    let query = query.as_deref().unwrap_or(q);
     // An elided article or pronoun must not become a one-letter reference.
     // A standalone label such as “M” remains searchable.
     let (words, _) = topic_keys(query);
@@ -964,6 +975,26 @@ mod tests {
         let formatted = reply_timeline(&h, "Quelle teinte ? Une seule ligne.", false);
         assert_eq!(plain, formatted);
         assert!(plain.contains(h[0]));
+    }
+
+    #[test]
+    fn a_clarification_after_the_question_can_identify_a_distant_source() {
+        let mut h = vec![
+            "La réserve contient de nombreux accessoires destinés à la collection permanente du musée.";
+            110
+        ];
+        h[3] = "BX-17 porte la marque azur.";
+        h[9] = "BX-19 est ambre.";
+        let q = "Quelle couleur ? Je parle de BX-17.";
+        let formatted = format!("{q} Réponds uniquement au format « BX-19 ? ».");
+        for extra in [false, true] {
+            let context = reply_timeline(&h, q, extra);
+            assert!(
+                context.contains(h[3]) && !context.contains(h[9]),
+                "{context}"
+            );
+            assert_eq!(reply_timeline(&h, &formatted, extra), context);
+        }
     }
 
     #[test]

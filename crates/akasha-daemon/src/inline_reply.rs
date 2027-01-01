@@ -380,7 +380,11 @@ fn sentences(s: &str) -> Vec<(&str, &'static str)> {
             continue;
         }
         let end = pos + ch.len_utf8();
-        if matches!(ch, '\n' | '!' | '?') || (ch == '.' && s[end..].starts_with(' ')) {
+        // Horizontal whitespace includes tabs and non-breaking spaces.
+        // Let line breaks keep their own separator and the preceding dot.
+        let stop = ch == '.'
+            && s[end..].starts_with(|c: char| c.is_whitespace() && !matches!(c, '\r' | '\n'));
+        if matches!(ch, '\n' | '!' | '?') || stop {
             let item = s[begin..if ch == '.' { pos } else { end }].trim();
             if !item.is_empty() {
                 spans.push((item, separator));
@@ -422,16 +426,19 @@ pub(crate) fn declaration(s: &str) -> String {
         .filter(|&(s, _)| {
             let plain = QUOTED.replace_all(s, "…");
             let t = plain.trim();
+            // A question can introduce a hypothetical scenario, but
+            // asking whether a change is confirmed cannot make it real.
             if TENTATIVE.is_match(t) {
                 tentative = true;
-            } else if CONFIRMED.is_match(t) {
+                return false;
+            }
+            if t.is_empty() || t.ends_with('?') || ASK.is_match(t) || format_fragment(s) {
+                return false;
+            }
+            if tentative && CONFIRMED.is_match(t) {
                 tentative = false;
             }
             !tentative
-                && !t.is_empty()
-                && !t.ends_with('?')
-                && !ASK.is_match(t)
-                && !format_fragment(s)
         })
         .fold(String::new(), |mut out, (part, separator)| {
             if !out.is_empty() {
@@ -899,6 +906,30 @@ mod tests {
             declaration("Le thème est « Une seule ligne »."),
             "Le thème est « Une seule ligne »."
         );
+    }
+
+    #[test]
+    fn horizontal_spacing_preserves_the_statement_before_a_question() {
+        for gap in [" ", "\t", "\u{a0}", "\u{202f}"] {
+            let fact = format!("Correction, la cote « B.{gap}C ? » vaut 19.5");
+            let turn = format!("{fact}.{gap}Quelle est sa valeur ?");
+            assert_eq!(declaration(&turn), fact);
+        }
+        assert_eq!(
+            declaration("La cote vaut 19.\r\nPourquoi ?"),
+            "La cote vaut 19."
+        );
+    }
+
+    #[test]
+    fn a_request_cannot_confirm_a_hypothetical_branch() {
+        for request in ["Est-ce confirmé ?", "Donne le prix définitif."] {
+            let source =
+                format!("Hypothèse. {request} La cote serait de 99. En réalité la cote est de 19.");
+            assert_eq!(declaration(&source), "En réalité la cote est de 19.");
+            let data = context(&[&source], "Quelle cote ?");
+            assert!(data.contains("19") && !data.contains("99"));
+        }
     }
 
     #[test]
