@@ -753,6 +753,7 @@ pub(crate) async fn run_message_via_llm(
     studio_disk_registry: crate::studio::StudioDiskRootRegistry,
     studio_worktree_registry: crate::studio_worktree::StudioWorktreeRegistry,
     incognito: bool,
+    dispatch_omissions: crate::inline_reply::privacy::Privacy,
 ) {
     let _active_execution=match crate::studio_recovery::ActiveRun::enter(task_id){Ok(guard)=>guard,Err(error)=>{tracing::warn!(%task_id,%error,"Duplicate task execution refused");return;}};
     let worker_started = std::time::Instant::now();
@@ -818,7 +819,7 @@ pub(crate) async fn run_message_via_llm(
     if personal.is_none() && short_route {
         let _poll = task_usage_store.as_ref().and_then(|store| store.direct_replies.begin(task_id));
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
-            short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref(), inline_contract, dispatch_ms).await;
+            short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref(), inline_contract, dispatch_ms, dispatch_omissions).await;
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }
@@ -2021,12 +2022,12 @@ pub(crate) async fn run_message_via_llm(
     // Enforce literal omissions before the provider, streaming, and re-use
     // of plain chat answers. Keep unrelated workspaces and tool protocols
     // separate from the conversational policy.
-    let omissions = if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
+    let omissions = dispatch_omissions.including(if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
         crate::inline_reply::privacy::Privacy::from_sources(
             crate::inline_reply::history(snapshot.as_deref().unwrap_or(&[]), user_request)
                 .into_iter().chain([user_request])
         )
-    } else { Default::default() };
+    } else { Default::default() });
     let turns_empty = snapshot.as_ref().is_none_or(Vec::is_empty);
     let derived = if session_answer && clean_message == user_request && word_exercise.is_none()
         && !remote_chat && memory_profile.recent_turns_limit > 2
@@ -3758,13 +3759,7 @@ pub(crate) async fn run_message_via_llm(
                     }
                 }
             }
-            if omissions.active() {
-                request.prompt = omissions.redact(&request.prompt);
-                if let Some(system) = request.system_prompt.as_mut() { *system = omissions.redact(system); }
-                for item in request.conversation.iter_mut().flatten() {
-                    item.content = omissions.redact(&item.content);
-                }
-            }
+            omissions.mask_request(&mut request);
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
             let can_compact_chat_tools = request_had_native_tools && !request.require_tool

@@ -272,9 +272,9 @@ async fn process_schedules(
             };
             if let Err(error) = result {
                 tracing::warn!(%run_id, %error, "Local search could not run");
-                let _ = TaskStore::open(store_path).and_then(|store| store.update_status(*task_id, TaskStatus::Failed));
-                let _ = ScheduleStore::open(store_path).and_then(|store| store.update_task_run_status(
-                    *run_id, TaskRunStatus::Failed, Some(now), Some(Utc::now())));
+                if let Err(error) = crate::temporal_chat::fail_local(store_path, *run_id, *task_id) {
+                    tracing::warn!(%run_id, %error, "Local search outcome could not be recorded");
+                }
             }
             continue;
         }
@@ -293,6 +293,7 @@ async fn process_schedules(
                 execution_mode: None,
                 preferred_task_type: None,
                 incognito: false,
+                omissions: Default::default(),
             })
             .await
         {
@@ -377,8 +378,8 @@ async fn process_due_wakeups(
     // writer. Commit all due notifications before delivering to chat.
     let fired =
         tokio::task::spawn_blocking(move || dispatch_wakeups(&path, &tx, &events, now)).await??;
-    for id in fired {
-        crate::temporal_chat::reminder_fired(store_path, id, sessions).await;
+    for reminder in fired {
+        reminder.send(store_path, sessions).await;
     }
     Ok(())
 }
@@ -388,7 +389,7 @@ fn dispatch_wakeups(
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
     now: chrono::DateTime<Utc>,
-) -> anyhow::Result<Vec<Uuid>> {
+) -> anyhow::Result<Vec<crate::temporal_chat::ReminderDelivery>> {
     let mut store = WakeupStore::open(store_path)?;
     let mut fired = Vec::new();
     let mut agent_fired = false;
@@ -406,6 +407,17 @@ fn dispatch_wakeups(
             };
             Some((permit, Uuid::new_v4()))
         };
+        let delivery = if w.session_id.starts_with(crate::temporal_chat::REMINDER) {
+            match crate::temporal_chat::ReminderDelivery::prepare(store_path, w.id) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => {
+                    tracing::warn!(wakeup_id=%w.id, "Chat reminder plan unavailable, retrying later");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let started = std::time::Instant::now();
         let result = match &agent {
             None => store.fire_notification(w.id, now),
@@ -421,8 +433,8 @@ fn dispatch_wakeups(
         }
         tracing::debug!(wakeup_id=%w.id, agent=agent.is_some(), elapsed_ms=started.elapsed().as_millis() as u64, delay_ms=(now-w.fire_at).num_milliseconds(), "Wakeup persisted");
         let Some((permit, task_id)) = agent else {
-            if w.session_id.starts_with(crate::temporal_chat::REMINDER) {
-                fired.push(w.id);
+            if let Some(delivery) = delivery {
+                fired.push(delivery);
             }
             continue;
         };
@@ -436,6 +448,7 @@ fn dispatch_wakeups(
             execution_mode: None,
             preferred_task_type: None,
             incognito: false,
+            omissions: Default::default(),
         });
         tracing::debug!(wakeup_id=%w.id, %task_id, "Wakeup enqueued");
         let _ = bus.send(

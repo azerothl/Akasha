@@ -8,6 +8,14 @@ pub(crate) struct Privacy {
     values: BTreeSet<String>,
 }
 
+// The in-process worker envelope derives Debug. The original literals must
+// never appear in diagnostics or in the persisted task.
+impl std::fmt::Debug for Privacy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Privacy([redacted])")
+    }
+}
+
 // Mask quotes for the scope scan only. Keep byte offsets so a quoted value
 // may contain punctuation, language about privacy, or an entire sentence.
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| {
@@ -195,6 +203,26 @@ impl Privacy {
         let (value, _) = normalized(literal.trim());
         if !value.is_empty() {
             self.values.insert(value);
+        }
+    }
+
+    /// A masked message cannot reconstruct omissions from the original turn.
+    /// Keep those alongside the restrictions derived from previous turns.
+    pub(crate) fn including(mut self, other: Self) -> Self {
+        self.values.extend(other.values);
+        self
+    }
+
+    pub(crate) fn mask_request(&self, request: &mut akasha_llm::CompletionRequest) {
+        if !self.active() {
+            return;
+        }
+        request.prompt = self.redact(&request.prompt);
+        if let Some(system) = request.system_prompt.as_mut() {
+            *system = self.redact(system);
+        }
+        for item in request.conversation.iter_mut().flatten() {
+            item.content = self.redact(&item.content);
         }
     }
 

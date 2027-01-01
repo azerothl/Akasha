@@ -1174,6 +1174,7 @@ pub async fn run_delegation_handler(
                 execution_mode: None,
                 preferred_task_type: None,
                 incognito: false,
+                omissions: Default::default(),
             })
             .await
             .is_err()

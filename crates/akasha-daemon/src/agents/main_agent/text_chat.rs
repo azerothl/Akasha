@@ -25,6 +25,16 @@ static EXTERNAL: LazyLock<Regex> = LazyLock::new(|| {
     .expect("external context")
 });
 
+// A presentation constraint alone does not supply a referenced resource.
+// Both the constrained and ordinary chat paths must check for it.
+static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:documents?|dossiers?|projects?|emails?|mails?|courriels?|",
+        r"messages?|notes?|rendez-vous|invoices?|factures?)\b"
+    ))
+    .expect("possible external material")
+});
+
 static ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b(?:(?:recherch|cherch|vérifi|consult|ouvr|utilis|réserv|achet|planifi|programm|",
@@ -242,7 +252,12 @@ fn constrained_text(plain: &str, quoted: bool) -> bool {
     {
         return false;
     }
-    if !explicit && (flags.external_info || flags.transport || EXTERNAL.is_match(plain)) {
+    if !explicit
+        && (flags.external_info
+            || flags.transport
+            || EXTERNAL.is_match(plain)
+            || SOURCE.is_match(plain))
+    {
         return false;
     }
     explicit || (plain.contains('?') && !ACTION.is_match(&actions))
@@ -293,14 +308,6 @@ impl MainAgent {
         {
             return false;
         }
-        // References to a user's data need tools unless the material itself is supplied.
-        static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(concat!(
-                r"(?i)\b(?:documents?|dossiers?|projects?|emails?|mails?|courriels?|",
-                r"messages?|notes?|rendez-vous|invoices?|factures?)\b"
-            ))
-            .expect("possible external material")
-        });
         static SUPPLIED: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(concat!(
                 r"(?i)\b(?:extrait|fourni(?:e)?s?|ci-dessous|ci-dessus|voici|below|above|",
@@ -552,6 +559,22 @@ mod tests {
             "Un lot coûte 12 euros. J’en prends 4. Donne le résultat sans unité.",
             "Extrait du document « Le bus repartira tôt. » Traduis ce texte en allemand.",
             "Le train est parti à 15 h et arrivé à 17 h. Donne la durée en minutes.",
+        ] {
+            assert!(MainAgent::is_text_chat(request), "{request}");
+        }
+    }
+
+    #[test]
+    fn constrained_questions_still_need_the_referenced_source() {
+        for request in [
+            "Combien de mails ai-je reçus ? Réponds uniquement par un nombre.",
+            "Combien de factures ai-je reçues cette semaine ? Un entier seul.",
+        ] {
+            assert!(!MainAgent::is_text_chat(request), "{request}");
+        }
+        for request in [
+            "Paul a reçu 6 mails et en lit 2. Combien lui en reste-t-il ? Réponds uniquement par un nombre.",
+            "Extrait du mail fourni : « Le rendez-vous est à Tours. » Donne seulement la ville.",
         ] {
             assert!(MainAgent::is_text_chat(request), "{request}");
         }

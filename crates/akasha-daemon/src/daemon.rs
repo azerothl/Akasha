@@ -1111,6 +1111,7 @@ impl Daemon {
                                     studio_reg,
                                     studio_worktree_registry,
                                     incognito,
+                                    task.omissions,
                                 ))
                                 .instrument(span)
                                 .await;
@@ -1219,6 +1220,7 @@ impl Daemon {
                                     studio_reg,
                                     studio_worktree_registry,
                                     incognito,
+                                    task.omissions,
                                 ))
                                 .instrument(span)
                                 .await;

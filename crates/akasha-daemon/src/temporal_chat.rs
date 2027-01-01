@@ -4,7 +4,7 @@
 use crate::temporal_request::{self as request, Intent, Kind, Target, When};
 use akasha_store::{
     platform_extras::{Wakeup, WakeupStore},
-    Schedule, ScheduleStore, TaskStore,
+    Schedule, ScheduleStore, TaskRunStatus, TaskStatus, TaskStore,
 };
 use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Duration, Utc};
@@ -173,11 +173,24 @@ fn database(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-fn proposed(c: &Connection, session: &str, now: DateTime<Utc>) -> Result<Option<Plan>> {
+// At routing time the new task does not exist yet. At confirmation time
+// exclude only that task, and recheck ownership under the write lock.
+fn proposed(
+    c: &Connection,
+    session: &str,
+    now: DateTime<Utc>,
+    current: Option<Uuid>,
+) -> Result<Option<Plan>> {
     let raw: Option<String> = c
         .query_row(
-            "SELECT payload FROM chat_plans WHERE session=?1 AND active=0 AND expires>?2",
-            params![session, now.timestamp()],
+            "SELECT payload FROM chat_plans WHERE session=?1 AND active=0 AND expires>?2
+             AND id=(
+                SELECT CASE WHEN t.status='completed' THEN t.id END
+                FROM tasks t JOIN task_events e ON t.id=e.task_id
+                WHERE e.event_type='session_bound' AND json_extract(e.payload_json,'$.session_id')=?1
+                AND (?3 IS NULL OR t.id<>?3) ORDER BY t.rowid DESC LIMIT 1
+             )",
+            params![session, now.timestamp(), current.map(|id| id.to_string())],
             |r| r.get(0),
         )
         .optional()?;
@@ -188,15 +201,45 @@ pub(super) fn route(path: &Path, session: &str, text: &str) -> bool {
     match request::parse(text) {
         None => false,
         Some(Intent::Confirm) => {
-            request::temporal_confirmation(text)
-                || database(path)
-                    .and_then(|c| proposed(&c, session, Utc::now()))
+            if request::temporal_confirmation(text) {
+                return true;
+            }
+            // A bare assent may be for a more recent, unrelated exchange.
+            let now = Utc::now();
+            path.is_file()
+                && akasha_store::memory_protection::open_connection(path)
+                    .and_then(|c| proposed(&c, session, now, None))
                     .ok()
                     .flatten()
-                    .is_some()
+                    .is_some_and(|p| p.first > now && request::confirms(text, &p.original))
         }
         Some(_) => true,
     }
+}
+
+fn status(c: &Connection, session: &str, kind: Kind, now: DateTime<Utc>) -> Result<String> {
+    let reminder = kind == Kind::Reminder;
+    let (active, pending): (usize, usize) = c.query_row(
+        "SELECT COUNT(CASE WHEN p.active=1 AND (
+                 EXISTS(SELECT 1 FROM wakeups w WHERE w.id=p.id AND w.status='pending')
+              OR EXISTS(SELECT 1 FROM schedules s WHERE s.id=p.id AND s.enabled=1))
+                THEN 1 END),
+                COUNT(CASE WHEN p.active=0 AND p.expires>?3 THEN 1 END)
+         FROM chat_plans p WHERE p.session=?1 AND (json_extract(p.payload,'$.rule') IS NULL)=?2",
+        params![session, reminder, now.timestamp()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let label = if reminder { "rappel" } else { "veille" };
+    Ok(match (active, pending) {
+        (0, 0) if reminder => "Aucun rappel programmé dans cette conversation.".into(),
+        (0, 0) => "Aucune veille active dans cette conversation.".into(),
+        (0, _) => {
+            format!("La proposition de {label} dans cette conversation n’est pas enregistrée.")
+        }
+        (1, 0) if reminder => "Oui, un rappel est programmé dans cette conversation.".into(),
+        (1, 0) => "Oui, une veille est programmée dans cette conversation.".into(),
+        _ => format!("Plusieurs demandes de {label} dans cette conversation. Précisez le sujet."),
+    })
 }
 
 fn allowed(path: &Path) -> bool {
@@ -262,11 +305,14 @@ fn handle(
 ) -> Result<String> {
     let mut db = database(path)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute(
-        "DELETE FROM chat_plans WHERE active=0 AND expires<=?",
-        [now.timestamp()],
-    )?;
+    if !matches!(intent, Intent::Status(_)) {
+        tx.execute(
+            "DELETE FROM chat_plans WHERE active=0 AND expires<=?",
+            [now.timestamp()],
+        )?;
+    }
     let answer = match intent {
+        Intent::Status(kind) => status(&tx, session, kind, now)?,
         Intent::Cancel(targets) => cancel(&tx, session, &targets)?,
         Intent::Clarify(message) => message,
         Intent::Create(when) => {
@@ -302,23 +348,13 @@ fn handle(
             }
         }
         Intent::Confirm => {
-            let Some(plan) = proposed(&tx, session, now)? else {
+            let Some(plan) = proposed(&tx, session, now, Some(id))? else {
                 return Ok(
                     "Aucune proposition en attente dans cette conversation. Je n’ai rien ajouté."
                         .into(),
                 );
             };
-            // A bare "yes" may belong to another exchange. Require the
-            // latest completed user task in this session to own the proposal.
-            let previous:Option<String>=tx.query_row(
-               "SELECT CASE WHEN t.status='completed' THEN t.id ELSE '' END FROM tasks t JOIN task_events e ON t.id=e.task_id
-                WHERE e.event_type='session_bound' AND json_extract(e.payload_json,'$.session_id')=?1
-                AND t.id<>?2 ORDER BY t.rowid DESC LIMIT 1",
-                params![session,id.to_string()],|r|r.get(0)).optional()?;
-            if previous != Some(plan.id.to_string())
-                || !request::confirms(text, &plan.original)
-                || !allowed(path)
-            {
+            if !request::confirms(text, &plan.original) || !allowed(path) {
                 return Ok("La confirmation ne correspond pas à la proposition ou la planification est désactivée. Aucune tâche ajoutée.".into());
             }
             if now >= plan.first {
@@ -424,15 +460,29 @@ async fn deliver(memory: Option<&crate::memory::ShortTermStore>, session: &str, 
     }
 }
 
-pub(super) async fn reminder_fired(
-    path: &Path,
+/// Read the destination before consuming a wakeup. A transient lookup
+/// failure must leave the reminder pending for a subsequent scheduler tick.
+pub(super) struct ReminderDelivery {
     id: Uuid,
-    memory: Option<&crate::memory::ShortTermStore>,
-) {
-    if let Ok(plan) = active_plan(path, id) {
-        deliver(memory, &plan.session, format!("Rappel — {}", plan.topic)).await;
+    session: String,
+    topic: String,
+}
+
+impl ReminderDelivery {
+    pub(super) fn prepare(path: &Path, id: Uuid) -> Result<Self> {
+        let plan = active_plan(path, id)?;
+        ensure!(plan.id == id && plan.rule.is_none());
+        Ok(Self {
+            id,
+            session: plan.session,
+            topic: plan.topic,
+        })
+    }
+
+    pub(super) async fn send(self, path: &Path, memory: Option<&crate::memory::ShortTermStore>) {
+        deliver(memory, &self.session, format!("Rappel — {}", self.topic)).await;
         if let Ok(db) = akasha_store::memory_protection::open_connection(path) {
-            let _ = db.execute("DELETE FROM chat_plans WHERE id=?", [id.to_string()]);
+            let _ = db.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()]);
         }
     }
 }
@@ -540,6 +590,33 @@ fn local_digest(root: &Path, plan: &Plan) -> Result<String> {
     Ok(format!("Extraits de {name}\n{body}"))
 }
 
+fn record_local_run(
+    path: &Path,
+    run: Uuid,
+    status: TaskStatus,
+    started: Option<DateTime<Utc>>,
+) -> Result<()> {
+    let terminal = match status {
+        TaskStatus::Completed => TaskRunStatus::Completed,
+        TaskStatus::Failed => TaskRunStatus::Failed,
+        TaskStatus::Cancelled => TaskRunStatus::Cancelled,
+        // A paused or already running task still owns its state.
+        _ => return Ok(()),
+    };
+    ScheduleStore::open(path)?.update_task_run_status(run, terminal, started, Some(Utc::now()))
+}
+
+pub(super) fn fail_local(path: &Path, run: Uuid, task: Uuid) -> Result<()> {
+    let store = TaskStore::for_task(path, task)?;
+    store.transition_if(
+        task,
+        &[TaskStatus::Pending, TaskStatus::Queued, TaskStatus::Running],
+        TaskStatus::Failed,
+    )?;
+    let actual = store.get(task)?.context("missing local task")?.status;
+    record_local_run(path, run, actual, None)
+}
+
 pub(super) async fn run_local(
     path: &Path,
     watch: Uuid,
@@ -547,9 +624,18 @@ pub(super) async fn run_local(
     task: Uuid,
     memory: Option<&crate::memory::ShortTermStore>,
 ) -> Result<()> {
-    use akasha_store::{TaskRunStatus, TaskStatus};
     let now = Utc::now();
-    TaskStore::open(path)?.update_status(task, TaskStatus::Running)?;
+    {
+        let store = TaskStore::for_task(path, task)?;
+        if !store.transition_if(
+            task,
+            &[TaskStatus::Pending, TaskStatus::Queued],
+            TaskStatus::Running,
+        )? {
+            let actual = store.get(task)?.context("missing local task")?.status;
+            return record_local_run(path, run, actual, None);
+        }
+    }
     let file = path.to_owned();
     let result = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let plan = active_plan(&file, watch)?;
@@ -563,28 +649,37 @@ pub(super) async fn run_local(
         Ok((plan.session, found))
     })
     .await?;
-    let (state, run_state, message) = match result {
-        Ok((session, report)) => {
-            deliver(memory, &session, report.clone()).await;
-            (TaskStatus::Completed, TaskRunStatus::Completed, report)
-        }
+    finish_local(path, run, task, now, result, memory).await
+}
+
+async fn finish_local(
+    path: &Path,
+    run: Uuid,
+    task: Uuid,
+    started: DateTime<Utc>,
+    result: Result<(String, String)>,
+    memory: Option<&crate::memory::ShortTermStore>,
+) -> Result<()> {
+    let (proposed, session, message) = match result {
+        Ok((session, report)) => (TaskStatus::Completed, Some(session), report),
         Err(_) => (
             TaskStatus::Failed,
-            TaskRunStatus::Failed,
+            None,
             "Recherche locale indisponible ou annulée.".to_owned(),
         ),
     };
-    TaskStore::open(path)?.finalize_outcome(
+    // A concurrent cancellation can win while the document is being read.
+    // Publish only after committing the outcome, using the status that won.
+    let (actual, _) = TaskStore::for_task(path, task)?.finalize_outcome(
         task,
-        state,
+        proposed,
         json!({"response":message,"model_turns":0}),
     )?;
-    ScheduleStore::open(path)?.update_task_run_status(
-        run,
-        run_state,
-        Some(now),
-        Some(Utc::now()),
-    )?;
+    let deliverable = actual == TaskStatus::Completed;
+    record_local_run(path, run, actual, Some(started))?;
+    if let Some(session) = session.filter(|_| deliverable) {
+        deliver(memory, &session, message).await;
+    }
     Ok(())
 }
 
@@ -593,10 +688,9 @@ mod tests {
     use super::*;
     use crate::memory::ShortTermStore;
     use crate::user_rag::UserRagStore;
-    use akasha_store::{Task, TaskStatus};
-    fn say(path: &Path, session: &str, text: &str, at: DateTime<Utc>) -> String {
+    use akasha_store::{Task, TaskRun};
+    fn bind(db: &TaskStore, session: &str, text: &str, at: DateTime<Utc>) -> Uuid {
         let id = Uuid::new_v4();
-        let db = TaskStore::open(path).unwrap();
         db.insert(&Task {
             id,
             parent_task_id: None,
@@ -615,6 +709,12 @@ mod tests {
             &at.to_rfc3339(),
         )
         .unwrap();
+        id
+    }
+
+    fn say(path: &Path, session: &str, text: &str, at: DateTime<Utc>) -> String {
+        let db = TaskStore::open(path).unwrap();
+        let id = bind(&db, session, text, at);
         let reply = handle(
             path,
             id,
@@ -638,6 +738,59 @@ mod tests {
         assert!(source("les vagues mais pas dans la gazette").is_none());
         assert!(source("les vagues dans le rapport ou dans le guide").is_none());
     }
+    #[test]
+    fn only_the_last_exchange_can_route_a_bare_assent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let now = Utc::now();
+        let db = TaskStore::open(&path)?;
+        assert!(!route(&path, "a", "oui"));
+        say(&path, "a", "Dans 1 heure, rappelle-moi de partir.", now);
+        let other = bind(&db, "b", "Bonjour.", now);
+        db.update_status(other, TaskStatus::Completed)?;
+        assert!(!route(&path, "b", "oui"));
+        assert!(!route(&path, "a", "Je confirme mon achat."));
+        for text in ["oui", "ok", "je confirme"] {
+            assert!(route(&path, "a", text));
+        }
+        let recent = bind(&db, "a", "Propose une autre idée.", now);
+        assert!(!route(&path, "a", "oui"));
+        db.update_status(recent, TaskStatus::Completed)?;
+        for text in ["oui", "ok", "je confirme"] {
+            assert!(!route(&path, "a", text));
+        }
+        // A task already routed before the intervening request cannot
+        // install the proposal after losing ownership of the session.
+        say(&path, "a", "Oui.", now);
+        assert!(WakeupStore::open(&path)?.list_all()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn status_reads_live_state_in_the_current_thread_without_confirming() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let now = Utc::now();
+        let question = "As-tu enregistré ce rappel ?";
+        let reminder = "Dans 1 heure, rappelle-moi de partir.";
+        assert!(route(&path, "a", question));
+        assert!(say(&path, "a", question, now).contains("Aucun rappel"));
+        say(&path, "a", reminder, now);
+        assert!(say(&path, "a", question, now).contains("pas enregistrée"));
+        assert!(WakeupStore::open(&path)?.list_all()?.is_empty());
+        say(&path, "a", reminder, now);
+        say(&path, "a", "Je confirme.", now);
+        assert!(say(&path, "a", question, now).starts_with("Oui"));
+        assert!(say(&path, "b", question, now).contains("Aucun rappel"));
+        assert!(say(&path, "a", "La veille est-elle programmée ?", now).contains("Aucune veille"));
+        let mut wakeups = WakeupStore::open(&path)?;
+        let rows = wakeups.list_all()?;
+        assert_eq!(rows.len(), 1);
+        assert!(wakeups.fire_notification(rows[0].id, now + Duration::hours(2))?);
+        assert!(say(&path, "a", question, now).contains("Aucun rappel"));
+        Ok(())
+    }
+
     #[test]
     fn one_shot_keeps_the_request_time_across_confirmation_and_replay() {
         let dir = tempfile::tempdir().unwrap();
@@ -696,6 +849,118 @@ mod tests {
         assert_eq!(items().len(), 2);
         say(&path, "d", "Annule le rappel de la porte.", now);
         assert_eq!(items().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stopped_local_search_cannot_publish_or_overwrite_the_task() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let now = Utc::now();
+        let memory = ShortTermStore::new(40, 0.8);
+        say(
+            &path,
+            "a",
+            "Chaque jour à 7 h UTC dès demain, recherche les marées dans le document local Ponant.",
+            now,
+        );
+        say(&path, "a", "Je confirme.", now);
+        let schedules = ScheduleStore::open(&path)?;
+        let watch = schedules.list_enabled_schedules()?[0].id;
+        let tasks = TaskStore::open(&path)?;
+        for (initial, stop) in [
+            (TaskStatus::Pending, TaskStatus::Cancelled),
+            (TaskStatus::Running, TaskStatus::Cancelled),
+            (TaskStatus::Running, TaskStatus::Failed),
+        ] {
+            let task = Uuid::new_v4();
+            let run = Uuid::new_v4();
+            tasks.insert(&Task {
+                id: task,
+                parent_task_id: None,
+                status: initial.clone(),
+                assigned_agent: "conversation".into(),
+                created_at: now,
+                updated_at: now,
+                initial_message: None,
+                studio_project_id: None,
+            })?;
+            schedules.insert_task_run(&TaskRun {
+                id: run,
+                schedule_id: Some(watch),
+                task_id: task,
+                status: TaskRunStatus::Queued,
+                planned_for: now,
+                started_at: None,
+                ended_at: None,
+                dedup_key: run.to_string(),
+            })?;
+            assert!(tasks.transition_if(task, &[initial.clone()], stop.clone())?);
+            if initial == TaskStatus::Pending {
+                run_local(&path, watch, run, task, Some(&memory)).await?;
+            } else {
+                // Model a stop after reading the file but before publication.
+                finish_local(
+                    &path,
+                    run,
+                    task,
+                    now,
+                    Ok(("a".into(), "Extrait privé".into())),
+                    Some(&memory),
+                )
+                .await?;
+            }
+            assert!(memory.get_turns("a").await.is_empty());
+            assert!(tasks.get_outcome(task)?.unwrap().get("response").is_none());
+            let expected = if stop == TaskStatus::Cancelled {
+                TaskRunStatus::Cancelled
+            } else {
+                TaskRunStatus::Failed
+            };
+            assert_eq!(schedules.get_task_run(run)?.unwrap().status, expected);
+            fail_local(&path, run, task)?;
+            assert_eq!(tasks.get(task)?.unwrap().status, stop);
+            assert_eq!(schedules.get_task_run(run)?.unwrap().status, expected);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reminder_waits_for_a_readable_plan_before_claiming_the_notification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let past = Utc::now() - Duration::minutes(4);
+        say(
+            &path,
+            "original",
+            "Dans 2 minutes, rappelle-moi de fermer la fenêtre.",
+            past,
+        );
+        say(&path, "original", "Oui", past + Duration::seconds(15));
+        let db = database(&path)?;
+        let notifications = akasha_store::platform_extras::NotificationStore::open(&path)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        let memory = ShortTermStore::new(40, 0.8);
+        db.execute_batch("ALTER TABLE chat_plans RENAME TO unavailable_plans")?;
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&memory)).await?;
+        assert_eq!(
+            WakeupStore::open(&path)?
+                .list_pending_before(Utc::now())?
+                .len(),
+            1
+        );
+        assert!(notifications.list(false, 10)?.is_empty());
+        assert!(memory.get_turns("original").await.is_empty());
+        db.execute_batch("ALTER TABLE unavailable_plans RENAME TO chat_plans")?;
+        for _ in 0..2 {
+            crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&memory)).await?;
+        }
+        assert_eq!(notifications.list(false, 10)?.len(), 1);
+        let turns = memory.get_turns("original").await;
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].content.contains("fenêtre"));
+        assert!(rx.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

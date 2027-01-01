@@ -277,6 +277,7 @@ mod tests {
                 Some(&usage),
                 true,
                 Some(12),
+                crate::inline_reply::privacy::Privacy::from_sources([question]),
             ),
         )
         .await

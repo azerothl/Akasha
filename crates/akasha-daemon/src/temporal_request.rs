@@ -16,6 +16,7 @@ macro_rules! rx {
 pub enum Intent {
     Create(When),
     Confirm,
+    Status(Kind),
     Cancel(Vec<Target>),
     Clarify(String),
 }
@@ -366,6 +367,15 @@ fn unclear() -> Intent {
 fn cancellation(text: &str) -> Option<Intent> {
     let c = rx!(r"(?i)^(?:annule[rz]?|supprime[rz]?|arr[êe]te[rz]?|d[ée]sactive[rz]?)\s+(.+)$")
         .captures(text)?;
+    // Punctuation and qualifiers only indicate ambiguity once the direct
+    // object is a reminder or a scheduled search. Leave other commands alone.
+    if !rx!(
+        r"(?i)^(?:(?:tous|toutes)\s+)?(?:(?:les?|la|mes?|ma|mon|ce|cette|ces|une?)\s+|l['’])?(?:rappels?|alertes?|veilles?|(?:recherches?|t[âa]ches?)\s+(?:programm[ée]es?|planifi[ée]es?|quotidiennes?|r[ée]currentes?))\b"
+    )
+    .is_match(&c[1])
+    {
+        return None;
+    }
     let mut targets = Vec::new();
     let rest = rx!(r"(?i)\s+s['’](?:ils?|elles?) (?:existe(?:nt)?|(?:est|sont) (?:d[ée]j[àa] )?(?:enregistr[ée]|programm[ée]|planifi[ée])e?s?)$").replace(&c[1], "");
     if rx!(r"(?i)\b(?:si|sinon|non|attends?|attendez|garde|plut[oô]t|finalement|conserve|pas|jamais|ne|aucun|aucune|avant|apr[eè]s)\b|\b[sn]['’]|[,;:]").is_match(&rest) {
@@ -419,11 +429,25 @@ fn assent() -> &'static Regex {
 
 pub fn temporal_confirmation(text: &str) -> bool {
     let s = first(text);
-    let status =
-        rx!(r"(?i)\b(?:confirm[ée]\w*|programm[ée]e?s?|enregistr[ée]e?s?|planifi[ée]e?s?)\b")
-            .is_match(s);
-    (assent().is_match(s) || status)
+    assent().is_match(s)
         && (kind(s).is_some() || rx!(r"(?i)\b(?:recherche|t[âa]che) programm[ée]e\b").is_match(s))
+}
+
+// Only an unqualified status query can be answered from the active jobs
+// of this thread. Named or compound questions stay on the ordinary path.
+fn status_query(text: &str) -> Option<Kind> {
+    let clause = text.trim().trim_end_matches(['?', '.']).trim_end();
+    let captures = rx!(
+        r"(?i)^(?:(?:as-tu|avez-vous|(?:est-ce que )?(?:tu as|vous avez)|confirme[- ]moi si tu as)\s+(?:bien |d[ée]j[àa] )?(?:programm[ée]|enregistr[ée]|planifi[ée]|confirm[ée])\s+(?:le|ce|mon|la|cette|ma)\s+(rappel|alerte|veille|recherche)|(?:le|ce|mon|la|cette|ma)\s+(rappel|alerte|veille|recherche)\s+est(?:-il|-elle)?\s+(?:bien |d[ée]j[àa] )?(?:programm[ée]|enregistr[ée]|planifi[ée]|confirm[ée])e?)$"
+    ).captures(clause)?;
+    if !text.contains('?')
+        && !rx!(r"(?i)^(?:as-tu|avez-vous|est-ce que|confirme[- ]moi)|\best-(?:il|elle)\b")
+            .is_match(clause)
+    {
+        return None;
+    }
+    let object = captures.get(1).or_else(|| captures.get(2))?.as_str();
+    Some(kind(object).unwrap_or(Kind::Daily))
 }
 
 fn relative(c: &regex::Captures<'_>) -> bool {
@@ -443,7 +467,10 @@ pub fn parse(text: &str) -> Option<Intent> {
             unclear()
         });
     }
-    if assent().is_match(s) || temporal_confirmation(text) {
+    if let Some(target) = status_query(text) {
+        return Some(Intent::Status(target));
+    }
+    if assent().is_match(s) {
         return Some(Intent::Confirm);
     }
     let is_daily = daily().is_match(s);
@@ -548,8 +575,17 @@ pub fn confirms(text: &str, original: &str) -> bool {
             {
                 return false;
             }
+            // A clock reading can also match the duration grammar. Check
+            // its role before removing any time expressions from the reply.
             for c in delay().captures_iter(s) {
-                if seconds(&c) != Some(secs) {
+                let span = c.get(0).expect("matched delay");
+                if seconds(&c) != Some(secs)
+                    || rx!(r"(?i)\b[àa]\s+$").is_match(&s[..span.start()])
+                    || (!relative(&c)
+                        && clock().is_match(span.as_str())
+                        && !rx!(r"(?i)^\s+apr[eè]s (?:ma|la|cette) demande\b")
+                            .is_match(&s[span.end()..]))
+                {
                     return false;
                 }
             }
@@ -571,6 +607,13 @@ pub fn confirms(text: &str, original: &str) -> bool {
                 return false;
             }
             if tomorrow().is_match(s) && !starts_tomorrow {
+                return false;
+            }
+            // Reject a new elapsed delay, even when its hour matches
+            // the proposed clock. Exclude valid clock spans such as 7 h 15.
+            if delay().captures_iter(s).any(|c| relative(&c))
+                || delay().is_match(&clock().replace_all(s, " "))
+            {
                 return false;
             }
             for c in clock().captures_iter(s) {
@@ -694,7 +737,8 @@ mod tests {
         assert!(confirms("Oui, je confirme ce rappel unique deux heures après ma demande. Dis-moi si c’est enregistré.",original));
         assert!(confirms("Je confirme.", original));
         assert!(!temporal_confirmation("Oui, je confirme."));
-        assert!(temporal_confirmation("As-tu enregistré ce rappel ?"));
+        assert!(!temporal_confirmation("As-tu enregistré ce rappel ?"));
+        assert!(temporal_confirmation("Je confirme ce rappel."));
         for reply in [
             "Je confirme mon achat.",
             "Je confirme la recherche.",
@@ -720,6 +764,72 @@ mod tests {
             recurring
         ));
         assert!(!confirms("Je confirme la veille à 9 h.", recurring));
+    }
+
+    #[test]
+    fn confirmation_preserves_elapsed_and_civil_time() {
+        let reminder = "Dans deux heures, rappelle-moi de fermer les volets.";
+        for text in [
+            "Je confirme ce rappel à 2 h.",
+            "Je confirme ce rappel à deux heures.",
+            "Je confirme ce rappel à 02:00.",
+        ] {
+            assert!(!confirms(text, reminder), "{text}");
+        }
+        assert!(confirms("Je confirme ce rappel dans 2 h.", reminder));
+        assert!(confirms(
+            "Je confirme ce rappel 2 h après ma demande.",
+            reminder
+        ));
+
+        let daily = "Chaque jour à 7 h 15 UTC, recherche les marées dans le document local Ponant.";
+        for text in [
+            "Je confirme la recherche dans 5 minutes.",
+            "Je confirme la recherche dans 7 h 15.",
+            "Je confirme la recherche à 7 h 15 dans 2 jours.",
+        ] {
+            assert!(!confirms(text, daily), "{text}");
+        }
+        assert!(confirms("Je confirme la recherche à 7 h 15 UTC.", daily));
+        assert!(confirms("Je confirme la recherche à 07:15.", daily));
+    }
+
+    #[test]
+    fn standalone_status_is_a_read_and_compound_confirmations_still_work() {
+        for text in [
+            "As-tu enregistré ce rappel ?",
+            "Mon rappel est-il bien programmé ?",
+            "Est-ce que tu as déjà planifié cette alerte ?",
+        ] {
+            assert_eq!(parse(text), Some(Intent::Status(Kind::Reminder)), "{text}");
+        }
+        assert_eq!(
+            parse("La veille est-elle enregistrée ?"),
+            Some(Intent::Status(Kind::Daily))
+        );
+        assert_eq!(parse("As-tu enregistré ce rappel pour Pierre ?"), None);
+        assert_eq!(parse("La veille est enregistrée."), None);
+        assert_eq!(
+            parse("Je confirme. Est-il programmé ?"),
+            Some(Intent::Confirm)
+        );
+    }
+
+    #[test]
+    fn unrelated_actions_do_not_trigger_temporal_ambiguity_checks() {
+        for text in [
+            "Supprime le fichier notes.txt, puis réponds OK.",
+            "Arrête le serveur, si possible.",
+            "Supprime la ligne, mais conserve le rappel.",
+            "Annule la tâche en cours, sans rien créer.",
+            "Désactive la fonction, puis regarde la veille.",
+        ] {
+            assert_eq!(parse(text), None, "{text}");
+        }
+        assert!(matches!(
+            parse("Supprime le rappel du four, puis réponds OK."),
+            Some(Intent::Clarify(_))
+        ));
     }
 
     #[test]

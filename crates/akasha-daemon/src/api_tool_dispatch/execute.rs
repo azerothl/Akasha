@@ -1535,6 +1535,7 @@ pub(crate) async fn execute_tool_call_impl(
                                     execution_mode: None,
                                     preferred_task_type: None,
                                     incognito: false,
+                                    omissions: Default::default(),
                                 })
                                 .await
                                 .is_err()

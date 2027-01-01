@@ -621,6 +621,7 @@ pub(crate) async fn run(
     usage_store: Option<&crate::api::TaskUsageStore>,
     inline_contract: bool,
     dispatch_ms: Option<u64>,
+    dispatch_omissions: crate::inline_reply::privacy::Privacy,
 ) {
     let mut stages = stages::Stages::start();
     if !crate::document_import::active(path, task_id) {
@@ -639,11 +640,11 @@ pub(crate) async fn run(
         Some(memory) => memory.get_turns(session_id).await,
         None => Vec::new(),
     };
-    let privacy = crate::inline_reply::privacy::Privacy::from_sources(
+    let privacy = dispatch_omissions.including(crate::inline_reply::privacy::Privacy::from_sources(
         crate::inline_reply::history(&turns, question)
             .into_iter()
             .chain([question]),
-    );
+    ));
     let local = crate::temporal_chat::reply(path, task_id, session_id, question, &privacy)
         .map(|answer| (answer, false))
         .or(local);
@@ -681,7 +682,7 @@ pub(crate) async fn run(
         let local_route = target
             .as_ref()
             .is_some_and(|(provider, model)| {
-                provider == "ollama" && !model.ends_with(":cloud") && !model.ends_with("-cloud")
+                router.supports_private_drafts(provider, model)
             })
             && !router.free_mode_enabled()
             && (!router.fallback_enabled()
@@ -752,15 +753,7 @@ pub(crate) async fn run(
             image_data_urls: None,
         };
         let mut request = request;
-        if privacy.active() {
-            request.prompt = privacy.redact(&request.prompt);
-            if let Some(system) = request.system_prompt.as_mut() {
-                *system = privacy.redact(system);
-            }
-            for item in request.conversation.iter_mut().flatten() {
-                item.content = privacy.redact(&item.content);
-            }
-        }
+        privacy.mask_request(&mut request);
         let buffer = inline_contract || privacy.active();
         let review = inline
             .as_ref()

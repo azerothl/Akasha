@@ -288,6 +288,15 @@ impl LLMRouter {
         self.providers.contains_key(provider)
     }
 
+    /// Check the registered transport without probing it. Ollama still verifies
+    /// the actual model destination and its consent before each inference.
+    pub fn supports_private_drafts(&self, provider: &str, model: &str) -> bool {
+        provider == "ollama"
+            && !model.contains(":cloud")
+            && !model.ends_with("-cloud")
+            && self.providers.get(provider).is_some_and(|p| p.is_local())
+    }
+
     pub fn fallback_enabled(&self) -> bool {
         self.config.read().unwrap_or_else(|e| e.into_inner()).global.enable_fallback.unwrap_or(true)
     }
@@ -1127,11 +1136,10 @@ impl LLMRouter {
             // A preference can move the configured primary into the fallback chain.
             // Keep legitimate local retries, never forward a draft to a remote route.
             let local = |entry: &crate::config::RouteEntry| {
-                entry.provider == "ollama" && !entry.model.contains(":cloud") && !entry.model.ends_with("-cloud")
+                self.supports_private_drafts(&entry.provider, &entry.model)
             };
             if request.require_tool || request.tools.is_some()
                 || !task_config.primary.as_ref().is_some_and(local)
-                || !resolve("ollama").is_some_and(|provider| provider.is_local())
             {
                 return Err("Private drafts require a local tool-free route".into());
             }
@@ -1544,6 +1552,33 @@ mod tests {
         assert_eq!(router.ollama_windows_for_task("code_generation"), [("small".into(), Some(8192))]);
         config.model_options.insert("small".into(), serde_json::from_value(serde_json::json!({"num_ctx": 12288})).unwrap());
         assert_eq!(LLMRouter::new(config).window_for_new_ollama_route("small"), Some(12288));
+    }
+
+    #[test]
+    fn private_drafts_follow_the_registered_ollama_transport() {
+        use crate::provider::OllamaProvider;
+
+        let mut router = LLMRouter::new(RoutingConfig::default_config());
+        assert!(!router.supports_private_drafts("ollama", "local"));
+        for (endpoint, allowed) in [
+            ("http://127.0.0.1:11434", true),
+            ("https://ollama.example.invalid", false),
+            ("http://[::1]:11434", true),
+        ] {
+            router.register_provider(Arc::new(OllamaProvider::new(Some(endpoint.into()))));
+            assert_eq!(router.supports_private_drafts("ollama", "local"), allowed);
+        }
+    }
+
+    #[test]
+    fn private_drafts_reject_cloud_names_even_on_loopback() {
+        let mut router = LLMRouter::new(RoutingConfig::default_config());
+        router.register_provider(Arc::new(crate::provider::OllamaProvider::new(None)));
+        assert!(router.supports_private_drafts("ollama", "model:9b"));
+        for name in ["model:cloud", "model:cloud-latest", "model:9b-cloud"] {
+            assert!(!router.supports_private_drafts("ollama", name));
+        }
+        assert!(!router.supports_private_drafts("openai", "model:9b"));
     }
 
     #[test]

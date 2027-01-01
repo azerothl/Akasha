@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 
 mod history;
 pub(crate) mod continuity;
@@ -108,17 +109,13 @@ pub struct ShortTermStore {
     pub compaction_trigger_ratio: f64,
     /// If set, all sessions are saved to this dir as {session_id}.json; day-* is loaded at startup, others on demand.
     persistence_dir: Option<PathBuf>,
+    /// Only the lock lookup is shared. Never hold the registry or sessions over disk I/O.
+    writers: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl ShortTermStore {
     pub fn new(max_turns_per_session: usize, compaction_trigger_ratio: f64) -> Self {
-        Self {
-            sessions: RwLock::new(HashMap::new()),
-            compaction_count: RwLock::new(HashMap::new()),
-            max_turns_per_session,
-            compaction_trigger_ratio,
-            persistence_dir: None,
-        }
+        Self::with_persistence(max_turns_per_session, compaction_trigger_ratio, None)
     }
 
     /// New with optional persistence: when persistence_dir is Some, day-* sessions are persisted to JSON files.
@@ -133,6 +130,7 @@ impl ShortTermStore {
             max_turns_per_session,
             compaction_trigger_ratio,
             persistence_dir,
+            writers: Mutex::new(HashMap::new()),
         }
     }
 
@@ -191,14 +189,28 @@ impl ShortTermStore {
         (c / div).ceil() as usize
     }
 
-    async fn ensure_loaded(&self, session_id: &str) {
-        if self.persistence_dir.is_some() && !self.sessions.read().await.contains_key(session_id) {
-            self.load_session_from_disk(session_id).await;
+    // Take the session lock before reading or mutating a persisted session.
+    // Locking only the write would allow an older snapshot to overtake a redaction.
+    async fn writer(&self, session_id: &str) -> Option<OwnedMutexGuard<()>> {
+        if self.persistence_dir.is_none() || !is_safe_session_id(session_id) {
+            return None;
         }
+        let lock = {
+            let mut writers = self.writers.lock().await;
+            writers.retain(|_, lock| lock.strong_count() > 0);
+            writers.get(session_id).and_then(Weak::upgrade).unwrap_or_else(|| {
+                let lock = Arc::new(Mutex::new(()));
+                writers.insert(session_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            })
+        };
+        Some(lock.lock_owned().await)
     }
 
     pub async fn get_turns(&self, session_id: &str) -> Vec<ConversationTurn> {
-        self.ensure_loaded(session_id).await;
+        if self.persistence_dir.is_some() && !self.sessions.read().await.contains_key(session_id) {
+            self.load_session_from_disk(session_id).await;
+        }
         let g = self.sessions.read().await;
         g.get(session_id)
             .cloned()
@@ -209,7 +221,10 @@ impl ShortTermStore {
     /// When persistence_dir is set, the session is persisted to disk.
     pub async fn append(&self, session_id: &str, role: &str, content: String) {
         // A local answer may be the first operation after restarting the daemon.
-        self.ensure_loaded(session_id).await;
+        let writer = self.writer(session_id).await;
+        if writer.is_some() {
+            self.load_if_missing(session_id).await;
+        }
         let to_persist = {
             let mut g = self.sessions.write().await;
             let turns = g.entry(session_id.to_string()).or_default();
@@ -234,20 +249,20 @@ impl ShortTermStore {
                     turns.drain(..excess);
                 }
             }
-            if self.persistence_dir.is_some() {
-                turns.clone()
-            } else {
-                Vec::new()
-            }
+            if writer.is_none() { return; }
+            turns.clone()
         };
-        self.persist_turns(session_id, &to_persist).await;
+        self.persist_turns(session_id, to_persist, writer).await;
     }
 
     /// A later omission can apply to an older public statement. Scrub the
     /// working context, including replies, without keeping a copy of the value.
     pub(crate) async fn redact_context(&self, session_id: &str, privacy: &crate::inline_reply::privacy::Privacy) {
         if !privacy.active() { return; }
-        self.ensure_loaded(session_id).await;
+        let writer = self.writer(session_id).await;
+        if writer.is_some() {
+            self.load_if_missing(session_id).await;
+        }
         let snapshot = {
             let mut sessions = self.sessions.write().await;
             let Some(turns) = sessions.get_mut(session_id) else { return };
@@ -258,29 +273,41 @@ impl ShortTermStore {
                     changed = true;
                 }
             }
-            if !changed || self.persistence_dir.is_none() { return; }
+            if !changed || writer.is_none() { return; }
             turns.clone()
         };
-        self.persist_turns(session_id, &snapshot).await;
+        self.persist_turns(session_id, snapshot, writer).await;
     }
 
-    async fn persist_turns(&self, session_id: &str, to_persist: &[ConversationTurn]) {
-        if !to_persist.is_empty() {
-            if let Some(ref dir) = self.persistence_dir {
-                if is_safe_session_id(session_id) {
-                    let path = dir.join(format!("{}.json", session_id));
-                    if let Ok(json) = serde_json::to_string(&to_persist) {
-                        let _ = tokio::fs::create_dir_all(dir).await;
-                        let _ = tokio::fs::write(&path, json).await;
-                    }
-                }
-            }
+    async fn persist_turns(
+        &self,
+        session_id: &str,
+        turns: Vec<ConversationTurn>,
+        writer: Option<OwnedMutexGuard<()>>,
+    ) {
+        let (Some(dir), Some(writer)) = (self.persistence_dir.clone(), writer) else { return };
+        if turns.is_empty() { return; }
+        let path = dir.join(format!("{session_id}.json"));
+        // A cancelled async caller cannot stop an in-flight filesystem write.
+        // Keep ownership of the lock until the replacement itself is complete.
+        let result = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            use std::io::Write;
+            let _writer = writer;
+            std::fs::create_dir_all(&dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+            file.write_all(&serde_json::to_vec(&turns)?)?;
+            file.persist(path)?;
+            Ok(())
+        }).await;
+        if !matches!(result, Ok(Ok(()))) {
+            tracing::warn!("Failed to persist short-term session");
         }
     }
 
     /// Replace the oldest `count` turns with a single "system" summary turn.
     /// Persists to disk when persistence_dir is set.
     pub async fn replace_oldest_with_summary(&self, session_id: &str, summary: String, count: usize) {
+        let writer = self.writer(session_id).await;
         let to_persist = {
             let mut g = self.sessions.write().await;
             let turns = match g.get_mut(session_id) {
@@ -312,23 +339,10 @@ impl ShortTermStore {
                     content: format!("Start every answer with {tag}."),
                 });
             }
-            if self.persistence_dir.is_some() {
-                turns.clone()
-            } else {
-                Vec::new()
-            }
+            if writer.is_none() { return; }
+            turns.clone()
         };
-        if !to_persist.is_empty() {
-            if let Some(ref dir) = self.persistence_dir {
-                if is_safe_session_id(session_id) {
-                    let path = dir.join(format!("{}.json", session_id));
-                    if let Ok(json) = serde_json::to_string(&to_persist) {
-                        let _ = tokio::fs::create_dir_all(dir).await;
-                        let _ = tokio::fs::write(&path, json).await;
-                    }
-                }
-            }
-        }
+        self.persist_turns(session_id, to_persist, writer).await;
     }
 
     /// Total estimated tokens for a list of turns.
@@ -404,7 +418,13 @@ impl ShortTermStore {
 
     /// Load a session from disk ({session_id}.json). Used on demand in get_turns for any session; day-* can also be loaded at startup via load_day_from_disk.
     pub async fn load_session_from_disk(&self, session_id: &str) {
-        if !is_safe_session_id(session_id) {
+        let Some(_writer) = self.writer(session_id).await else { return };
+        self.load_if_missing(session_id).await;
+    }
+
+    // Caller holds the session writer, including across a cold start or deletion.
+    async fn load_if_missing(&self, session_id: &str) {
+        if self.sessions.read().await.contains_key(session_id) {
             return;
         }
         let dir = match &self.persistence_dir {
@@ -423,7 +443,6 @@ impl ShortTermStore {
             return;
         }
         let mut g = self.sessions.write().await;
-        // A concurrent first append may already have populated this session.
         g.entry(session_id.to_string()).or_insert(turns);
     }
 
@@ -451,6 +470,7 @@ impl ShortTermStore {
         if !is_safe_session_id(session_id) {
             return false;
         }
+        let writer = self.writer(session_id).await;
         {
             let mut g = self.sessions.write().await;
             g.remove(session_id);
@@ -459,9 +479,12 @@ impl ShortTermStore {
             let mut g = self.compaction_count.write().await;
             g.remove(session_id);
         }
-        if let Some(ref dir) = self.persistence_dir {
+        if let (Some(dir), Some(writer)) = (&self.persistence_dir, writer) {
             let path = dir.join(format!("{}.json", session_id));
-            let _ = tokio::fs::remove_file(path).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                std::fs::remove_file(path)
+            }).await;
         }
         true
     }
@@ -483,6 +506,66 @@ mod tests {
         assert!(store.get_turns("one").await.iter().all(|t| !privacy.contains(&t.content)));
         assert!(store.get_turns("one").await[0].content.contains("cuivre"));
         assert_eq!(store.get_turns("two").await[1].content, "S83");
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_writes_preserve_redaction_and_new_turns_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ShortTermStore::with_persistence(10, 0.8, Some(dir.path().to_owned()));
+        let store = open();
+        store.append("one", "user", "Identifiant S83".into()).await;
+        let privacy = crate::inline_reply::privacy::Privacy::from_sources(["S83 est privé."]);
+        let gate = store.writer("one").await.unwrap();
+        // Poll all three operations in order before releasing the writer.
+        // No sleeps or assumptions about the filesystem's relative speed.
+        let pending = async {
+            tokio::join!(
+                biased;
+                store.append("one", "assistant", "S83".into()),
+                store.redact_context("one", &privacy),
+                store.append("one", "user", "Suite".into()),
+            );
+        };
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a session write bypassed its lock"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(store.get_turns("one").await.len(), 1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.append("two", "user", "S83".into()),
+        ).await.expect("unrelated session blocked");
+        drop(gate);
+        pending.await;
+
+        let restored = open();
+        let turns = restored.get_turns("one").await;
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[0].content, "Identifiant [masqué]");
+        assert_eq!(turns[1].content, "[masqué]");
+        assert_eq!(turns[2].content, "Suite");
+        assert_eq!(restored.get_turns("two").await[0].content, "S83");
+    }
+
+    #[tokio::test]
+    async fn session_deletion_orders_compaction_before_new_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ShortTermStore::with_persistence(10, 0.8, Some(dir.path().to_owned()));
+        let store = open();
+        store.append("one", "user", "Ancien".into()).await;
+        let (_, deleted, _) = tokio::join!(
+            biased;
+            store.replace_oldest_with_summary("one", "Résumé".into(), 1),
+            store.delete_session("one"),
+            store.append("one", "user", "Nouveau".into()),
+        );
+        assert!(deleted);
+        let turns = open().get_turns("one").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].content, "Nouveau");
+        assert!(ShortTermStore::new(10, 0.8).writer("one").await.is_none());
     }
 
     fn turn(role: &str, content: &str) -> ConversationTurn {

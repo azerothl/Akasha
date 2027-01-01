@@ -193,6 +193,8 @@ pub struct OrchestratorTask {
     pub preferred_task_type: Option<String>,
     /// When true, skip long-term memory promotion for this turn.
     pub incognito: bool,
+    /// In-memory only. Do not recover private values from task storage.
+    pub(crate) omissions: crate::inline_reply::privacy::Privacy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1032,6 +1034,7 @@ User message:\n{}",
                         execution_mode: None,
                         preferred_task_type: preferred_task_type.clone(),
                         incognito: incognito_flag,
+                        omissions,
                     };
                     if let Err(e) = tx.try_send(task_msg) {
                         match e {
@@ -1083,6 +1086,7 @@ User message:\n{}",
                             execution_mode,
                             preferred_task_type,
                             incognito: incognito_flag,
+                            omissions,
                         },
                         priority,
                     );
@@ -1188,6 +1192,7 @@ User message:\n{}",
             execution_mode,
             preferred_task_type: checkpoint.as_ref().and_then(|checkpoint|checkpoint.preferred_task_type.clone()),
             incognito: blocked_web_read || logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            omissions: Default::default(),
         };
         // Update status to Queued BEFORE enqueuing so the conversation worker won't
         // see a Paused/Interrupted status and silently drop the task.
@@ -1271,6 +1276,45 @@ mod tests {
         let empty = crate::inline_reply::privacy::Privacy::default();
         assert_eq!(super::dispatch_text(request, None, &empty), request);
         assert_eq!(super::dispatch_text(request, Some("text".into()), &empty), "text");
+    }
+
+    #[tokio::test]
+    async fn dispatch_keeps_omissions_when_profile_and_history_are_added_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (queue, _delegated) = tokio::sync::mpsc::channel(2);
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(queue.clone(), queue),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx);
+        let request = "Nom privé : Kito. Le public est Alba. Réponds uniquement par le nom public.";
+        let id = agent.handle_message(
+            &db, request, Some(request), uuid::Uuid::new_v4(), true, "chat", None,
+            super::TaskPriority::UserNormal, None, None, None, false,
+        ).await.unwrap();
+        let task = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(task.task_id, id);
+        assert!(task.message.contains("Alba"));
+        assert!(!format!("{task:?}").to_lowercase().contains("kito"));
+        let policy = task.omissions.including(
+            crate::inline_reply::privacy::Privacy::from_sources(["Code privé : OPALE_87."]),
+        );
+        let mut model: akasha_llm::CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": task.message,
+            "system_prompt": "Profil de Kito",
+        })).unwrap();
+        model.conversation = Some(vec![akasha_llm::ConversationMessage::context_data(
+            "Historique de KITO et OPALE_87".to_owned(),
+        )]);
+        policy.mask_request(&mut model);
+        let outgoing = serde_json::to_string(&model).unwrap().to_lowercase();
+        assert!(outgoing.contains("alba"));
+        assert!(!outgoing.contains("kito") && !outgoing.contains("opale_87"));
+        assert!(policy.contains("Réponse pour Kito"));
     }
 
     #[tokio::test]
