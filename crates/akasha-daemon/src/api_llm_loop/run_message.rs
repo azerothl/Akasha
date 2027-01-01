@@ -1006,6 +1006,7 @@ pub(crate) async fn run_message_via_llm(
         let actual=TaskStore::open(&store_path).and_then(|store|store.finalize_outcome(task_id,proposed.clone(),serde_json::json!({"schema_version":1,"termination_reason":"context_unavailable","result":if proposed==TaskStatus::Interrupted{"stopped"}else{"failed"},"reason":reason,"verification":[],"acceptance_verified":false}))).map(|(status,_)|status).unwrap_or(proposed);
         let event=match actual {TaskStatus::Cancelled=>EventType::TaskCancelled,TaskStatus::Paused|TaskStatus::Interrupted|TaskStatus::WaitingUserInput=>EventType::TaskPaused,_=>EventType::TaskFailed};
         let _=bus.send(EventEnvelope::new(event,Some(serde_json::json!({"task_id":task_id,"status":actual.as_str(),"reason":reason}))).with_correlation(task_id));
+        if let Some(sq) = &steering_queue { sq.unregister_active(task_id).await; }
         cancel_task_watchdogs(&mut watchdog_cancel,&mut stall_cancel);notify_task_completion(&task_completion_registry,task_id).await;return;
     }}}
     let studio_execution=match crate::studio_execution::load(&store_path,task_id){Ok(value)=>value,Err(error)=>{abort_recovery!(error);}};
@@ -1232,6 +1233,7 @@ pub(crate) async fn run_message_via_llm(
         .map(|(p, m)| should_use_compact_local_prompt(p, m))
         .unwrap_or(false);
     if let Some(ref sq) = steering_queue {
+        sq.seed_policy(task_id, &dispatch_omissions).await;
         sq.register_active(task_id, session_id.clone(), !is_subagent)
             .await;
     }
@@ -1790,6 +1792,7 @@ pub(crate) async fn run_message_via_llm(
                     }
                     let _ = bus.send(EventEnvelope::new(EventType::TaskFailed, Some(serde_json::json!({"task_id":task_id,"reason":reason}))).with_correlation(task_id));
                     cancel_task_watchdogs(&mut watchdog_cancel, &mut stall_cancel);
+                    if let Some(sq) = &steering_queue { sq.unregister_active(task_id).await; }
                     notify_task_completion(&task_completion_registry, task_id).await;
                     return;
                 }
@@ -2025,7 +2028,7 @@ pub(crate) async fn run_message_via_llm(
     // Enforce literal omissions before the provider, streaming, and re-use
     // of plain chat answers. Keep unrelated workspaces and tool protocols
     // separate from the conversational policy.
-    let omissions = dispatch_omissions.including(if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
+    let mut omissions = dispatch_omissions.including(if session_chat || (incognito && !is_subagent && !code_studio_disk_task && !durable_tool_task && !is_orchestrated_task_msg) {
         crate::inline_reply::privacy::Privacy::from_sources(
             crate::inline_reply::history(snapshot.as_deref().unwrap_or(&[]), user_request)
                 .into_iter().chain([user_request])
@@ -2034,6 +2037,7 @@ pub(crate) async fn run_message_via_llm(
     if crate::inline_reply::privacy::resume::require(&store_path, task_id, &omissions).is_err() {
         abort_recovery!("private_context_unavailable");
     }
+    if let Some(sq) = &steering_queue { sq.seed_policy(task_id, &omissions).await; }
     let turns_empty = snapshot.as_ref().is_none_or(Vec::is_empty);
     let derived = if session_answer && clean_message == user_request && word_exercise.is_none()
         && !remote_chat && memory_profile.recent_turns_limit > 2
@@ -3103,7 +3107,9 @@ pub(crate) async fn run_message_via_llm(
             }
             if let Some(ref sq) = steering_queue {
                 let steering_items = sq.drain_steering(task_id).await;
-                for item in steering_items {
+                sq.apply_omissions(task_id, &mut omissions, &session_id, short_term.as_deref().filter(|_| !incognito)).await;
+                for mut item in steering_items {
+                    item.text = omissions.redact(&item.text);
                     if web_account_task {crate::web_account_task::apply_user_instruction(&mut web_account_scope,&mut web_account_action_required,&mut web_account_action_succeeded,&item.text);}
                     if durable_tool_task && crate::web_account_task::stop_reply(&item.text) {
                         match TaskStore::open(&store_path).and_then(|s|s.transition_if(task_id,
@@ -3119,13 +3125,11 @@ pub(crate) async fn run_message_via_llm(
                         "[Steering — instruction utilisateur à appliquer maintenant]\n{}",
                         item.text
                     );
-                    if let Some(st) = short_term.as_ref() {
+                    if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
                         st.append(&session_id, "user", steer_text.clone()).await;
                     }
                     user_message = format!("{user_message}\n\n{steer_text}");
-                    if durable_tool_task {
-                        current_prompt.push_str(&format!("\n\n{steer_text}"));
-                    }
+                    current_prompt.push_str(&format!("\n\n{steer_text}"));
                     let _ = store.insert_event(
                         task_id,
                         "user_steering_applied",
@@ -3146,6 +3150,13 @@ pub(crate) async fn run_message_via_llm(
                         )
                         .with_correlation(task_id),
                     );
+                }
+            }
+            if omissions.active() {
+                user_message = omissions.redact(&user_message);
+                current_prompt = omissions.redact(&current_prompt);
+                for turn in &mut conversation {
+                    turn.content = omissions.redact(&turn.content);
                 }
             }
             // Later trusted guidance can change the operation. Lift the initial
@@ -3765,6 +3776,10 @@ pub(crate) async fn run_message_via_llm(
                     }
                 }
             }
+            if let Some(sq) = &steering_queue {
+                sq.apply_omissions(task_id, &mut omissions, &session_id, short_term.as_deref().filter(|_| !incognito)).await;
+            }
+            let candle_prompt = if omissions.active() { None } else { candle_prompt };
             omissions.mask_request(&mut request);
             let delivered_prompt = request.prompt.clone();
             let request_had_native_tools = request.tools.as_ref().is_some_and(|tools| !tools.is_empty());
@@ -4107,6 +4122,9 @@ pub(crate) async fn run_message_via_llm(
                             continue 'tool_rounds;
                         }
                         if omissions.active() || mapping.is_some() || server_review || scheduled_source { continue; }
+                        if let Some(sq) = &steering_queue {
+                            if sq.has_new_omissions(task_id).await { continue; }
+                        }
                         if file_json_generation {
                             continue;
                         }
@@ -4263,6 +4281,7 @@ pub(crate) async fn run_message_via_llm(
                         if let Some(ref store) = task_usage_store {
                             store.record_completion(task_id, &session_id, &resp).await;
                         }
+                        if let Some(sq) = &steering_queue { sq.apply_omissions(task_id, &mut omissions, &session_id, short_term.as_deref().filter(|_| !incognito)).await; }
                         omissions.redact(resp.text.trim())
                     }
                     Ok(Ok(Err(e))) => {
@@ -4860,7 +4879,7 @@ pub(crate) async fn run_message_via_llm(
 
             let mut prose_fire = prose_heuristic;
             let promise_fire = promise_heuristic;
-            if crate::api_studio::studio_llm_response_auditor_enabled()
+            if !omissions.active() && crate::api_studio::studio_llm_response_auditor_enabled()
                 && (prose_heuristic || promise_heuristic)
             {
                 if let Some(audit) = crate::api_studio::studio_llm_audit_code_studio_turn(
@@ -7414,7 +7433,7 @@ pub(crate) async fn run_message_via_llm(
                     &response_for_user,
                 );
             let mut warn_zero_tools_fire = warn_zero_tools_heuristic;
-            if warn_zero_tools_heuristic && crate::api_studio::studio_llm_response_auditor_enabled()
+            if !omissions.active() && warn_zero_tools_heuristic && crate::api_studio::studio_llm_response_auditor_enabled()
             {
                 let user_ex: String = user_message.chars().take(2200).collect();
                 let assist_ex: String = response_for_user.chars().take(3200).collect();
@@ -7442,8 +7461,10 @@ pub(crate) async fn run_message_via_llm(
             };
             if let Some(ref sq) = steering_queue {
                 let follow_items = sq.drain_follow_up(task_id).await;
+                sq.apply_omissions(task_id, &mut omissions, &session_id, short_term.as_deref().filter(|_| !incognito)).await;
                 if !follow_items.is_empty() && !is_subagent {
-                    for item in follow_items {
+                    for mut item in follow_items {
+                        item.text = omissions.redact(&item.text);
                         if web_account_task {
                             crate::web_account_task::apply_user_instruction(&mut web_account_scope,&mut web_account_action_required,&mut web_account_action_succeeded,&item.text);
                         }
@@ -7453,7 +7474,7 @@ pub(crate) async fn run_message_via_llm(
                             "[Follow-up — poursuivre après le travail en cours]\n{}",
                             item.text
                         );
-                        if let Some(st) = short_term.as_ref() {
+                        if let Some(st) = short_term.as_ref().filter(|_| !incognito) {
                             st.append(&session_id, "user", fu.clone()).await;
                         }
                         user_message.push_str("\n\n");
@@ -7573,6 +7594,14 @@ pub(crate) async fn run_message_via_llm(
             reply_text = id.to_owned();
         }
     }
+    // Close admission before the final policy read, including on pauses
+    // and cancellations that never reach another generation.
+    if let Some(sq) = &steering_queue {
+        sq.close_admission(task_id).await;
+        sq.apply_omissions(task_id, &mut omissions, &session_id, short_term.as_deref().filter(|_| !incognito)).await;
+        sq.remove_task(task_id).await;
+    }
+    if omissions.active() { reply_text = omissions.redact(&reply_text); }
     let mut reply_text = if reply_text.trim().is_empty() {
         if !run_outcome.failed() { run_outcome.termination = TerminationReason::ModelEmpty; }
         tracing::warn!("LLM returned empty text");
@@ -7712,10 +7741,10 @@ pub(crate) async fn run_message_via_llm(
                         };
                         if let Some(missing) = studio_semantic_acceptance_review(
                             &llm_router,
-                            &manual_lines,
-                            &diff_summary,
-                            clean_message,
-                            &reply_text,
+                            &manual_lines.iter().map(|line| omissions.redact(line)).collect::<Vec<_>>(),
+                            &omissions.redact(&diff_summary),
+                            &omissions.redact(clean_message),
+                            &omissions.redact(&reply_text),
                         )
                         .await
                         {
@@ -8035,9 +8064,9 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
             );
             studio_verify_explain_failure_to_user(
                 &llm_router,
-                clean_message,
-                &reply_text,
-                err,
+                &omissions.redact(clean_message),
+                &omissions.redact(&reply_text),
+                &omissions.redact(err),
                 verify_user_lang,
             )
             .await
@@ -8072,6 +8101,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
         None
     };
 
+    let studio_verify_display_message = studio_verify_display_message.map(|text| omissions.redact(&text));
     if let Some(ref pm) = studio_verify_display_message {
         let _ = bus.send(
             EventEnvelope::new(
@@ -8105,6 +8135,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
     }
     if studio_verify_error.is_some() { run_outcome.termination = TerminationReason::VerificationFailed; }
     if goal_tracker.as_ref().is_some_and(|goal|goal.state.state!="completed") && !run_outcome.failed() {run_outcome.termination=TerminationReason::VerificationFailed;reply_text="Objectif non vérifié : l’exécution est arrêtée ou bloquée.".into();}
+    if omissions.active() { reply_text = omissions.redact(&reply_text); }
     let proposed = if run_outcome.termination == TerminationReason::Cancelled { TaskStatus::Cancelled }
         else if run_outcome.failed() { TaskStatus::Failed } else { TaskStatus::Completed };
     let reason = if run_outcome.failed() {
@@ -8278,9 +8309,6 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
             }
         }
         notify_task_completion(&task_completion_registry, task_id).await;
-        if let Some(ref sq) = steering_queue {
-            sq.unregister_active(task_id).await;
-        }
         let data_dir_sess = store_path.parent().unwrap_or_else(|| store_path.as_ref());
         let is_root_task = store
             .get(task_id)
@@ -8288,7 +8316,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
             .flatten()
             .map(|t| t.parent_task_id.is_none())
             .unwrap_or(true);
-        if is_root_task
+        if is_root_task && !incognito && !omissions.active()
             && !is_small_talk_fast_lane
             && !is_orchestrated_task_msg
             && final_status == TaskStatus::Completed
@@ -8349,7 +8377,7 @@ Extract only facts explicitly mentioned (by the user or the assistant). Do not i
                 );
             }
         }
-        if personal.is_none() && !is_small_talk_fast_lane {
+        if personal.is_none() && !incognito && !omissions.active() && !is_small_talk_fast_lane {
             let outcome_label = final_status.as_str();
             let summary_preview: String = if let Some(ref m) = studio_verify_display_message {
                 m.chars().take(300).collect()

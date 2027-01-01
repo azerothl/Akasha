@@ -339,8 +339,26 @@ fn kind(s: &str) -> Option<Kind> {
 /// Check the entire message. Never treat an arbitrary suffix as commentary.
 #[derive(Clone, Copy)]
 enum Change {
+    Create,
     Cancel,
     Confirm,
+}
+
+fn proposal_constraint(clause: &str) -> bool {
+    if rx!(
+        r"(?i)^(?:attends? (?:ma confirmation|mon accord)|demande[- ]moi (?:confirmation|mon accord)|ne (?:programme|cr[ée]e|planifie|enregistre) rien (?:sans|avant) (?:ma confirmation|mon accord))$"
+    ).is_match(clause) {
+        return true;
+    }
+    local_only(clause)
+        && rx!(r"(?ix)^(?:
+            (?:restez?\s+|travaillez?\s+)?(?:hors[-\s]ligne|en\s+local|localement)
+            |(?:uniquement\s+|seulement\s+)?(?:(?:les|mes)\s+)?documents\s+locaux(?:\s+uniquement)?
+            |(?:sans|aucun)\s+(?:envoi|appel|service|acc[eè]s)\s+externe
+            |(?:sans\s+|aucun\s+|pas\s+d[e’']\s*|n['’]utilisez?\s+pas\s+)
+             (?:acc[eè]s\s+)?(?:(?:[àa]|au|le)\s+)?(?:internet|web|r[ée]seau)
+        )$")
+        .is_match(clause)
 }
 
 fn neutral_suffix(text: &str, head: &str, change: Change) -> bool {
@@ -351,8 +369,13 @@ fn neutral_suffix(text: &str, head: &str, change: Change) -> bool {
     if tail.is_empty() {
         return true;
     }
-    let Some(rest) = tail.strip_prefix(['.', '!']) else {
-        return false; // Includes an interrogative first sentence.
+    // A polite question can request a proposal, never authorize a mutation.
+    let rest = match change {
+        Change::Create => tail.strip_prefix(['.', '!', '?']),
+        Change::Cancel | Change::Confirm => tail.strip_prefix(['.', '!']),
+    };
+    let Some(rest) = rest else {
+        return false;
     };
     rest.trim().split_inclusive(['.', '!', '?']).all(|sentence| {
         let clause = sentence.trim().trim_end_matches(['.', '!', '?']).trim();
@@ -364,6 +387,9 @@ fn neutral_suffix(text: &str, head: &str, change: Change) -> bool {
             return true;
         }
         match change {
+            // Plan creation already asks for confirmation, and local_only reads
+            // the entire message. Do not ignore a new action or a named source.
+            Change::Create => !question && proposal_constraint(clause),
             Change::Cancel => !question && rx!(
                 r"(?i)^(?:ne change rien d['’]autre|ne (?:cr[ée]e|programme|ajoute) (?:pas de|aucune?) (?:nouveau |nouvelle )?(?:t[âa]che|rappel|veille|recherche|alerte)|sans rien cr[ée]er)$"
             ).is_match(clause),
@@ -501,6 +527,9 @@ pub fn parse(text: &str) -> Option<Intent> {
     let verb = opener().replace(&body, "");
     if !action().is_match(&verb) {
         return None;
+    }
+    if s.contains(';') || !neutral_suffix(text, s, Change::Create) {
+        return Some(unclear());
     }
     if is_daily
         && !rx!(r"(?i)\b(?:veille|recherch(?:e|er|ez)|cherch(?:e|er|ez)|surveill(?:e|er|ez))\b")
@@ -740,6 +769,67 @@ mod tests {
             "Dans 1 heure, rappelle-moi de sortir dans 2 heures.",
         ] {
             assert!(matches!(parse(text), Some(Intent::Clarify(_))), "{text}");
+        }
+    }
+
+    #[test]
+    fn proposals_do_not_discard_additional_instructions() {
+        for text in [
+            "Rappelle-moi dans 5 minutes de sortir le gâteau. Crée aussi une note Courses.",
+            "Rappelle-moi dans 5 minutes de sortir le gâteau. Merci ! Annule le rappel.",
+            "Peux-tu me rappeler de partir dans une heure ? Envoie aussi un message.",
+            "Dans 10 minutes, rappelle-moi de partir.\nJe confirme.",
+            "Rappelle-moi dans 5 minutes de partir\nProgramme une recherche.",
+            "Rappelle-moi dans 5 minutes de partir ; crée une note.",
+            "Chaque jour à 8 h, recherche les tarifs. Sans Internet. Envoie un résumé.",
+            "Chaque jour à 8 h, recherche les tarifs. Reste hors ligne et crée une note.",
+            "Chaque jour à 8 h, recherche les tarifs. Utilise uniquement le document local Ponant.",
+        ] {
+            assert!(matches!(parse(text), Some(Intent::Clarify(_))), "{text}");
+            assert!(!confirms("Oui.", text), "{text}");
+        }
+    }
+
+    #[test]
+    fn proposals_keep_polite_requests_confirmation_and_offline_constraints() {
+        for text in [
+            "Peux-tu me rappeler de partir dans une heure ? Merci !",
+            "Rappelle-moi de partir dans une heure. Attends ma confirmation.",
+            "Rappelle-moi de partir dans une heure. Ne programme rien sans mon accord.",
+        ] {
+            assert_eq!(
+                parse(text),
+                Some(Intent::Create(When::After(3600))),
+                "{text}"
+            );
+            assert_eq!(topic(text), "partir");
+            assert!(confirms("Oui.", text), "{text}");
+        }
+        for suffix in [
+            "Sans accès à Internet.",
+            "Reste hors ligne. Merci.",
+            "N’utilise pas le web.",
+            "Aucun appel externe.",
+            "Aucun service externe.",
+            "Pas d’accès au réseau.",
+            "Documents locaux uniquement.",
+        ] {
+            let text = format!(
+                "Chaque matin à 8 h, recherche les tarifs dans le document local Ponant. {suffix}"
+            );
+            assert!(
+                matches!(
+                    parse(&text),
+                    Some(Intent::Create(When::Daily { hour: 8, .. }))
+                ),
+                "{text}"
+            );
+            assert_eq!(topic(&text), "les tarifs dans le document local Ponant");
+            assert!(
+                local_only(&format!("Recherche les tarifs. {suffix}")),
+                "{suffix}"
+            );
+            assert!(confirms("Je confirme.", &text), "{text}");
         }
     }
 

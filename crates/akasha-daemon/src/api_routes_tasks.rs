@@ -2544,7 +2544,11 @@ if method == "POST" && path == "/api/message" {
             &message,
         )
     }) {
-        match crate::api_studio::studio_create_evolution_ticket_from_chat(root, &message) {
+        let mut ticket_message = omissions.redact(&message);
+        if let (Some(sq), Some(id)) = (steering_queue.as_ref(), queued_target_task_id) {
+            ticket_message = sq.mask_preview(id, ticket_message).await;
+        }
+        match crate::api_studio::studio_create_evolution_ticket_from_chat(root, &ticket_message) {
             Ok(id) => {
                 tracing::info!(
                     ticket_id = %id,
@@ -2704,7 +2708,13 @@ if method == "POST" && path == "/api/message" {
                 } else {
                     message.clone()
                 };
-                let queued = sq.enqueue(tid, qmode, omissions.redact(&queued_message)).await;
+                let queued = match sq.enqueue_active(tid, &session_id, qmode, queued_message, omissions, store_path).await {
+                    Ok(item) => item,
+                    Err(error) if error.to_string() == "queue_target_not_running" => {
+                        return Some(json_response("409 Conflict", r#"{"error":"queue_target_not_running"}"#));
+                    }
+                    Err(_) => return Some(json_response("500 Internal Server Error", r#"{"error":"private_context_unavailable"}"#)),
+                };
                 let event_type = match qmode {
                     crate::steering_queue::QueueMode::Steering => "user_steering_queued",
                     crate::steering_queue::QueueMode::FollowUp => "user_follow_up_queued",
