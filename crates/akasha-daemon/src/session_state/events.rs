@@ -249,6 +249,8 @@ mod tests {
         for transfer in [
             "Peinture reçoit cinq personnes payantes transférées de Jazz.",
             "Jazz transfère cinq personnes payantes à Peinture.",
+            "À 9 h, Jazz transfère cinq personnes payantes à Peinture.",
+            "Cinq personnes payantes de Jazz sont transférées d’urgence vers Peinture à 15 h.",
         ] {
             let history = [MUSIC, ART, transfer];
             assert_eq!(evidence(&history, question).as_deref(), Some("168"));
@@ -308,6 +310,11 @@ mod tests {
             ("deux heures en salle E-2", Some("12:00")),
             ("une heure et un tiers en salle E-2", None),
             ("une heure en moyenne", None),
+            ("une heure pour environ 40 spectateurs", Some("11:00")),
+            (
+                "deux heures pour un budget de 200 € au maximum",
+                Some("12:00"),
+            ),
             ("une heure et demie à peu près", None),
             ("environ 30 minutes", None),
             ("deux heures et quart", Some("12:15")),
@@ -352,6 +359,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn numbers_stay_attached_to_their_own_fields() {
+        let q = "Quelle est la recette de Jazz ?";
+        for separator in [",", "."] {
+            let change = format!("Jazz : le tarif est de 7{separator}50 €.");
+            assert_eq!(evidence(&[MUSIC, &change], q), None);
+        }
+        let declaration = "Le concert Jazz est animé par Mila en salle E-2, 31 inscrits dont 4 invités. Les autres paient 7 €.";
+        assert_eq!(evidence(&[declaration], q).as_deref(), Some("189"));
     }
 
     #[test]

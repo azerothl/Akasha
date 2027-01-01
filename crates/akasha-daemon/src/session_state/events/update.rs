@@ -18,7 +18,7 @@ fn cents(amount: &str) -> Option<i64> {
 // words. A detached group of digits must never become a separate headcount.
 fn normalize_counts(text: &str) -> Option<String> {
     let count = rx!(
-        r"(?i)([+\d-][\d.,'/_ +\-]*) ((?:sont |est )?(?:inscrits?|participants?|spectateurs?|personnes?|places?|payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?))\b"
+        r"(?i)(?:^|[\s:=(,;])([+-]?\d+(?:[.,'/_ \-]\d+)*) ((?:sont |est )?(?:inscrits?|participants?|spectateurs?|personnes?|places?|payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?))\b"
     );
     let mut result = String::new();
     let mut offset = 0;
@@ -154,7 +154,10 @@ impl Ledger {
             }
             return Some(());
         }
-        let normalized = normalize_counts(text.split('?').next()?)?;
+        // A decimal separator inside a number is not a sentence boundary.
+        // Normalize it before splitting, including for price corrections.
+        let decimal = rx!(r"([0-9])\.([0-9])").replace_all(text.split('?').next()?, "$1,$2");
+        let normalized = normalize_counts(&decimal)?;
         let text = normalized.as_str();
         let lower = text.to_lowercase();
         let facts = lower.as_str();
@@ -210,12 +213,12 @@ impl Ledger {
                 return None;
             }
             let role = |pattern: &Regex| {
-                let mut matches = pattern.captures_iter(transfer);
-                let found = matches.next()?;
-                if matches.next().is_some() {
-                    return None;
-                }
-                self.event_id(found.get(1).or_else(|| found.get(2))?.as_str())
+                let mut ids = pattern.captures_iter(transfer).filter_map(|found| {
+                    let name = found.get(1).or_else(|| found.get(2))?;
+                    self.event_id(name.as_str())
+                });
+                let id = ids.next()?;
+                ids.all(|other| other == id).then_some(id)
             };
             let from = role(rx!(
                 r"\b(?:(?:de |d')([\p{L}\d_-]+)|([\p{L}\d_-]+) transfère)\b"
@@ -331,27 +334,30 @@ impl Event {
             }
             self.start = Some(h * 60 + m);
         }
-        if rx!(r"\b(?:dure(?:ra)?|durée|pendant|pour)\b").is_match(q)
-            && rx!(r"\b(?:en moyenne|à peu près|environ|approximativement|au (?:moins|plus)|près de|plus ou moins|maximum|minimum)\b").is_match(q) {
-            self.duration = None;
-            return Some(());
-        }
-        if let Some(n) = first_number(
-            q,
-            rx!(r"\b(?:pour|dure(?:ra)?|durée de|pendant) ([\p{L}\d-]+) minutes?\b"),
-        ) {
-            self.duration = Some(n);
-        }
-        if let Some(h) =
-            rx!(r"\b(?:pour|dure(?:ra)?|durée de|pendant) ([\p{L}\d-]+) (?:heures?|h)\b")
-                .captures(q)
-        {
+        // Bind uncertainty to this duration, not to an audience, date or
+        // budget mentioned elsewhere in the sentence.
+        let duration = rx!(
+            r"\b(?:pour|dure(?:ra)?|durée de|pendant) (?:(en moyenne|à peu près|environ|approximativement|au (?:moins|plus)|près de|plus ou moins|maximum|minimum) )?([\p{L}\d-]+) (heures?|h|minutes?|min)\b"
+        );
+        if let Some(h) = duration.captures(q) {
+            let rest = &q[h.get(0)?.end()..];
+            let after =
+                rx!(r"^(?:et\s+)?(?:demie?|(?:un )?quart|trois quarts|\d+(?: min(?:utes?)?)?)\b")
+                    .replace(rest.trim_start(), "");
+            if h.get(1).is_some() || rx!(r"^(?:en moyenne|à peu près|environ|approximativement|au (?:moins|plus)|près de|plus ou moins|maximum|minimum)\b").is_match(after.trim_start_matches([' ', ','])) {
+                self.duration = None;
+                return Some(());
+            }
+            if h[3].starts_with("min") {
+                self.duration = integer(&h[2]);
+                return Some(());
+            }
             // Validate the entire modifier. An unsupported correction must
             // invalidate the old duration, never silently round to whole hours.
             // Stop at the next phrase, not at an arbitrary word inside
             // the duration. A location can follow any complete duration.
             let tail = rx!(r",\s+|\s+(?:en|dans|à|au|aux|avec|sans|pour|sur|chez)\b")
-                .split(&q[h.get(0)?.end()..])
+                .split(rest)
                 .next()?
                 .trim();
             let minutes = match tail.strip_prefix("et ").unwrap_or(tail) {
@@ -368,7 +374,7 @@ impl Event {
                 )
                 .filter(|&m| m < 60),
             };
-            self.duration = integer(&h[1]).zip(minutes).map(|(h, m)| h * 60 + m);
+            self.duration = integer(&h[2]).zip(minutes).map(|(h, m)| h * 60 + m);
         }
         Some(())
     }
