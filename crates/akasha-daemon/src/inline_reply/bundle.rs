@@ -5,6 +5,7 @@ mod consistency;
 mod inputs;
 mod linked;
 mod repair;
+mod rows;
 mod series;
 mod sheet;
 use super::{privacy::Privacy, review::usable};
@@ -114,6 +115,7 @@ pub(crate) struct Bundle<'a> {
     split: bool,
     formulas: bool,
     inputs: inputs::Inputs,
+    rows: Option<rows::Rows>,
 }
 
 impl<'a> Bundle<'a> {
@@ -166,6 +168,7 @@ impl<'a> Bundle<'a> {
             split: false,
             formulas: false,
             inputs: inputs::Inputs::default(),
+            rows: None,
         })
     }
 
@@ -214,10 +217,13 @@ impl<'a> Bundle<'a> {
                 .is_some_and(|s| s.contains(super::vector::CALC))
             && request.conversation.is_none();
         if job.formulas {
-            job.inputs =
-                inputs::Inputs::read(&privacy.redact(job.source), &privacy.redact(&reply.history));
+            let source = privacy.redact(job.source);
+            let history = privacy.redact(&reply.history);
+            job.inputs = inputs::Inputs::read(&source, &history);
             if let Some(slot) = job.data_slot() {
-                job.inputs.constants(&privacy.redact(job.parts[slot]));
+                let spec = privacy.redact(job.parts[slot]);
+                job.inputs.constants(&spec);
+                job.rows = rows::Rows::read(&source, &history, &spec, &job.inputs, privacy);
             }
         }
         Some(job)
@@ -288,7 +294,9 @@ impl<'a> Bundle<'a> {
                     super::vector::GUIDE
                 });
             }
-            if self.formulas {
+            if let Some(rows) = &self.rows {
+                rows.guide(&mut probe.prompt);
+            } else if self.formulas {
                 probe.prompt.push_str("\nDans le premier bloc, remplace chaque entier calculé par @{expression} sans guillemets. Le moteur calcule ces entiers avant livraison. Opérations exactes sans espaces avec + - * / % et parenthèses.");
                 if tags[0].eq_ignore_ascii_case("csv") {
                     if self.offers_plot() {
@@ -371,7 +379,14 @@ impl<'a> Bundle<'a> {
         cells::check_identifiers(self.source, tag.eq_ignore_ascii_case("csv"), original)?;
         let constrained = self.inputs.measured() || self.inputs.sources.incomplete();
         let verify = self.linked() && constrained;
-        let body = if verify && tag.eq_ignore_ascii_case("json") {
+        let body = if let Some(rows) = &self.rows {
+            // The complete two-field literal projection is checked against
+            // the source, including derived values absent from the raw data.
+            if !rows.matches(tag.eq_ignore_ascii_case("csv"), original) {
+                return Err(inputs::Fault::new("source_coverage"));
+            }
+            Cow::Borrowed(original)
+        } else if verify && tag.eq_ignore_ascii_case("json") {
             self.inputs.json(original)?
         } else if self.formulas {
             let formulas = original.contains(super::vector::CALC);
@@ -570,6 +585,13 @@ impl<'a> Bundle<'a> {
             return (self.write(request, draft, privacy), None);
         }
         let Some(mut data) = self.prepared(draft, privacy) else {
+            if self.rows.is_some() {
+                // A failed projection can invalidate even a well-formed
+                // summary. Do not retain it across this correction.
+                let mut retry = self.first_request(request);
+                retry.prompt.push_str("\nLa table précédente est invalide. Vérifie chaque paire et reprends tous les blocs.");
+                return (retry, None);
+            }
             if let Some(repair) = self.repair_source(request, draft, privacy) {
                 return repair;
             }
@@ -936,6 +958,45 @@ mod tests {
             preferred_task_type: None,
             system_prompt: None,
             image_data_urls: None,
+        }
+    }
+
+    #[test]
+    fn projections_use_all_source_rows_and_revalidate_complete_retries() {
+        let q="Jaspe 14, 8, 24. Basalte 21, 21, 4. Opale 14, 7, 15. Donne le minimum pour chaque ligne.\nDonne deux blocs dans le chat avec trois accents graves. Ne crée aucun fichier.\n1. Bloc csv — en-tête « type;minimum ». Sans unité dans les cellules.\n2. Bloc svg — Graphique du CSV.";
+        let policy = Privacy::default();
+        for format in ["csv", "json"] {
+            let question = q
+                .replace("csv", format)
+                .replace("CSV", &format.to_uppercase());
+            let req = request(&question);
+            let reply = super::super::Reply::prepare(&[], &question);
+            let job = Bundle::for_request(&reply, &question, &req).unwrap();
+            let first = job.first_request(&req);
+            assert!(first.prompt.contains(r#"["Jaspe",8]"#));
+            assert!(!first.prompt.contains("@{expression}"));
+            let valid = if format == "csv" {
+                "```csv\ntype;minimum\nOpale;7\nJaspe;8\nBasalte;4\n```\n```plot\n400 180 hbar A B scale=8 start=8 step=45 size=20\n```".to_owned()
+            } else {
+                job.decode(serde_json::json!({
+                    "json":[{"type":"Opale","minimum":7},{"type":"Jaspe","minimum":8},{"type":"Basalte","minimum":4}],
+                    "plot":{"type":"hbar","width":400,"height":180,"label":"type","value":"minimum","scale":8,"positions":[8,53,98],"size":20}
+                }).to_string())
+            };
+            let swapped = valid
+                .replace("Jaspe", "X")
+                .replace("Basalte", "Jaspe")
+                .replace("X", "Basalte");
+            let rendered = job.complete(&valid, &policy).unwrap();
+            assert!(finish(&question, &rendered)
+                .unwrap()
+                .contains(">Opale 7</text>"));
+            assert!(job.complete(&swapped, &policy).is_none());
+            let (retry, data) = job.writer(&req, &swapped, &policy);
+            assert!(retry.prompt.contains(r#"["Basalte",4]"#));
+            assert!(data.is_none());
+            assert!(job.reviewed(&swapped, data.clone()).is_none());
+            assert_eq!(job.reviewed(&valid, data).unwrap(), rendered);
         }
     }
 

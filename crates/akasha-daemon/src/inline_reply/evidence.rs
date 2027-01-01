@@ -816,11 +816,20 @@ fn subject(text: &str) -> &str {
     text
 }
 
-/// Keep source eligibility and the ordinary session timeline independent
-/// from relevance pruning for a model-only, tool-free follow-up.
+/// Relevance affects the model input only. Source eligibility and
+/// retention still use the unfiltered timeline.
 pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
-    if h.len() < MIN_FOCUS_ROWS {
-        return timeline(h, q, REPLY_BYTES);
+    selected_timeline(h, q, REPLY_BYTES, allow_extra)
+}
+
+/// A session has a hard byte limit, even if a revision chain overflows.
+pub(super) fn session_timeline(h: &[&str], q: &str, budget: usize) -> String {
+    selected_timeline(h, q, budget, false)
+}
+
+fn selected_timeline(h: &[&str], q: &str, budget: usize, allow_extra: bool) -> String {
+    if h.len() < MIN_FOCUS_ROWS || budget <= EXCERPTS.len() {
+        return timeline(h, q, budget);
     }
     // Keep formatting examples and delimiters out of the retrieval query.
     // The full user request still appears verbatim outside the data block.
@@ -846,28 +855,21 @@ pub(super) fn reply_timeline(h: &[&str], q: &str, allow_extra: bool) -> String {
     let (words, _) = topic_keys(query);
     // Dense sets of small statements still need the same retrieval keys as
     // the query, including opaque dates, elisions and revision markers.
-    // No change to source eligibility or the separate session timeline.
-    if h.iter().map(|line| line.len()).sum::<usize>() < REPLY_BYTES * 3 / 4 {
-        return Register::index(h, true).render_selected(
-            query,
-            REPLY_BYTES,
-            None,
-            false,
-            Some(&words),
-        );
+    if h.iter().map(|line| line.len()).sum::<usize>() < budget * 3 / 4 {
+        return Register::index(h, true).render_selected(query, budget, None, false, Some(&words));
     }
     let cleaned: Vec<_> = h.iter().map(|text| subject(text)).collect();
     let sources = Register::index(&cleaned, true);
-    if !sources.focus(&words, REPLY_BYTES) {
+    if !sources.focus(&words, budget) {
         let full = if cleaned.as_slice() == h {
             sources
         } else {
             Register::index(h, true)
         };
-        return full.render_selected(query, REPLY_BYTES, None, allow_extra, Some(&words));
+        return full.render_selected(query, budget, None, allow_extra, Some(&words));
     }
     let scores = sources.rank(&words, Some(query));
-    sources.render_selected(query, REPLY_BYTES, Some(scores), allow_extra, Some(&words))
+    sources.render_selected(query, budget, Some(scores), allow_extra, Some(&words))
 }
 
 #[cfg(test)]
@@ -1050,6 +1052,33 @@ mod tests {
         let mut scores = vec![64, 0, 0, 0, 0];
         register.follow_dependencies(&mut scores);
         assert_eq!(scores, [64, 0, 0, 32, 16]);
+    }
+
+    #[test]
+    fn bounded_session_tracks_the_original_and_later_partial_revisions() {
+        let mut h =
+            vec!["Le bulletin régional est consultable dans toutes les bibliothèques."; 90];
+        h[1] = "La gravure P-87 mesure cinq centimètres.";
+        h[37] = "La référence P-87 devient G-43.";
+        h[65] = "Correction. G-43 devient T-65.";
+        let query = "Quelle dimension pour T-65 ?";
+        for budget in [0, 1, EXCERPTS.len(), EXCERPTS.len() + 1, 1200, 3900, 4800] {
+            let text = session_timeline(&h, query, budget);
+            assert!(text.len() <= budget);
+            for (id, value) in rows(&text) {
+                assert_eq!(h[id - 1], value);
+            }
+            if budget >= 1200 {
+                for n in [1, 37, 65] {
+                    assert!(text.contains(h[n]), "{text}");
+                }
+            }
+        }
+        let short = &h[..6];
+        assert_eq!(
+            session_timeline(short, query, 2048),
+            timeline(short, query, 2048)
+        );
     }
 
     #[test]

@@ -350,7 +350,7 @@ pub(crate) fn related(turns: &[ConversationTurn], q: &str) -> bool {
 }
 
 pub(crate) fn session_evidence(turns: &[ConversationTurn], q: &str, budget: usize) -> String {
-    timeline(&history(turns, q), q, budget.min(10_240))
+    evidence::session_timeline(&history(turns, q), q, budget.min(10_240))
 }
 
 pub(crate) fn retained(h: &[&str], q: &str, fact: &str) -> bool {

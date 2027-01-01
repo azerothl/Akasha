@@ -340,6 +340,43 @@ fn columns(q: &str, text: &str) -> Option<String> {
     Some(fields.join(sep))
 }
 
+/// A quantitative presentation may benefit from checking associations
+/// between historical values. It never authorizes scalar substitution:
+/// a clock, units or several fields can all be part of the final answer.
+/// Only use the last output clause; an operand earlier in the question
+/// is not evidence that the user wants a number back.
+pub(crate) fn quantitative_output(request: &str) -> bool {
+    let Some(q) = unquoted_instruction(request) else {
+        return false;
+    };
+    if q.contains(['\n', '\r']) || q.contains("json") || q.contains("csv") {
+        return false;
+    }
+    let clause = q
+        .trim_end_matches(['.', '!', ' '])
+        .rsplit(['.', '?', '!'])
+        .next()
+        .unwrap_or("");
+    clause.contains("hh:mm")
+        || clause.contains("hhhmm")
+        || clause.contains("sans unité")
+        || clause.split(|c: char| !c.is_alphabetic()).any(|token| {
+            matches!(
+                token,
+                "entier"
+                    | "entiers"
+                    | "chiffre"
+                    | "chiffres"
+                    | "nombre"
+                    | "nombres"
+                    | "montant"
+                    | "montants"
+                    | "décimale"
+                    | "décimales"
+            )
+        })
+}
+
 /// Only offer a private expression for a single, unformatted integer.
 pub(crate) fn single_integer(request: &str) -> bool {
     // Require a single scalar contract. A per-row integer or one field
@@ -462,6 +499,27 @@ pub(crate) fn render(request: &str, reply: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quantitative_presentation_does_not_authorize_simple_reduction() {
+        for q in [
+            "Deux durées. Combien ? Donne deux entiers séparés par des virgules.",
+            "Début prévu ? Au format HH:MM.",
+            "Combien reste-t-il ? Réponds par un entier suivi de son unité.",
+        ] {
+            assert!(quantitative_output(q), "{q}");
+            assert!(!single_integer(q), "{q}");
+        }
+        for q in [
+            "Un nombre a changé. Qui est premier ? Seulement son prénom.",
+            "Quel chantier ? Le nom uniquement.",
+            "Réponds uniquement par « entier ».",
+            "Explique puis donne le montant.",
+            "Donne le JSON avec un entier.",
+        ] {
+            assert!(!quantitative_output(q), "{q}");
+        }
+    }
+
     #[test]
     fn only_a_single_whole_answer_accepts_an_integer_selector() {
         for q in [

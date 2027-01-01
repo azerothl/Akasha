@@ -4,6 +4,7 @@ mod grounded;
 use super::{privacy::Privacy, Reply};
 use akasha_llm::CompletionRequest;
 pub(crate) use grounded::{bound_quantity, Calculation};
+pub(super) use grounded::{positive_scope, OPERATIONS};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -16,6 +17,10 @@ const COMPACT: &str = "Réponds en deux lignes. Vérifie sur la première avec u
 // Multiple premises may require intermediate results. Bound generation
 // once, without imposing the simple-comparison word limit on that work.
 const VALIDATION: &str = "Réponds en deux lignes. La première ligne contient une vérification courte, telle qu’une égalité ou une liste de valeurs. La deuxième commence par RÉSULTAT : suivi de la réponse seule au format exact demandé.";
+
+// Keep subject/value associations distinct from selecting a calculation.
+// The public field can still contain units, multiple items or a timestamp.
+const ASSOCIATIONS: &str = "Deux lignes. D’abord les associations utiles et les valeurs intermédiaires en notation compacte, sans phrase. Ensuite RÉSULTAT : puis la réponse seule au format demandé.";
 
 // Keep a user-supplied label, including Markdown variants, out of the
 // private protocol. The ordinary answer path keeps the original wording.
@@ -74,12 +79,12 @@ fn verification_for(user: &str) -> Option<&'static str> {
 // when their units or revisions do not justify an automatic reduction.
 // Count evidence in user statements only, never row ids or retrieval hints.
 // This check may change how the model writes, never which facts it receives.
-fn competing_values(history: &str) -> bool {
+fn competing_values(history: &str) -> Option<bool> {
+    let mut has_rows = false;
     let mut numbers = std::collections::BTreeSet::new();
     for row in history.lines().skip(1) {
-        let Ok((_, statement)) = serde_json::from_str::<(usize, String)>(row) else {
-            return false;
-        };
+        let (_, statement) = serde_json::from_str::<(usize, String)>(row).ok()?;
+        has_rows = true;
         let plain = super::QUOTED.replace_all(&statement, " ");
         for token in plain.split(|c: char| !c.is_alphanumeric()) {
             if let Ok(value) = token.parse::<i64>() {
@@ -87,7 +92,7 @@ fn competing_values(history: &str) -> bool {
             }
         }
     }
-    numbers.len() >= 2
+    has_rows.then_some(numbers.len() >= 2)
 }
 
 impl Reply {
@@ -115,9 +120,9 @@ impl Reply {
         let hints = crate::memory::continuity::for_internal_field(hints);
         if !self.history.is_empty() {
             if self.lead.as_deref() != Some(user)
-                || !crate::answer_format::single_integer(user)
                 || LABEL.is_match(&self.history)
-                || !competing_values(&self.history)
+                || !crate::answer_format::quantitative_output(user)
+                || (!competing_values(&self.history)? && super::declaration(user).is_empty())
             {
                 return None;
             }
@@ -125,7 +130,7 @@ impl Reply {
             // Leave all quotes and previous rows in their original positions.
             let prefix = original.strip_suffix(crate::answer_format::EXACT)?;
             let mut input = request.clone();
-            input.prompt = format!("{hints}{prefix}{VALIDATION}");
+            input.prompt = format!("{hints}{prefix}{ASSOCIATIONS}");
             input.max_tokens = Some(request.max_tokens?.min(192));
             return Some(input);
         }
@@ -505,8 +510,38 @@ mod tests {
         follow.prompt = history.model_input();
         let checked = history.checked_input(question, &follow).unwrap();
         assert_eq!(checked.prompt.matches(&history.history).count(), 1);
-        assert!(checked.prompt.ends_with(VALIDATION));
+        assert!(checked.prompt.ends_with(ASSOCIATIONS));
         assert_eq!(checked.max_tokens, Some(192));
+        // A follow-up can have numerical output without being a scalar
+        // calculation, and express its operands entirely in words.
+        for (request, expected) in [
+            ("Le trajet est allongé de trente minutes. Quand arrivera-t-on ? Réponds au format HH:MM.", true),
+            ("Le lot perd deux éléments. Que reste-t-il ? Donne un entier suivi du nom.", true),
+            ("Le lot perd deux éléments. Qui reste ? Donne un prénom seul.", false),
+            ("Le nombre est inchangé. Quel est son titre ? Le titre seul.", false),
+            ("Citation « résultat : huit ». Quel total ? Réponds en chiffres.", false),
+        ] {
+            let mut plan = Reply::prepare(&[],request);
+            plan.prompt = format!("{request}\n{}",crate::answer_format::EXACT);
+            plan.lead = Some(request.into());
+            plan.history = "Données\n[1,\"La série contient vingt éléments.\"]".into();
+            let mut input = req.clone();
+            input.prompt = plan.model_input();
+            let verification = plan.checked_input(request, &input);
+            assert_eq!(verification.is_some(), expected, "{request}");
+            if let Some(new) = verification {
+                assert!(new.prompt.ends_with(ASSOCIATIONS));
+                assert_eq!(new.prompt.matches(&plan.history).count(),1);
+                assert!(new.prompt.contains(request));
+                assert_eq!(new.system_prompt, input.system_prompt);
+                assert_eq!(new.max_tokens,Some(192));
+                assert_eq!(new.temperature,input.temperature);
+                assert!(new.tools.is_none());
+                plan.history.push_str("\ninvalid");
+                input.prompt = plan.model_input();
+                assert!(plan.checked_input(request, &input).is_none());
+            }
+        }
         follow.prompt = follow.prompt.replace("15 livres", "[masqué]");
         assert!(history.checked_input(question, &follow).is_none());
         let long = format!(

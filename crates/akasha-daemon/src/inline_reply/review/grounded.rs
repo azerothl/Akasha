@@ -7,7 +7,7 @@ pub(crate) struct Calculation(Sources);
 
 // A mention can exclude an operand. Do not equate name matching with
 // membership when the scope explicitly describes an exclusion.
-fn positive_scope(scope: &str) -> bool {
+pub(in crate::inline_reply) fn positive_scope(scope: &str) -> bool {
     static EXCLUSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(?:hors|sauf|excepté(?:e?s?)|sans|exclu\w*|except|excluding|without)\b",
@@ -39,7 +39,7 @@ pub(crate) fn bound_quantity(
     Sources::for_calculation("", &retained, scope).is_some_and(|s| s.names_operand(name, scope))
 }
 
-const OPERATIONS: [(&str, &str); 7] = [
+pub(in crate::inline_reply) const OPERATIONS: [(&str, &str); 7] = [
     ("SUM", "somme"),
     ("MIN", "minimum"),
     ("MAX", "maximum"),
