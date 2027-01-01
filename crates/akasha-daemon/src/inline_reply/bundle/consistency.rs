@@ -386,12 +386,19 @@ pub(super) fn too_long(tag: &str, spec: &str, body: &str) -> bool {
     prose(tag) && over_limit(tag, spec, echo(tag, spec, body).unwrap_or(body))
 }
 
+// Check the rendered text, not the identifiers inside a numeric formula.
+// Enforce a prose contract only where the request provides evidence for it.
+pub(super) fn requires_words(tag: &str, spec: &str) -> bool {
+    one_sentence(tag, spec)
+        || (word_cap(tag, spec).is_some_and(|max| max > 1)
+            && !crate::answer_format::quantitative_output(spec.trim()))
+}
+
 pub(super) fn needs_review(parts: &[(&str, &str)], specs: &[&str]) -> bool {
-    parts
-        .iter()
-        .zip(specs)
-        .any(|(&(tag, body), &spec)| too_long(tag, spec, body))
-        || conflicting_views(parts, specs)
+    parts.iter().zip(specs).any(|(&(tag, body), &spec)| {
+        too_long(tag, spec, body)
+            || (!body.chars().any(char::is_alphabetic) && requires_words(tag, spec))
+    }) || conflicting_views(parts, specs)
 }
 
 #[cfg(test)]

@@ -12,21 +12,30 @@ use std::{fmt::Write, sync::LazyLock};
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\p{Nd}+").unwrap());
 static CELL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Z][1-9][0-9]*\b").unwrap());
 
-fn unbound(tag: &str, body: &str) -> bool {
+fn references_sheet(expr: &str) -> bool {
+    CELL.is_match(expr) || super::sheet::column_expression(expr).is_some()
+}
+
+fn unbound(tag: &str, spec: &str, body: &str) -> bool {
     if !consistency::prose(tag) {
         return false;
     }
     let mut rest = body;
+    let mut words = false;
     while let Some((before, after)) = rest.split_once("@{") {
         let Some((expr, tail)) = after.split_once('}') else {
             return true;
         };
-        if NUMBER.is_match(before) || !CELL.is_match(expr) {
+        if NUMBER.is_match(before) || !references_sheet(expr) {
             return true;
         }
+        words |= before.chars().any(char::is_alphabetic);
         rest = tail;
     }
     NUMBER.is_match(rest)
+        || (!words
+            && !rest.chars().any(char::is_alphabetic)
+            && consistency::requires_words(tag, spec))
 }
 
 // An optional outer JSON fence belongs to the transport only. Never
@@ -61,6 +70,15 @@ impl Prepared<'_> {
 }
 
 impl Bundle<'_> {
+    fn summary_spec(&self, tag: &str, body: &str) -> Option<&str> {
+        let index = self
+            .tags
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(tag))?;
+        let spec = self.parts[index].trim();
+        unbound(tag, spec, body).then_some(spec)
+    }
+
     pub(super) fn repair_source<'b>(
         &self,
         request: &CompletionRequest,
@@ -104,7 +122,7 @@ impl Bundle<'_> {
         tracing::debug!(reason = fault.reason, slot = slot + 1, position = ?fault.position, "Document source repair");
         let summaries = blocks(&retained)?
             .into_iter()
-            .filter_map(|(label, body)| unbound(label, body).then_some(label))
+            .filter_map(|(label, body)| self.summary_spec(label, body).map(|spec| (label, spec)))
             .collect::<Vec<_>>();
         // Without stable CSV coordinates or exact repair slots the caller
         // requests one new plan. Never splice in a stale numeric summary.
@@ -243,7 +261,7 @@ impl Bundle<'_> {
         while let Some((before, after)) = rest.split_once("@{") {
             let (expr, tail) = after.split_once('}')?;
             template.push_str(before);
-            if CELL.is_match(expr) {
+            if references_sheet(expr) {
                 linked = true;
                 write!(template, "@{{{expr}}}").ok()?;
             } else {
@@ -266,7 +284,7 @@ impl Bundle<'_> {
         let views = blocks(retained)?;
         let count = views
             .iter()
-            .filter(|(label, body)| unbound(label, body))
+            .filter(|(label, body)| self.summary_spec(label, body).is_some())
             .count();
         if count == 0 {
             let body = self.patched_source(text, data)?;
@@ -287,7 +305,7 @@ impl Bundle<'_> {
                 let mut out = format!("```{tag}\n{body}```\n");
                 let mut replacements = summaries.iter();
                 for (label, old) in views {
-                    if unbound(label, old) {
+                    if self.summary_spec(label, old).is_some() {
                         let new = self.fresh_summary(replacements.next()?.as_str()?, privacy)?;
                         writeln!(out, "```{label}\n{new}\n```").ok()?;
                     } else {

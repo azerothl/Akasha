@@ -287,3 +287,60 @@ fn separate_condition_has_the_same_hard_byte_budget() {
     assert_eq!(hint(&history, ADOPT, &full), Some(extra));
     assert!(hint(&history, ADOPT, &format!("x{full}")).is_none());
 }
+
+#[test]
+fn negative_output_choices_do_not_reject_an_earlier_proposal() {
+    let source = "Le pavillon azuré abrite plusieurs statues. Combien de statues ?";
+    let option="Si le pavillon azuré accueillait huit statues, serait-il rempli ? Réponds uniquement par oui ou non.";
+    let accepted =
+        "Le projet concernant le pavillon azuré est validé. Combien de statues désormais ?";
+    let history = [source, option];
+    let proposed = note(&history, accepted).unwrap();
+    assert!(proposed.contains("huit statues") && !proposed.contains("oui ou non"));
+    assert!(note(
+        &history,
+        &accepted.replace("est validé", "n’est pas validé")
+    )
+    .is_none());
+    assert!(note(
+        &history,
+        "Correction. Le pavillon azuré est vide. Quelle quantité ?"
+    )
+    .is_none());
+    assert!(note(&history, &format!("{accepted} Le mot huit est privé.")).is_none());
+}
+
+#[test]
+fn a_reordered_subject_and_an_unrelated_question_keep_a_unique_link() {
+    let baseline = "La fresque du cloître représente un paysage.";
+    let proposal =
+        "Si je peignais le cloître sur la fresque en violet, quelle en serait la couleur ?";
+    let decision = "Pour cette fresque, le projet du cloître est confirmé. Quelle couleur ?";
+    let h = [baseline, "Quel jour sommes-nous ?", proposal];
+    let displayed = evidence::reply_timeline(&h, decision, true);
+    assert!(!displayed.contains("violet"));
+    assert!(hint(&h, decision, &displayed).unwrap().contains("violet"));
+    assert!(note(
+        &[baseline, "Que représente cette fresque ?", proposal],
+        decision
+    )
+    .is_none());
+    assert!(note(&[baseline, proposal, proposal], decision).is_none());
+    assert!(note(&h, "Quelle couleur pour la fresque du cloître ?").is_none());
+}
+
+#[test]
+fn a_split_reference_needs_a_distinct_cue_in_the_question() {
+    let source = "La station est équipée de sondes pour le lac et de capteurs optiques.";
+    let proposal =
+        "Si plusieurs sondes recevaient des capteurs bleus, quelle serait leur couleur ?";
+    let q = "Le projet du lac est confirmé. Quelle couleur pour les sondes ?";
+    assert!(note(&[source, proposal], q).unwrap().contains("bleus"));
+    let partial = "Le projet des sondes est confirmé. Quelle couleur pour les sondes ?";
+    assert!(note(&[source, proposal], partial).is_none());
+    assert!(note(
+        &[source, proposal],
+        "Le projet du lac est confirmé. Quel budget ?"
+    )
+    .is_none());
+}

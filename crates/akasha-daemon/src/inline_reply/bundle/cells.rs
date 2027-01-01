@@ -282,7 +282,7 @@ impl Cells {
         })
     }
 
-    pub(super) fn request(&self, csv: bool, prompt: &mut String, summaries: &[&str]) {
+    pub(super) fn request(&self, csv: bool, prompt: &mut String, summaries: &[(&str, &str)]) {
         if self.has_literals() {
             for (i, fault) in self.0.iter().enumerate() {
                 let kind = if literal(fault) {
@@ -305,8 +305,8 @@ impl Cells {
         }
         if !summaries.is_empty() {
             write!(prompt, "\nNombre de corrections de cellules en tête de liste = {}. Pour une opération, fournis une chaîne sur les références fN, sans résultat ni égalité.", self.count()).unwrap();
-            for (offset, tag) in summaries.iter().enumerate() {
-                write!(prompt, "\n{}. Nouvelle synthèse du bloc {tag}, en une chaîne. Repars de la table corrigée. Utilise au moins une formule sur ses cellules CSV (ligne 1 = en-tête), par exemple @{{B2+B3}}. Dans cette liste, une citation brute indépendante s’écrit @{{fN}}. Aucun nombre en clair.", self.count() + offset + 1).unwrap();
+            for (offset, (tag, spec)) in summaries.iter().enumerate() {
+                write!(prompt, "\n{}. Nouvelle synthèse du bloc {tag}, en une chaîne. Consigne de fond : {}. Rédige une phrase autonome avec les libellés demandés sauf si un nombre seul est requis. Insère au moins une formule sur le CSV corrigé. Pour toute une colonne numérique, écris @{{fonction(lettre)}} en remplaçant fonction par sum, min, max, range, avg, median ou count et lettre par la majuscule de la colonne. Pour une sélection, écris @{{expression}} sur les cellules visées (lettre puis numéro, ligne 1 = en-tête). Citation brute indépendante : @{{fN}}. Aucun nombre en clair.", self.count() + offset + 1, serde_json::json!(spec)).unwrap();
             }
             // Show the exact number and order of primitive slots. Never
             // supply a plausible answer, table coordinate or source value.

@@ -318,9 +318,9 @@ impl<'a> Bundle<'a> {
                 probe.prompt.push_str("\nDans le premier bloc, remplace chaque entier calculé par @{expression} sans guillemets. Le moteur calcule ces entiers avant livraison. Opérations exactes sans espaces avec + - * / % et parenthèses.");
                 if tags[0].eq_ignore_ascii_case("csv") {
                     if self.offers_plot() {
-                        probe.prompt.push_str(" Pour les synthèses, réutilise les cellules du CSV (ligne 1 = en-tête), par exemple @{B2+B3}. Pour le graphique donne une seule ligne de paramètres constants et les lettres des colonnes. Le moteur génère toutes les légendes et dimensions.");
+                        probe.prompt.push_str(" Pour les synthèses, utilise @{expression} sur les cellules du CSV (lettre puis numéro, ligne 1 = en-tête). Pour le graphique donne une seule ligne de paramètres constants et les lettres des colonnes. Le moteur génère toutes les légendes et dimensions.");
                     } else {
-                        probe.prompt.push_str(" Dans tous les autres blocs, désigne les valeurs du CSV par leurs coordonnées de tableur (ligne 1 = en-tête), par exemple @{B2}, @{B2+B3} ou @{B2*5}. Ne refais pas ces calculs.");
+                        probe.prompt.push_str(" Dans tous les autres blocs, utilise @{expression} sur les coordonnées de tableur du CSV (lettre puis numéro, ligne 1 = en-tête). Ne refais pas ces calculs.");
                     }
                 } else {
                     probe.prompt.push_str(" Dans les autres blocs, réutilise les entiers de l’objet JSON par leur clé exacte, par exemple @{clé} ou @{clé*5}.");
@@ -1490,6 +1490,96 @@ mod tests {
             let (_, retained) = job.writer(&req, &alternative, &p);
             assert!(job.reviewed(patch, retained).is_none());
         }
+    }
+
+    #[test]
+    fn summary_repair_binds_the_requested_column_and_keeps_prose() {
+        let q = JOB
+            .replace("toml", "csv")
+            .replace("45 cm", "64 cm, puis 17 cm et 8 cm")
+            .replace("Résumé.", "Commente les mesures en 18 mots maximum.")
+            + "\n3. Bloc svg — Graphique du CSV.";
+        let p = Privacy::from_sources(["Code privé RUNE82 à ne reproduire nulle part."]);
+        let draft = concat!(
+            "```csv\nnom;mesure\nAube;46\nDune;17\nVent;8\n```\n",
+            "```md\nEnsemble 71.\n```\n",
+            "```plot\n432 188 hbar A B scale=5 start=8 step=51 size=24\n```"
+        );
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let (retry, data) = job.writer(&req, draft, &p);
+        assert!(retry.prompt.contains("@{fonction(lettre)}"));
+        assert!(!retry.prompt.contains("B2+B3") && !retry.prompt.contains("Ensemble 71."));
+        let attempt = |s: &str| job.reviewed(&job.decode(s.to_owned()), data.clone());
+        let result =
+            attempt(r#"["f1-f2","Aube, Dune et Vent mesurent ensemble @{sum(B)} cm."]"#).unwrap();
+        assert!(result.contains("Aube;47\nDune;17\nVent;8"));
+        assert!(result.contains("Aube, Dune et Vent mesurent ensemble 72 cm."));
+        assert!(finish(&q, &result).unwrap().contains(">Aube 47</text>"));
+        for bad in [
+            r#"["f1-f2","@{sum(B)}."]"#,
+            r#"["f1-f2","@{B2+B3}"]"#,
+            r#"["f1-f2","Valeur @{sum(A)}."]"#,
+            r#"["f1-f2","R\u0055NE82 @{sum(B)}."]"#,
+        ] {
+            assert!(attempt(bad).is_none(), "{bad}");
+        }
+        // A linked template without prose also needs a fresh summary.
+        let terse = draft.replace("Ensemble 71.", "@{B2+B3}");
+        let (_, retry_data) = job.writer(&req, &terse, &p);
+        assert!(job.reviewed(r#"["f1-f2"]"#, retry_data.clone()).is_none());
+        assert!(job
+            .reviewed(r#"["f1-f2","Moyenne @{avg(B)} cm."]"#, retry_data)
+            .unwrap()
+            .contains("Moyenne 24 cm."));
+        // An explicitly scalar slot is not a request for a sentence.
+        let q = q.replace(
+            "Commente les mesures en 18 mots maximum.",
+            "Un seul entier.",
+        );
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let (_, data) = job.writer(&req, draft, &p);
+        assert!(job
+            .reviewed(r#"["f1-f2","@{sum(B)}"]"#, data)
+            .unwrap()
+            .contains("```md\n72\n```"));
+    }
+
+    #[test]
+    fn column_expressions_do_not_expand_subsets_or_ignore_bad_rows() {
+        let sheet = Sheet::read("csv", "n;v;z\nq;7;9\nk;7;1\nr;5;4\ns;6;3").unwrap();
+        assert_eq!(
+            sheet.project("md", "@{sum(B)} — @{sum(C)}").unwrap(),
+            "25 — 17"
+        );
+        assert_eq!(sheet.project("md", "@{B2+B3}").unwrap(), "14");
+        assert_eq!(sheet.project("txt", "@{max(C)}").unwrap(), "9");
+        for expr in [
+            "avg(B)",
+            "sum(A)",
+            "sum(D)",
+            "sum(B1)",
+            "sum(B2:B9)",
+            "sum(B|C)",
+            "bad(B)",
+            "sum()",
+        ] {
+            assert!(
+                sheet.project("md", &format!("@{{{expr}}}")).is_none(),
+                "{expr}"
+            );
+        }
+        for cell in ["", "004", "12%", "3.4", "9223372036854775807"] {
+            let sheet = Sheet::read("csv", &format!("n;v\nq;7\nr;{cell}\ns;6")).unwrap();
+            assert!(sheet.project("md", "@{sum(B)}").is_none());
+        }
+        let table = |n| Sheet::read("csv", &format!("n;v\n{}", "x;1\n".repeat(n))).unwrap();
+        assert_eq!(table(64).project("md", "@{sum(B)}").unwrap(), "64");
+        assert!(table(65).project("md", "@{sum(B)}").is_none());
+        assert!(table(0).project("md", "@{sum(B)}").is_none());
     }
 
     #[test]

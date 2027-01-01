@@ -37,11 +37,40 @@ fn conditional_start(question: &str) -> Option<usize> {
                 .and_then(|caps| caps.name("conditional"))
                 .is_some_and(|m| m.start() == 0)
         });
-        if subject && found.replace(start).is_some() {
+        // An initial condition with an explicit question after the comma
+        // does not need the restricted subject grammar used for actions.
+        let separate = start == 0
+            && question
+                .rsplit_once(',')
+                .is_some_and(|(_, tail)| ASK.is_match(tail.trim_start()));
+        if (subject || separate) && found.replace(start).is_some() {
             return None;
         }
     }
     found
+}
+
+// A choice of output labels can contain a negative word. Do not treat
+// a standalone formatting request as a rejection of a proposition.
+// Keep all other clauses and always run privacy checks on the raw turn.
+fn without_format(turn: &str) -> &str {
+    let Some((before, after)) = turn.split_once('?') else {
+        return turn;
+    };
+    let suffix = after.trim();
+    if ASK.is_match(suffix)
+        && FORMAT.is_match(suffix)
+        && sentences(suffix).len() == 1
+        && !change_marker(suffix)
+        && !TENTATIVE.is_match(suffix)
+        && !OPERATE.is_match(suffix)
+        && !QUOTED.is_match(suffix)
+        && declaration(suffix).is_empty()
+    {
+        &turn[..before.len() + 1]
+    } else {
+        turn
+    }
 }
 
 fn candidate(turn: &str) -> Option<Candidate<'_>> {
@@ -57,7 +86,7 @@ fn candidate(turn: &str) -> Option<Candidate<'_>> {
     if question.len() > 512
         || QUOTED.is_match(question)
         || FORMAT.is_match(question)
-        || ABSTAIN.is_match(&turn.replace('?', " "))
+        || ABSTAIN.is_match(&without_format(turn).replace('?', " "))
     {
         return None;
     }
@@ -271,58 +300,92 @@ fn shared_subjects(condition: &str, fact: &str, current: &str) -> Option<String>
     (keys.len() >= 2).then(|| keys.join(" "))
 }
 
-// A question with no assertion has no row in the factual timeline.
-// It can contribute only a conditional note, and only if the question
-// itself is the sole gap. Do not recover a dropped statement or guess
-// which earlier subject an indirect or ambiguous reference denotes.
+// For a standalone proposal, the premise, a visible prior assertion and
+// the current request must identify the same subject. Word order and
+// contiguity can change. One cue must occur in the new assertion itself,
+// so asking about a proposal can never count as adopting it.
+fn reference_words(s: &str) -> BTreeSet<String> {
+    let mut keys = terms(&super::LINK.replace_all(s, " ").to_uppercase());
+    keys.retain(|w| w.chars().count() >= 3 && w.chars().all(char::is_alphabetic));
+    keys
+}
+
 fn separate_condition<'a>(
     h: &[&'a str],
     q: &str,
     current: &str,
     visible: &BTreeMap<usize, String>,
 ) -> Option<(usize, usize, String, &'a str)> {
-    if visible.is_empty() || visible.len() + 1 != h.len() || current.is_empty() {
+    if visible.is_empty() || visible.len() >= h.len() || current.is_empty() || !stable(current) {
         return None;
     }
-    let source = (0..h.len()).find(|i| !visible.contains_key(&(i + 1)))?;
-    let turn = h[source];
-    if source == 0
-        || !declaration(turn).is_empty()
-        || sentences(turn)
-            .iter()
-            .any(|(s, _)| !s.ends_with('?') && (!FORMAT.is_match(s) || !declaration(s).is_empty()))
-    {
-        return None;
+    // A second proposal is ambiguous. A pure intervening question is
+    // harmless unless it mentions the same subject. Never bridge a
+    // missing declaration or an edited/partially masked row.
+    let mut proposal = None;
+    for (i, &turn) in h.iter().enumerate() {
+        let fact = declaration(turn);
+        if let Some(selected) = visible.get(&(i + 1)) {
+            if selected != &fact {
+                return None;
+            }
+        } else {
+            if !fact.is_empty() {
+                return None;
+            }
+            let request = without_format(turn);
+            if let Some(item) = candidate(turn) {
+                if i == 0
+                    || proposal.is_some()
+                    || sentences(request)
+                        .iter()
+                        .any(|(s, _)| !s.ends_with('?') && !ASK.is_match(s))
+                {
+                    return None;
+                }
+                proposal = Some((i, item));
+            } else if !request.trim_end().ends_with('?')
+                || sentences(request).len() != 1
+                || request.char_indices().any(|(i, _)| {
+                    (i == 0 || request[..i].ends_with(char::is_whitespace))
+                        && INTRO.is_match(&request[i..])
+                })
+            {
+                return None;
+            }
+        }
     }
-    let item = candidate(turn)?;
-    let anchor = shared_phrase(item.condition, std::iter::once(current))?;
-    let keys = terms(&super::LINK.replace_all(&anchor, ""));
-    if keys
-        .iter()
-        .filter(|w| w.chars().all(char::is_alphabetic))
-        .count()
-        < 2
-        || occurrences(&turn.to_lowercase(), &anchor) != 1
-        || occurrences(&q.to_lowercase(), &anchor) != 1
-    {
-        return None;
-    }
-
-    // Only the condition itself may introduce a hypothetical. Recheck
-    // raw text, including the parts the declaration filter would remove.
+    let (source, item) = proposal?;
+    let details = reference_words(item.condition);
+    let named = reference_words(current);
+    let requested = reference_words(without_format(q));
+    let question = sentences(q)
+        .into_iter()
+        .find(|(s, _)| s.ends_with('?'))
+        .map(|(s, _)| reference_words(s))
+        .unwrap_or_default();
     let mut support = None;
-    for (i, &text) in h.iter().chain(std::iter::once(&q)).enumerate() {
+    for (i, &raw) in h.iter().chain(std::iter::once(&q)).enumerate() {
+        let text = without_format(raw);
         let plain = if i == source {
             text.replacen(item.condition, item.condition.split_once(' ')?.1, 1)
         } else {
             text.to_owned()
         };
-        if !stable(&plain.replace('?', " "))
-            || tokens(text).len() > 100
-            || !text.char_indices().all(|(pos, c)| match c {
+        // Questions can refer to the current version. Only assertions
+        // alter the state. Negation and quotation still veto the raw data.
+        if ABSTAIN.is_match(&plain.replace('?', " "))
+            || TENTATIVE.is_match(&plain)
+            || QUOTED.is_match(raw)
+            // A lower-case value following a field label may otherwise
+            // fail the privacy parser's conservative name detection.
+            || Privacy::from_sources([raw.to_uppercase().as_str()]).active()
+            || (i != h.len() && change_marker(&plain))
+            || tokens(raw).len() > 100
+            || !raw.char_indices().all(|(pos, c)| match c {
                 '\'' | '’' => {
-                    text[..pos].ends_with(char::is_alphabetic)
-                        && text[pos + c.len_utf8()..].starts_with(char::is_alphabetic)
+                    raw[..pos].ends_with(char::is_alphabetic)
+                        && raw[pos + c.len_utf8()..].starts_with(char::is_alphabetic)
                 }
                 _ => c.is_alphanumeric() || c.is_whitespace() || ".?!,:-".contains(c),
             })
@@ -332,23 +395,48 @@ fn separate_condition<'a>(
         if i == source || i == h.len() {
             continue;
         }
-        let fact = visible.get(&(i + 1))?;
-        if declaration(text) != *fact {
-            return None;
-        }
-        if keys.is_disjoint(&terms(text)) {
+        let words = reference_words(text);
+        if words.intersection(&details).all(|w| !requested.contains(w)) {
             continue;
         }
-        if i >= source
-            || support.replace(i).is_some()
-            || occurrences(&text.to_lowercase(), &anchor) != 1
-            || occurrences(&fact.to_lowercase(), &anchor) != 1
+        let fact = visible.get(&(i + 1))?;
+        let known = reference_words(fact);
+        if i >= source || support.is_some() || named.is_disjoint(&known) {
+            return None;
+        }
+        // Short words may supplement an established match, never create
+        // one. Require two independently indexed terms in the proposal
+        // and the baseline. A partial restatement also needs a second
+        // reference in the actual question, absent from the statement.
+        let baseline = terms(fact);
+        let proposed = terms(item.condition);
+        let shared: Vec<_> = baseline
+            .intersection(&proposed)
+            .filter(|w| w.chars().all(char::is_alphabetic))
+            .collect();
+        if shared.len() < 2
+            || (shared.iter().filter(|w| named.contains(**w)).count() < 2
+                && !shared
+                    .iter()
+                    .any(|w| question.contains(*w) && !named.contains(*w)))
         {
             return None;
         }
+        let relevant: BTreeSet<_> = known
+            .intersection(&requested)
+            .filter(|w| details.contains(*w) || named.contains(*w))
+            .cloned()
+            .collect();
+        if relevant.len() < 2 || relevant.is_disjoint(&details) {
+            return None;
+        }
+        // Preserve the original phrase if it is still literally shared.
+        let anchor = shared_phrase(item.condition, std::iter::once(current))
+            .filter(|a| occurrences(&fact.to_lowercase(), a) == 1)
+            .unwrap_or_else(|| relevant.into_iter().collect::<Vec<_>>().join(" "));
+        support = Some(anchor);
     }
-    support?;
-    Some((source, h.len(), anchor, item.condition))
+    Some((source, h.len(), support?, item.condition))
 }
 
 pub(super) fn hint(h: &[&str], q: &str, selected: &str) -> Option<String> {

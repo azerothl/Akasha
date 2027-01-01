@@ -13,6 +13,19 @@ pub(super) struct Sheet {
     captions: BTreeMap<String, String>,
 }
 
+// A whole column must be requested explicitly. Never infer a range
+// from a partial list of cells, the header, or the surrounding prose.
+pub(super) fn column_expression(expr: &str) -> Option<(&str, &str)> {
+    let (function, column) = expr.trim().strip_suffix(')')?.split_once('(')?;
+    let function = function.trim();
+    let column = column.trim();
+    (!function.is_empty()
+        && function.bytes().all(|c| c.is_ascii_alphabetic())
+        && column.len() == 1
+        && column.as_bytes()[0].is_ascii_uppercase())
+    .then_some((function, column))
+}
+
 impl Sheet {
     // The usual spreadsheet coordinates include the header row. The same
     // unambiguous CSV dialect is used by the independent consistency check.
@@ -211,6 +224,18 @@ impl Sheet {
                     return None;
                 }
                 out.push_str(label);
+            } else if let Some((function, column)) =
+                column_expression(expr).filter(|_| consistency::prose(tag) && !self.rows.is_empty())
+            {
+                // Use every row of the validated CSV, including repeated
+                // values. A blank, a code or an absent column fails closed.
+                if self.rows.len() > 64 {
+                    return None;
+                }
+                let values = (2..=self.rows.len() + 1)
+                    .map(|row| self.cells.get(&format!("{column}{row}")).copied())
+                    .collect::<Option<Vec<_>>>()?;
+                write!(out, "{}", formula::reduction(function, values)?).ok()?;
             } else {
                 write!(out, "{}", formula::bound_integer(expr, &fields)?).ok()?;
             }

@@ -117,7 +117,7 @@ impl<'a, 's> Formula<'a, 's> {
 // The model can also select an operation over the complete set of
 // retained, compatible scalar operands. Keep one arithmetic implementation
 // for both forms, including overflow and exactness of integer division.
-fn reduction(token: &str, mut values: Vec<i64>) -> Option<i64> {
+pub(super) fn reduction(token: &str, mut values: Vec<i64>) -> Option<i64> {
     let n = values.len();
     if !(1..=64).contains(&n) {
         return None;
