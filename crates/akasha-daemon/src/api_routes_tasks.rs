@@ -308,6 +308,9 @@ async fn active_human_waits(store_path: &Path, pending: Option<&HumanInputStore>
     let mut tasks = std::collections::HashMap::<Uuid, Vec<_>>::new();
     let Some(pending) = pending else { return tasks };
     let pending = pending.read().await;
+    if pending.is_empty() {
+        return tasks;
+    }
     let Ok(store) = TaskStore::open(store_path) else { return tasks };
     for (&id, request) in pending.iter() {
         if request.response_tx.is_closed() || request.round_limit_expires_at.is_some_and(|end| end <= chrono::Utc::now()) {
@@ -1129,6 +1132,10 @@ pub(crate) async fn resume_task(store_path: &Path, id: Uuid, main_agent: &crate:
         }
         Err(e) => {
             let detail = e.to_string();
+            if let Some(message) = detail.strip_prefix("private_context_required: ") {
+                let body = serde_json::json!({ "error": "private_context_required", "detail": message });
+                return json_response("409 Conflict", &body.to_string());
+            }
             if let Some(message) = detail.strip_prefix("orchestration_checkpoint_required: ") {
                 let body = serde_json::json!({ "error": "orchestration_checkpoint_required", "detail": message });
                 return json_response("409 Conflict", &body.to_string());
@@ -1308,7 +1315,8 @@ pub(crate) async fn get_task_status(
     } else if mem_last_pct > db_last_pct || mem_entries.len() > progress_list.len() {
         progress_list = mem_entries;
     }
-    // For a root task with children, aggregate child progress so the UI shows intermediate percentages.
+    // Use the same child snapshot for the aggregate and the individual rows.
+    let mut child_entries = Vec::new();
     if let Ok(children) = store.get_children(id) {
         if !children.is_empty() {
             // Take a snapshot of in-memory progress for all children and drop the lock
@@ -1321,17 +1329,21 @@ pub(crate) async fn get_task_status(
             };
             let mut sum: u32 = 0;
             for child in &children {
-                let child_pct = store
-                    .get_progress(child.id)
-                    .ok()
-                    .and_then(|v| v.last().map(|(pct, _)| *pct as u32))
-                    .or_else(|| {
-                        mem_snapshot
-                            .get(&child.id)
-                            .and_then(|q| q.back().map(|e| e.progress_pct as u32))
+                // The aggregate prefers persisted percentages, while detail rows
+                // prefer live messages that may still be queued for persistence.
+                let disk = store.get_progress(child.id).ok().and_then(|mut rows| rows.pop());
+                let live = mem_snapshot.get(&child.id).and_then(|q| q.back());
+                sum += disk.as_ref().map(|(pct, _)| *pct)
+                    .or_else(|| live.map(|row| row.progress_pct))
+                    .unwrap_or(0) as u32;
+                if let Some(mut row) = live.cloned().or_else(|| {
+                    disk.map(|(progress_pct, message)| ProgressEntry {
+                        progress_pct, message, task_id: None,
                     })
-                    .unwrap_or(0);
-                sum += child_pct;
+                }) {
+                    row.task_id.get_or_insert_with(|| child.id.to_string());
+                    child_entries.push(row);
+                }
             }
             let aggregated_pct = (sum / children.len() as u32).min(100) as u8;
             let root_last_pct = progress_list.last().map(|e| e.progress_pct).unwrap_or(0);
@@ -1406,39 +1418,15 @@ pub(crate) async fn get_task_status(
         last_for_suggest.as_ref(),
         acceptance_review.as_ref(),
     );
-    // Dernière ligne de progression par sous-tâche pour le détail Studio (dédoublonnage côté client par task_id).
-    if let Ok(children) = store.get_children(id) {
-        if !children.is_empty() {
-            let mem_snapshot: std::collections::HashMap<Uuid, VecDeque<ProgressEntry>> = {
-                let g = progress.read().await;
-                g.iter().map(|(k, v)| (*k, v.clone())).collect()
-            };
-            for c in &children {
-                let from_mem = mem_snapshot.get(&c.id).and_then(|q| q.back().cloned());
-                let from_disk = store.get_progress(c.id).ok().and_then(|v| {
-                    v.last().map(|(pct, msg)| ProgressEntry {
-                        progress_pct: *pct,
-                        message: msg.clone(),
-                        task_id: Some(c.id.to_string()),
-                    })
-                });
-                if let Some(mut e) = from_mem.or(from_disk) {
-                    if e.task_id.is_none() {
-                        e.task_id = Some(c.id.to_string());
-                    }
-                    // Keep the parent's response last: chat consumes the final
-                    // entry, while task details still retain child progress.
-                    let at = progress_list.len().saturating_sub(1);
-                    progress_list.insert(at, e);
-                }
-            }
-        }
-    }
+    // Keep the parent's message last for chat, with the children in display order.
+    let at = progress_list.len().saturating_sub(1);
+    progress_list.splice(at..at, child_entries);
+    let outcome = store.get_outcome(id).ok().flatten();
     // Terminal response and task status are persisted atomically. The event bus
     // may still be draining earlier streamed text when polling first sees the
     // terminal status; that text must not replace the final answer or error.
     if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled | TaskStatus::Interrupted) {
-        if let Some(outcome) = store.get_outcome(id).ok().flatten() {
+        if let Some(outcome) = outcome.as_ref() {
             let response = outcome["response"].as_str().or_else(|| {
                 if task.status != TaskStatus::Completed { outcome["reason"].as_str() } else { None }
             });
@@ -1465,7 +1453,7 @@ pub(crate) async fn get_task_status(
         "todos": todos_json,
         "suggested_actions": suggested
     });
-    if let Ok(Some(outcome)) = store.get_outcome(id) {
+    if let Some(outcome) = outcome {
         body["outcome"] = outcome;
     }
     if let Some(u) = todos_updated_at {
@@ -1745,6 +1733,13 @@ pub(crate) async fn put_schedule(store_path: &Path, id: Uuid, body: Option<Vec<u
         s.interval_seconds = Some(v);
     }
     if let Some(v) = json.get("channel_context") {
+        // A local research job must not be re-routed into generic agent
+        // execution, even if the caller clears its channel context.
+        if crate::scheduler::execution_context(&s).1.starts_with(crate::temporal_chat::LOCAL_WATCH)
+            && v.as_str() != s.channel_context.as_deref()
+        {
+            return json_response("409 Conflict", r#"{"error":"local_watch_channel_immutable"}"#);
+        }
         if v.is_null() {
             s.channel_context = None;
         } else if let Some(s_val) = v.as_str() {
@@ -1829,6 +1824,9 @@ pub(crate) async fn schedule_run_now(
         );
     }
     let (msg, session_id) = crate::scheduler::execution_context(&s);
+    if session_id.starts_with(crate::temporal_chat::LOCAL_WATCH) {
+        return json_response("409 Conflict", r#"{"error":"local_watch_scheduler_only"}"#);
+    }
     let correlation = Uuid::new_v4();
     match main_agent
         .handle_message(
@@ -2180,6 +2178,8 @@ if method == "POST" && path == "/api/message" {
         .and_then(|v| v.get("display_message").and_then(|v| v.as_str()))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&message).to_string();
+    // Only user instructions can introduce omissions, never attached documents.
+    let omissions = crate::inline_reply::privacy::Privacy::from_sources([message.as_str(), display_request.as_str()]);
     let incognito = body_json
         .as_ref()
         .map(|v| {
@@ -2243,7 +2243,7 @@ if method == "POST" && path == "/api/message" {
     // must not be interpreted as one, nor may private messages save a profile.
     let mut message = message;
     let queued_delivery=body_json.as_ref().and_then(|v|v.get("queue_mode").or_else(||v.get("message_delivery_mode"))).and_then(|v|v.as_str()).and_then(crate::steering_queue::QueueMode::parse).is_some();
-    if !cfg!(feature = "consumer-beta") && !incognito && !queued_delivery {
+    if !cfg!(feature = "consumer-beta") && !incognito && !queued_delivery && !omissions.active() {
         let mut user_profile = UserProfile::load(data_dir);
         if !user_profile.has_how_to_call() && !message.trim().is_empty() {
             let extracted = extract_how_to_call_from_message(message.trim());
@@ -2523,7 +2523,11 @@ if method == "POST" && path == "/api/message" {
             &message,
         )
     }) {
-        match crate::api_studio::studio_create_evolution_ticket_from_chat(root, &message) {
+        let mut ticket_message = omissions.redact(&message);
+        if let (Some(sq), Some(id)) = (steering_queue.as_ref(), queued_target_task_id) {
+            ticket_message = sq.mask_preview(id, ticket_message).await;
+        }
+        match crate::api_studio::studio_create_evolution_ticket_from_chat(root, &ticket_message) {
             Ok(id) => {
                 tracing::info!(
                     ticket_id = %id,
@@ -2683,7 +2687,13 @@ if method == "POST" && path == "/api/message" {
                 } else {
                     message.clone()
                 };
-                let queued = sq.enqueue(tid, qmode, queued_message).await;
+                let queued = match sq.enqueue_active(tid, &session_id, qmode, queued_message, omissions, store_path).await {
+                    Ok(item) => item,
+                    Err(error) if error.to_string() == "queue_target_not_running" => {
+                        return Some(json_response("409 Conflict", r#"{"error":"queue_target_not_running"}"#));
+                    }
+                    Err(_) => return Some(json_response("500 Internal Server Error", r#"{"error":"private_context_unavailable"}"#)),
+                };
                 let event_type = match qmode {
                     crate::steering_queue::QueueMode::Steering => "user_steering_queued",
                     crate::steering_queue::QueueMode::FollowUp => "user_follow_up_queued",
@@ -2717,7 +2727,7 @@ if method == "POST" && path == "/api/message" {
     }
 
     // Build acknowledgment message before moving `message` into the envelope.
-    let ack_message = build_ack_message(&message);
+    let ack_message = build_ack_message(&omissions.redact(&message));
     // Capture the raw user message for code-RAG retrieval before any prefixes are injected.
     let raw_user_message = message.clone();
     let mut message_for_llm = if studio_disk_root.is_some() {
@@ -3198,6 +3208,10 @@ if path.starts_with("/api/tasks/") {
                 return Some(json_response("404 Not Found", &serde_json::json!({ "error": "no_pending_human_input", "task_id": id.to_string() }).to_string()));
             }
             if method == "GET" {
+                // Wait before opening SQLite, never while holding a progress or input lock.
+                if parts.len() == 1 {
+                    task_usage_store.direct_replies.wait(id).await;
+                }
                 return Some(get_task_status(store_path, progress, task_usage_store, id, human_input_store.as_ref()).await);
             }
         }
@@ -3443,6 +3457,48 @@ mod tests {
         }
         let child = "[Task]\nObjective: [Orchestrated — disk deliverables REQUIRED]\nInternal tools requirement.\n\nCréer le rapport\nContext: private shared plan\nSuccess criteria: secret".to_string();
         assert_eq!(task_label(Some(&child), &id), "Créer le rapport");
+    }
+
+    #[tokio::test]
+    async fn empty_human_waits_do_not_open_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let pending = crate::api::new_human_input_store();
+        assert!(active_human_waits(&db, Some(&pending)).await.is_empty());
+        assert!(!db.exists());
+    }
+
+    #[tokio::test]
+    async fn task_poll_preserves_live_child_detail_and_terminal_parent_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let store = TaskStore::open(&db).unwrap();
+        let (root, child) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = Utc::now();
+        for id in [root, child] {
+            store.insert(&Task {
+                id, parent_task_id: (id == child).then_some(root), status: TaskStatus::Running,
+                assigned_agent: "conversation".into(), created_at: now, updated_at: now,
+                initial_message: None, studio_project_id: None,
+            }).unwrap();
+        }
+        store.insert_progress(root, 10, "Parent").unwrap();
+        store.insert_progress(child, 40, "Saved").unwrap();
+        let progress = crate::api::new_progress_cache();
+        progress.write().await.entry(child).or_default().push_back(ProgressEntry {
+            progress_pct: 75, message: "Live".into(), task_id: None,
+        });
+        store.finalize_outcome(root, TaskStatus::Completed, serde_json::json!({"response":"Final"})).unwrap();
+        let usage = crate::api::TaskUsageStore::new();
+        let response = get_task_status(&db, &progress, &usage, root, None).await;
+        let body: serde_json::Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let rows = body["progress"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["task_id"], child.to_string());
+        assert_eq!(rows[0]["message"], "Live");
+        assert_eq!(rows[1]["progress_pct"], 40);
+        assert_eq!(rows[2]["message"], "Final");
+        assert_eq!(rows[2]["message"], body["outcome"]["response"]);
     }
 
     #[test]

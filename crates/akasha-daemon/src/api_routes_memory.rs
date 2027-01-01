@@ -391,11 +391,7 @@ if method == "GET" && path.starts_with("/api/memory/short-term") {
     } else {
         vec![]
     };
-    let list: Vec<serde_json::Value> = turns
-        .iter()
-        .filter(|t| t.role != "format")
-        .map(|t| serde_json::json!({ "role": t.role, "content": t.content }))
-        .collect();
+    let list: Vec<_> = turns.iter().filter(|t| t.role != "format").collect();
     let body_json = serde_json::json!({ "session_id": session_id, "turns": list });
     return Some(json_response("200 OK", &body_json.to_string()));
 }

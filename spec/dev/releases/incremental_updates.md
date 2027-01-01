@@ -1,120 +1,146 @@
-# Mises à jour incrémentales des distributions natives
+# Mises à jour de l’application et du moteur
 
-**Statut :** V1 implémentée dans le code ; validation locale des composants,
-de la confirmation, des hashes et du rollback sous Windows PowerShell 5.1.
-La validation d’une mise à niveau entre deux releases publiées reste à effectuer.
+Le ticket [#369](https://github.com/azerothl/Akasha/issues/369) étend le programme
+de mise à jour Windows aux distributions complètes CPU et CUDA. Les installations
+issues du MSI ou de NSIS seul restent indépendantes du moteur. Pour les migrer,
+installer une première fois l’archive complète compatible et utiliser le raccourci
+**Akasha Desktop**. Les modifications de cette branche ne changent aucune version
+publique.
 
-## Problème
+## Réglages et consentement
 
-Les anciennes versions de `akasha update install` ouvraient seulement la page de
-téléchargement. L’utilisateur devait récupérer l’archive complète, y compris les
-bibliothèques CUDA inchangées. La V1 met à jour le moteur CLI/daemon/TUI sur place.
+Les préférences se trouvent dans **Paramètres → Système → Général → Mises à jour**.
+Le fichier `.akasha-update/preferences.json` de l’installation est partagé par
+l’application, le daemon et la CLI. Les valeurs par défaut sont les suivantes.
 
-## Objectif V1
+```json
+{"auto_check": true, "auto_download": true, "auto_install": false, "channel": "stable"}
+```
 
-Mettre à jour sur place les distributions Windows x86_64 CPU et CUDA, sans
-télécharger l’archive ZIP complète à chaque version. Le daemon vérifie les
-versions au plus une fois par jour lorsqu’il est en ligne, puis télécharge et
-vérifie en arrière-plan les seuls fichiers différents. L’utilisateur confirme
-l’application et le redémarrage du daemon.
+- Le daemon vérifie le canal au démarrage puis toutes les 24 heures. Le travail
+  est asynchrone. `AKASHA_AUTO_UPDATE=0` désactive les opérations automatiques.
+  Si le daemon tournait déjà, l’interface actualise les résultats de plus
+  d’une minute au lancement avant toute installation automatique.
+  **Vérifier maintenant** vérifie le manifeste sans préparer les fichiers.
+- La bannière montre les versions, les notes, la progression par composant et
+  les erreurs. **Plus tard** masque une version et un canal pendant la session.
+  L’installation manuelle demande confirmation. Si la version change pendant
+  le téléchargement, une nouvelle confirmation est nécessaire.
+- L’installation automatique exige l’activation explicite des trois options.
+  Elle est réservée au premier démarrage de l’interface dans la session,
+  pendant les 60 premières secondes, sans interaction, après une temporisation
+  de 1,5 seconde. Tout travail engagé reporte la mise à jour. Changer de canal
+  désactive l’installation automatique.
+- `akasha update check` partage le canal et respecte le choix du téléchargement.
+  `akasha update install` demande confirmation, sauf avec `--yes`. Fermer
+  l’interface avant d’utiliser cette commande. La CLI ne ferme aucune fenêtre.
 
-L’application desktop Tauri conserve son propre cycle de mise à jour. Linux et
-macOS pourront reprendre le même contrat après validation du parcours Windows.
+## Publication et origine des fichiers
 
-## Contrat de publication
+Le workflow Release construit les archives complètes avec `akasha-ui.exe` à
+côté de `akasha.exe`, `akasha-daemon.exe` et `akasha-tui.exe`. Le MSI et
+l’installeur NSIS restent distribués pour les installations séparées.
+`scripts/ci/package_updates.py` compare le moteur des archives simple et
+complète, puis génère deux manifestes au format V1 pour chaque cible
+`windows-x86_64` et `windows-x86_64-cuda`.
 
-Pour chaque variante Windows, `scripts/ci/package_updates.py` publie un manifeste
-et des ZIP par composant : CLI, daemon, TUI, chaque DLL CUDA et les ressources.
-Le manifeste décrit au minimum :
+| Manifeste | Contenu |
+|---|---|
+| `akasha-update-<cible>.json` | Moteur, CLI, TUI, ressources et éventuelles DLL CUDA. Compatible avec les anciens helpers. |
+| `akasha-update-desktop-<cible>.json` | Mêmes composants et exécutable Tauri. Requis si l’interface est installée à côté du moteur. |
 
-- la version, la plateforme et la variante CPU ou CUDA ;
-- le chemin relatif à la racine d’installation ;
-- l’URL de l’asset, sa taille et son SHA-256.
+Le tag technique `updates-vX.Y.Z` du dépôt public `azerothl/Akasha_app` porte
+les composants. Le workflow met ensuite à jour le pointeur `updates-stable`
+ou `updates-preview`. Les préversions n’actualisent pas le site stable.
+Les tags de bêta grand public restent exclus du déclenchement automatique
+de Release. La publication nécessite `AKASHA_UPDATE_PUBLISH_TOKEN` ou un
+jeton de dispatch avec le droit d’écriture correspondant.
 
-Les assets couvrent les exécutables, les DLL nécessaires à la variante et les
-ressources livrées avec le paquet. `akasha-install.json` fixe la variante et le
-flux public GitHub Releases du dépôt `Akasha_app`, indépendamment du dépôt source
-qui peut être privé. Un serveur personnalisé via `--api-url` doit exposer une
-table `update_manifests` dans `api/latest.json`. Les archives ZIP restent disponibles
-pour les nouvelles installations. Les ressources constituent un seul composant ;
-elles peuvent être retéléchargées ensemble lorsqu’un fichier de ce groupe change.
+Le helper limite le flux par défaut aux téléchargements HTTPS du dépôt public
+et à ses redirections GitHub. Les SHA-256 du manifeste couvrent chaque ZIP et
+chaque fichier. L’authenticité repose sur HTTPS et le dépôt de publication,
+sans signature détachée du manifeste. Tauri détermine le répertoire depuis
+son propre exécutable et vérifie que le daemon appartient à cette installation.
+Aucune commande IPC de mise à jour ne prend d’URL ni de chemin de binaire.
 
-Le job `deploy_site` publie les composants dans un tag public `updates-vX.Y.Z`
-de `Akasha_app`, puis actualise les manifestes du tag `updates-stable` avant
-d’annoncer la release au site. Ces deux releases techniques sont marquées prerelease
-et ne remplacent pas la dernière release utilisateur. Le site conserve son workflow
-de création des releases `vX.Y.Z` avec les ZIP d’installation. Configurer le secret
-`AKASHA_UPDATE_PUBLISH_TOKEN` avec `contents:write` sur ce dépôt ; le token de dispatch
-existant peut aussi servir s’il possède ce droit. Sans token, le job signale que le
-flux public n’a pas été publié et les clients gardent leur installation actuelle.
+Pour un serveur privé explicitement choisi par `--api-url` ou
+`AKASHA_APP_BASE_URL`, exposer `api/latest.json` avec `version`,
+`update_manifests[cible]` et `desktop_update_manifests[cible]`, éventuellement
+sous `channels.stable` et `channels.preview`. En test uniquement, une base
+explicite `http://127.0.0.1:PORT` enferme toutes les requêtes sur cette origine.
 
-## Parcours utilisateur
+## Installation et reprise
 
-1. Le daemon vérifie le manifeste de sa variante au plus une fois par jour et publie le
-   statut dans le CLI et le statut de mise à jour déjà utilisé par l’UI.
-2. Il identifie la variante CPU ou CUDA installée, récupère son manifeste et
-   compare les hashes locaux. Seuls les fichiers absents ou différents sont
-   téléchargés dans un répertoire temporaire.
-3. Chaque téléchargement est vérifié avec SHA-256 avant de signaler que la
-   mise à jour est prête.
-4. `akasha update install` ou l’action de l’UI demande confirmation, puis un
-   helper séparé attend la fermeture du CLI, arrête le daemon proprement,
-   remplace les fichiers concernés et redémarre le daemon.
-5. En cas d’échec de copie ou de vérification, les anciens fichiers sont
-   restaurés et le daemon peut être relancé. Une absence de réseau ne bloque
-   jamais le démarrage normal.
+1. Vérifier la cible, le canal, la version, les fichiers obligatoires, les chemins
+   et les tailles. Réutiliser les fichiers et les ZIP déjà vérifiés.
+2. Préparer `.akasha-update/plan.json`. Le helper contrôle les tâches en attente,
+   en cours ou suspendues pour une réponse, les fenêtres et les processus de
+   l’installation. Si le redémarrage est autorisé, le client quitte lui-même.
+3. Le helper détaché attend la sortie du client, reprend le verrou exclusif,
+   revalide le plan et l’activité puis sauvegarde les fichiers avant remplacement.
+   Le journal `transaction.json` référence les sauvegardes. Une copie des bases
+   et des configurations à la racine du profil reste dans le profil privé pendant
+   l’opération. Modèles, plugins et documents restent hors du périmètre remplacé.
+4. Redémarrer le moteur avec le même port et le même profil. Vérifier le PID,
+   la version et la santé via `/api/status`. Le nouveau client confirme son PID et
+   sa version dans `client-ready.json` après son premier échange réussi avec le
+   daemon. La transaction n’est validée qu’après ces vérifications.
+5. En cas d’échec, restaurer fichiers et profil. Après une interruption, présenter
+   la reprise pour confirmation. Une version en échec ne relance pas une boucle
+   d’installations automatiques. Si le répertoire est protégé en écriture, aucun
+   contournement de l’autorisation Windows n’est tenté.
 
-Le journal `.akasha-update/transaction.json` enregistre les sauvegardes avant
-chaque remplacement. Une interruption pendant l’application est présentée comme
-une mise à jour à récupérer ; la prochaine installation confirmée restaure d’abord
-la transaction interrompue. Les exécutables d’autres installations ne sont pas arrêtés.
-
-La configuration, les bases locales et les modèles téléchargés dans `data_dir`
-ne font pas partie de la mise à jour. Une DLL CUDA déjà à jour n’est pas
-téléchargée. Si un exécutable change, cet exécutable doit être téléchargé en
-entier en V1 ; le patch binaire reste une optimisation ultérieure.
-
-## Sécurité et compatibilité
-
-- N’accepter que des URLs HTTPS issues du manifeste de release attendu.
-- Vérifier le SHA-256 de chaque asset avant le remplacement.
-- Ne jamais écraser un fichier actuellement utilisé : le helper applique la
-  mise à jour après l’arrêt du processus concerné.
-- Conserver une sauvegarde jusqu’au redémarrage réussi, puis la supprimer.
-- Si le manifeste est absent, invalide ou incompatible, ne rien modifier et
-  afficher une commande de téléchargement manuel.
-- Les versions antérieures à la V1 ne possèdent pas le helper ; leur première
-  mise à niveau vers une version compatible demandera une installation normale.
-
-## Critères d’acceptation
-
-- Une mise à niveau Windows CPU et CUDA fonctionne depuis la version précédente
-  sans retélécharger le ZIP complet.
-- Le journal de téléchargement démontre que les fichiers dont le hash est déjà
-  conforme ne sont pas demandés au serveur.
-- Une modification de la CLI seule ne télécharge pas le daemon ni les DLL CUDA ;
-  une modification du daemon ne télécharge pas les DLL inchangées.
-- Une interruption réseau, un SHA-256 erroné ou un échec de remplacement laisse
-  l’installation précédente récupérable.
-- Le daemon redémarre après une mise à jour réussie ; `data_dir`, le GGUF et les
-  configurations locales restent inchangés.
-- Les archives complètes et le parcours d’installation manuelle continuent de
-  fonctionner sans le mécanisme d’update.
+Sur Linux et macOS, la découverte utilise `api/latest.json` et ouvre la page de
+la version stable d’Akasha_app pour l’installation selon le mode de distribution
+de la plateforme. L’application ne remplace pas un AppImage ou un bundle macOS
+en cours d’exécution.
 
 ## Vérification reproductible
 
-`python -m unittest discover -s scripts/ci/tests -p test_package_updates.py -v`
-vérifie les inventaires, les hashes et les archives de composants. Sous Windows,
-ce test lance `scripts/ci/test_update.ps1` avec Windows PowerShell 5.1 sur des
-fichiers temporaires : téléchargement sélectif et réutilisation du staging,
-refus de confirmation, asset corrompu, ZIP/path invalide, remplacement partiel,
-redémarrage défaillant, reprise du journal et lancement réel du helper détaché.
-Il ne lance pas les exécutables factices du fixture.
+Depuis la racine du dépôt, ces commandes couvrent les manifestes, les canaux,
+les fichiers corrompus, les refus, le journal, la restauration du profil et les
+archives des autres plateformes.
 
-`cd apps/akasha-ui && npx playwright test --config playwright.update.config.ts`
-vérifie le refus/l’acceptation de la confirmation, l’unicité de l’installation et
-le passage du téléchargement à l’état prêt avec IPC et daemon simulés.
+```powershell
+python -m unittest discover -s scripts/ci/tests -p "test_*updates.py" -v
+python scripts/ci/check_portable_updates.py --installed-version 0.13.0
+Set-Location apps/akasha-ui
+npm run test
+npx playwright test --config playwright.update.config.ts
+```
 
-Les installations Windows peuvent suspendre les téléchargements automatiques en
-définissant `AKASHA_AUTO_UPDATE=0` pour le daemon ; les commandes explicites
-`akasha update check` et `akasha update install` restent disponibles.
+Pour la recette native, compiler deux versions distinctes avec le helper et le
+client intégrés. Utiliser deux copies des sources, synchroniser chaque version
+avec `scripts/sync-release-version.py`, puis suivre les options de compilation
+de `.github/workflows/release.yml`. Placer dans `target/qualification/old`
+et `target/qualification/new` les exécutables `akasha.exe`, `akasha-tui.exe`,
+`akasha-ui.exe`, `akasha-daemon.exe` (CPU) et `daemon-cuda.exe` (daemon CUDA).
+Il faut Python 3.11 ou supérieur, psutil, Node, les dépendances npm du client,
+WebView2 et les DLL de la version de CUDA utilisée sous `CUDA_PATH`.
+
+```powershell
+$common = @('--bins','target/qualification','--versions','0.13.2','0.13.3')
+python scripts/ci/test_desktop_update.py @common --target windows-x86_64 --output target/qualification/cpu
+python scripts/ci/test_desktop_update.py @common --target windows-x86_64-cuda --output target/qualification/cuda
+python scripts/ci/test_desktop_update.py @common --target windows-x86_64 --manual --output target/qualification/manual
+python scripts/ci/test_desktop_update.py @common --target windows-x86_64 --interrupt --output target/qualification/interrupt
+python scripts/ci/test_desktop_update.py @common --target windows-x86_64 --rollback --output target/qualification/rollback
+```
+
+La recette assemble les ZIP, extrait l’ancienne distribution dans un dossier
+temporaire, lance le vrai daemon et active le consentement dans la fenêtre Tauri
+lorsque le serveur renvoie HTTP 503. Le scénario par défaut laisse le deuxième
+lancement se dérouler sans intervention. Le serveur local enregistre les
+téléchargements. Les captures WebView2 et `receipt.json` documentent le résultat.
+
+- `--manual` désactive le téléchargement automatique, ouvre les notes de version
+  et confirme l’installation depuis la bannière.
+- `--interrupt` coupe le transfert du daemon après 32 Kio. Le test vérifie les
+  empreintes des anciens exécutables et le PID du daemon avant de réessayer
+  depuis la bannière, puis contrôle la réutilisation des composants validés.
+- `--rollback` livre une interface à l’ancienne version dans le nouveau paquet.
+  Le test exige la réouverture de la version initiale et compare les quatre
+  exécutables avec leurs empreintes originales.
+
+Les essais utilisent des profils isolés et un serveur local. Aucun tag public
+ni aucune installation personnelle ne sont nécessaires.

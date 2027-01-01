@@ -1,6 +1,7 @@
 //! Plugin hook bus: dispatch daemon lifecycle events to opted-in WASM plugins.
 
-use akasha_plugin_api::PluginManifest;
+use crate::plugins::ReputationStore;
+use akasha_plugin_api::{PluginError, PluginManifest};
 use akasha_plugin_host::WasmPlugin;
 use std::path::Path;
 
@@ -25,7 +26,7 @@ pub fn dispatch_hook_event(data_dir: &Path, event_name: &str, payload_json: &str
         Ok(v) => v,
         Err(_) => return,
     };
-    let rep = match crate::plugins::reputation::ReputationStore::open(data_dir) {
+    let rep = match ReputationStore::open(data_dir) {
         Ok(v) => v,
         Err(_) => return,
     };
@@ -72,29 +73,64 @@ pub fn dispatch_hook_event(data_dir: &Path, event_name: &str, payload_json: &str
             continue;
         };
         let wasm = wasm.with_manifest(manifest.clone());
-        match wasm.run(&input) {
-            Ok(out) => {
-                rep.record_success(&manifest.id);
-                tracing::debug!(
-                    plugin_id = %manifest.id,
-                    event_name,
-                    output_preview = %out.chars().take(400).collect::<String>(),
-                    "plugin hook dispatched"
-                )
-            },
-            Err(err) => {
-                if matches!(err, akasha_plugin_api::PluginError::Crashed) {
-                    rep.record_crash(&manifest.id);
-                } else {
-                    rep.record_failure(&manifest.id);
-                }
-                tracing::warn!(
-                    plugin_id = %manifest.id,
-                    event_name,
-                    error = %err,
-                    "plugin hook dispatch failed"
-                )
-            },
+        run_hook(&rep, &manifest.id, || wasm.run(&input));
+    }
+}
+
+fn run_hook(
+    reputation: &ReputationStore,
+    plugin_id: &str,
+    run: impl FnOnce() -> Result<String, PluginError>,
+) {
+    // Guest output, errors and synchronous host diagnostics can all echo
+    // hook input. Keep the outcome for reputation, never the guest's text.
+    match tracing::dispatcher::with_default(&tracing::Dispatch::none(), run) {
+        Ok(_) => {
+            reputation.record_success(plugin_id);
+            tracing::debug!("plugin hook dispatched");
         }
+        Err(error) => {
+            let crashed = matches!(error, PluginError::Crashed);
+            if crashed {
+                reputation.record_crash(plugin_id);
+            } else {
+                reputation.record_failure(plugin_id);
+            }
+            tracing::warn!(crashed, "plugin hook dispatch failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_outcomes_keep_reputation_without_logging_guest_or_error_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let reputation = ReputationStore::open(dir.path()).unwrap();
+        let path = dir.path().join("trace.log");
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::fs::File::create(&path).unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            run_hook(&reputation, "plugin", || {
+                tracing::warn!("HOST_619");
+                Ok("OUTPUT_842".into())
+            });
+            run_hook(&reputation, "plugin", || {
+                Err(PluginError::Message("ERROR_608".into()))
+            });
+            run_hook(&reputation, "plugin", || Err(PluginError::Crashed));
+        });
+        let log = std::fs::read_to_string(path).unwrap();
+        assert_eq!(log.matches("plugin hook dispatch failed").count(), 2);
+        for token in ["HOST_619", "OUTPUT_842", "ERROR_608"] {
+            assert!(!log.contains(token));
+        }
+        assert_eq!(reputation.score("plugin"), 75);
     }
 }

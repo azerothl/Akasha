@@ -182,13 +182,22 @@ pub fn prepare_ollama_request(
     let caller_thinking = request.thinking_level.clone();
     let caller_num_ctx = request.num_ctx;
     entry.apply_config_to_request(request);
-    // Respect explicit budgets on background work and short, tool-free answers.
-    // This runs for each candidate, including non-streaming fallbacks.
-    let short_answer = request.preferred_task_type.as_deref() == Some("conversation")
-        && caller_budget.is_some_and(|budget| budget <= 256)
+    // Keep the historical short-answer ceiling on all providers. Longer
+    // tool-free replies also have a per-call ceiling on local Ollama routes.
+    let bounded_answer = request.preferred_task_type.as_deref() == Some("conversation")
         && caller_thinking.as_deref() == Some("off")
-        && request.tools.as_ref().is_none_or(Vec::is_empty);
-    if short_answer || request.preferred_task_type.as_deref() == Some("system") {
+        && request.tools.as_ref().is_none_or(Vec::is_empty)
+        && caller_budget.is_some_and(|budget| {
+            if budget <= 256 {
+                return true;
+            }
+            let model = entry.model.to_ascii_lowercase();
+            !request.require_tool
+                && entry.provider.eq_ignore_ascii_case("ollama")
+                && !model.contains(":cloud")
+                && !model.ends_with("-cloud")
+        });
+    if bounded_answer || request.preferred_task_type.as_deref() == Some("system") {
         if let Some(limit) = caller_budget {
             request.max_tokens = Some(request.max_tokens.unwrap_or(limit).min(limit));
         }
@@ -545,6 +554,65 @@ mod tests {
         entry.config = Some(serde_json::json!({"max_tokens": 64}));
         prepare_ollama_request(&entry, &mut req, &HashMap::new());
         assert_eq!(req.max_tokens, Some(64));
+    }
+
+    #[test]
+    fn local_ollama_answer_budget_is_per_call_and_never_raises_the_route_limit() {
+        let entry = route_entry_with_config(serde_json::json!({
+            "max_tokens": 4096, "thinking_level": "medium"
+        }));
+        for (budget, expected) in [
+            (Some(512), 512),
+            (Some(3200), 3200),
+            (None, 4096),
+            (Some(8192), 4096),
+        ] {
+            let mut req = empty_request();
+            req.preferred_task_type = Some("conversation".into());
+            req.thinking_level = Some("off".into());
+            req.max_tokens = budget;
+            prepare_ollama_request(&entry, &mut req, &HashMap::new());
+            assert_eq!(req.max_tokens, Some(expected));
+            assert_eq!(req.thinking_level.as_deref(), Some("off"));
+        }
+    }
+
+    #[test]
+    fn longer_answer_ceiling_is_limited_to_tool_free_local_ollama_with_thinking_off() {
+        let mut entry = route_entry_with_config(serde_json::json!([{"max_token": 4096}]));
+        let mut base = empty_request();
+        base.preferred_task_type = Some("conversation".into());
+        base.thinking_level = Some("off".into());
+        base.tools = Some(vec![]);
+        base.max_tokens = Some(512);
+        let budget = |entry: &RouteEntry, mut req: CompletionRequest| {
+            prepare_ollama_request(entry, &mut req, &HashMap::new());
+            req.max_tokens
+        };
+        assert_eq!(budget(&entry, base.clone()), Some(512));
+        for req in [
+            CompletionRequest {
+                tools: Some(vec![serde_json::json!({"name":"read"})]),
+                ..base.clone()
+            },
+            CompletionRequest { require_tool: true, ..base.clone() },
+            CompletionRequest { thinking_level: Some("high".into()), ..base.clone() },
+            CompletionRequest { thinking_level: None, ..base.clone() },
+            CompletionRequest { preferred_task_type: Some("coding".into()), ..base.clone() },
+        ] {
+            assert_eq!(budget(&entry, req), Some(4096));
+        }
+        for (provider, model) in [
+            ("ollama", "test:cloud"),
+            ("ollama", "test:9b-cloud"),
+            ("openai", "test"),
+        ] {
+            entry.provider = provider.into();
+            entry.model = model.into();
+            assert_eq!(budget(&entry, base.clone()), Some(4096));
+            let short = CompletionRequest { max_tokens: Some(256), ..base.clone() };
+            assert_eq!(budget(&entry, short), Some(256));
+        }
     }
 
     #[test]

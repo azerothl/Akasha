@@ -35,7 +35,15 @@ pub fn classify_execution_mode(message: &str) -> ExecutionMode {
     let lower = m.to_lowercase();
     let len = lower.chars().count();
 
-    // Orchestrated: project-like, multi-deliverable, long-running
+    if project_request(&lower) {
+        return ExecutionMode::Orchestrated;
+    }
+    classify_by_length(&lower, len)
+}
+
+// A long table can still require just one text answer. Preserve explicit
+// project signals independently of the size of the input.
+pub(super) fn project_request(lower: &str) -> bool {
     let orchestrated_keywords = [
         "site web complet", "site vitrine", "application complète", "app complète",
         "créer un site", "crée un site", "create a website", "full website", "full app",
@@ -44,12 +52,10 @@ pub fn classify_execution_mode(message: &str) -> ExecutionMode {
         "backlog", "kanban", "sprint", "doc technique complète", "documentation complète",
         "monter un projet", "déploiement", "deployment", "architecture complète",
     ];
-    for kw in &orchestrated_keywords {
-        if lower.contains(kw) {
-            return ExecutionMode::Orchestrated;
-        }
-    }
+    orchestrated_keywords.iter().any(|kw| lower.contains(kw))
+}
 
+fn classify_by_length(lower: &str, len: usize) -> ExecutionMode {
     // Long or structured request → likely guided or orchestrated
     if len > 400 {
         return ExecutionMode::Orchestrated;

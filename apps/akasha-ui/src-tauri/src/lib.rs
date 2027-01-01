@@ -6,6 +6,9 @@ mod embedded_first_message;
 mod brain_review;
 mod create_image;
 mod create_image_core;
+#[path = "../../../../crates/akasha-core/src/updates.rs"]
+mod updates;
+mod desktop_update;
 
 const DAEMON_PORT: u16 = 3876;
 const TASK_POLL_INTERVAL_MS: u64 = 1500;
@@ -808,40 +811,14 @@ async fn get_update_status(port: Option<u16>) -> Result<serde_json::Value, Strin
     if !resp.status().is_success() {
         return Err(format!("{}", resp.status()));
     }
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let mut json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    if json["runtime_update"]["supported"] != true {
+        json["download_url"] = serde_json::json!(updates::release_page(json["remote_version"].as_str().unwrap_or_default()));
+    } else if json["runtime_update"]["desktop"] != true || desktop_update::installation(&json["runtime_update"]).is_err() {
+        json["runtime_update"]["desktop"] = serde_json::json!(false);
+    }
+    desktop_update::acknowledge(&json["runtime_update"]);
     Ok(json)
-}
-
-/// App version (from Cargo.toml) for update comparison.
-#[tauri::command]
-async fn install_runtime_update(confirmed: bool, port: Option<u16>) -> Result<String, String> {
-    if !confirmed { return Err("Update installation requires confirmation".into()); }
-    if !cfg!(windows) { return Err("Runtime updates are currently available on Windows".into()); }
-    // Update the installation serving this daemon, which need not be first on PATH.
-    let status = get_update_status(port).await?;
-    let runtime = &status["runtime_update"];
-    if runtime["supported"] != true { return Err("This daemon does not support runtime updates".into()); }
-    let directory = std::path::PathBuf::from(runtime["install_dir"].as_str().ok_or("Missing runtime installation path")?);
-    if !directory.is_absolute() { return Err("Invalid runtime installation path".into()); }
-    let directory = directory.canonicalize().map_err(|e| e.to_string())?;
-    let marker: serde_json::Value = serde_json::from_slice(&std::fs::read(directory.join("akasha-install.json")).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    if marker["schema_version"] != 1 || marker["target"] != runtime["target"] { return Err("Runtime installation metadata does not match the daemon".into()); }
-    let cli = directory.join("akasha.exe");
-    if !cli.is_file() || !directory.join("scripts/update.ps1").is_file() { return Err("Runtime updater is missing".into()); }
-    let output = tokio::task::spawn_blocking(move || {
-        let mut command = std::process::Command::new(cli);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000);
-        }
-        command.args(["update", "install", "--yes"])
-            .current_dir(directory)
-            .env("AKASHA_PORT", port.unwrap_or_else(default_daemon_port).to_string()).output()
-    }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).into_owned()); }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[tauri::command]
@@ -2961,7 +2938,9 @@ pub fn run() {
             get_doctor,
             run_akasha_doctor_fix,
             get_update_status,
-            install_runtime_update,
+            desktop_update::install_runtime_update,
+            desktop_update::check_runtime_update,
+            desktop_update::set_update_preferences,
             get_app_version,
             open_url,
             install_code_studio_module,

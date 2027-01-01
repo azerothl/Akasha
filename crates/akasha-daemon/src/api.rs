@@ -646,6 +646,7 @@ pub struct UpdateStatus {
     pub remote_version: String,
     pub download_url: String,
     pub release_notes_url: Option<String>,
+    pub notes: Option<String>,
     pub last_checked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub error: Option<String>,
 }
@@ -697,16 +698,15 @@ pub async fn run_update_check_once(cache: &UpdateCheckCache, base_url: &str) {
         }
     };
     let mut g = cache.write().await;
-    g.remote_version = data
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.0.0")
-        .to_string();
-    g.download_url = data
-        .get("download_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let version = data["version"].as_str().unwrap_or_default();
+    let Some(page) = akasha_core::updates::release_page(version) else {
+        g.error = Some("Invalid stable version".into());
+        g.last_checked_at = Some(chrono::Utc::now());
+        return;
+    };
+    g.remote_version = version.to_owned();
+    g.download_url = page;
+    g.notes = data["changelog"].as_str().map(|text| text.chars().take(4096).collect());
     g.release_notes_url = data
         .get("release_notes_url")
         .and_then(|v| v.as_str())
@@ -721,6 +721,8 @@ pub struct DelegationRequest {
     pub agent_type: String,
     pub message: String,
     pub reply_tx: oneshot::Sender<Result<String, String>>,
+    // Private values are never reconstructed from a model-written subtask.
+    pub(crate) omissions: crate::inline_reply::privacy::Privacy,
 }
 
 /// Limits concurrent background LLM fact-extraction tasks to prevent unbounded queue growth under load.
@@ -803,6 +805,7 @@ pub struct LastTurnUsage {
 /// Per-task and per-session LLM usage (tokens, cost USD) for GET /api/tasks/:id and cost visibility.
 #[derive(Default)]
 pub struct TaskUsageStore {
+    pub(crate) direct_replies: crate::reply_signal::Replies,
     by_task: RwLock<std::collections::HashMap<Uuid, (u64, f64)>>,
     by_session: RwLock<std::collections::HashMap<String, (u64, f64)>>,
     by_task_last_turn: RwLock<std::collections::HashMap<Uuid, LastTurnUsage>>,
@@ -1010,7 +1013,7 @@ pub async fn run_delegation_handler(
             root
         };
         let mut delegated_message =
-            delegated_message_for_child(&root_user_request, &req.message);
+            req.omissions.redact(&delegated_message_for_child(&root_user_request, &req.message));
         let child_id = Uuid::new_v4();
         let agent_type = if crate::agents::is_specialist_agent(&req.agent_type) {
             req.agent_type.trim().to_lowercase()
@@ -1076,7 +1079,7 @@ pub async fn run_delegation_handler(
             initial_message,
             studio_project_id,
         };
-        if store.insert(&child_task).is_err() {
+        if store.insert_with_private_context(&child_task, req.omissions.active()).is_err() {
             let _ = req.reply_tx.send(Err("store insert failed".to_string()));
             continue;
         }
@@ -1167,12 +1170,13 @@ pub async fn run_delegation_handler(
         if conv_tx
             .send(OrchestratorTask {
                 task_id: child_id,
-                message: delegated_message,
+                message: req.omissions.redact(&delegated_message),
                 session_id: String::new(),
                 image_data_urls: None,
                 execution_mode: None,
                 preferred_task_type: None,
                 incognito: false,
+                omissions: req.omissions,
             })
             .await
             .is_err()
@@ -2086,12 +2090,19 @@ fn transport_respects_word_boundaries() {
 
 // This hint used to force a webcam capture for mentions of "micro" (even
 // "Microsoft"). Only suggest capture for a direct, affirmative request.
-fn requests_camera_photo(message: &str) -> bool {
+pub(crate) fn requests_camera_photo(message: &str) -> bool {
     static REQUEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let request = REQUEST.get_or_init(|| regex::Regex::new(
         r"(?ix)^\s*(?:(?:bonjour|salut|hey|please|merci\s+de)[,\s]+)?(?:(?:tu\s+peux|peux[-\s]tu|pourrais[-\s]tu|can\s+you|could\s+you)\s+)?(?:prend(?:s|re)?(?:[-\s]moi)?\s+(?:une|la|en)\s+photo|take\s+a\s+(?:photo|picture))\b"
     ).expect("valid camera request regex"));
     request.is_match(message)
+}
+
+#[test]
+fn persistence_intent_requires_a_whole_phrase() {
+    assert!(!compute_message_intent_flags("Combien dure cet enregistrement ?").save_file);
+    assert!(compute_message_intent_flags("Enregistre-le dans un dossier.").save_file);
+    assert!(compute_message_intent_flags("L’enregistrement est prêt, sauvegarde-le.").save_file);
 }
 
 pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags {
@@ -2116,7 +2127,11 @@ pub(crate) fn compute_message_intent_flags(message: &str) -> MessageIntentFlags 
             "to the file",
         ]
         .iter()
-        .any(|k| m.contains(k)),
+        .any(|k| m.match_indices(k).any(|(i, _)| {
+            // A word inside a longer noun is not a request to persist data.
+            !m[..i].ends_with(char::is_alphanumeric)
+                && !m[i + k.len()..].starts_with(char::is_alphanumeric)
+        })),
         external_info: [
             "météo",
             "meteo",
@@ -3472,8 +3487,9 @@ pub(crate) async fn execute_tool_call(
     browser_registry: Option<&crate::browser::BrowserSessionRegistry>,
     workspace_root: Option<&std::path::Path>,
     session_id: Option<&str>,
+    omissions: &crate::inline_reply::privacy::Privacy,
 ) -> (bool, String, Option<String>) {
-    crate::api_tool_dispatch::execute_tool_call(
+    crate::api_tool_dispatch::execute_tool_call_with_omissions(
         crate::api_tool_dispatch::ToolCallContext {
             process_registry,
             long_term_client,
@@ -3491,6 +3507,7 @@ pub(crate) async fn execute_tool_call(
         executor,
         tool_name,
         args,
+        omissions,
     )
     .await
 }
@@ -3539,6 +3556,7 @@ pub(crate) async fn compact_short_term_if_needed(
         .unwrap_or(MAX_CONTEXT_DEFAULT);
     let trigger = (max_context_tokens as f64 * short_term.compaction_trigger_ratio) as usize;
 
+    let token = short_term.compaction_token(session_id).await;
     let turns = short_term.get_turns(session_id).await;
     let history_tokens =
         ShortTermStore::turns_tokens_calibrated(tokenizer_provider, tokenizer_model, &turns);
@@ -3548,22 +3566,6 @@ pub(crate) async fn compact_short_term_if_needed(
 
     let to_summarize = turns.len() / 2;
     let old_turns: Vec<_> = turns.into_iter().take(to_summarize).collect();
-    let archive_batch: Vec<(usize, String, String)> = old_turns
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (i, t.role.clone(), t.content.clone()))
-        .collect();
-    if !archive_batch.is_empty() {
-        let sp = tasks_db_path.to_path_buf();
-        let sid = session_id.to_string();
-        let batch = archive_batch.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(store) = akasha_store::ConversationArchiveStore::open(&sp) {
-                let _ = store.archive_turns(&sid, &batch);
-            }
-        })
-        .await;
-    }
     let blob = ShortTermStore::turns_to_context(&old_turns);
     let summary_prompt = format!(
         "Summarize in a short paragraph in English, keeping important facts and decisions:\n\n{}",
@@ -3605,9 +3607,12 @@ pub(crate) async fn compact_short_term_if_needed(
         Ok(Ok(resp)) => {
             let summary = resp.text.trim();
             if !summary.is_empty() {
-                short_term
-                    .replace_oldest_with_summary(session_id, summary.to_string(), to_summarize)
-                    .await;
+                if !short_term
+                    .commit_compaction(session_id, summary.to_owned(), &token, old_turns, tasks_db_path)
+                    .await
+                {
+                    return;
+                }
                 short_term.increment_compaction_count(session_id).await;
                 tracing::debug!(session_id, to_summarize, "Short-term memory compacted");
                 crate::memory_hierarchical::maybe_run_hierarchical_compaction(
@@ -3623,7 +3628,9 @@ pub(crate) async fn compact_short_term_if_needed(
                     let summary = summary.to_string();
                     let session_id_attr = session_id.to_string();
                     let client = client.clone();
+                    let Some(guard) = token.guard().await else { return };
                     tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
                         if let Err(e) = client.promote(summary.clone(), "compaction".to_string(), None, None, Some(session_id_attr.clone()), Some(1), Some("session".to_string()), None, None) {
                             tracing::warn!(error = %e, "Long-term promote after compaction failed");
                         } else if let Err(e) = client.emit_event("memory_promoted".to_string(), summary, None, None, Some(session_id_attr), None, Some(1), Some("session".to_string()), Some("compaction".to_string())) {
@@ -5661,10 +5668,12 @@ mod tests {
     fn build_session_recap_reply_filters_noise() {
         let turns = vec![
             crate::memory::ConversationTurn {
+                delivery_id: None,
                 role: "assistant".to_string(),
                 content: "tools_policy.yaml blocked write_file".to_string(),
             },
             crate::memory::ConversationTurn {
+                delivery_id: None,
                 role: "assistant".to_string(),
                 content: "On a mis en place le fast-path small-talk et ajouté des garde-fous de pertinence.".to_string(),
             },
@@ -6363,6 +6372,66 @@ line two new"#;
         assert_eq!(super::studio_delegation_scope(&preview, &event), Some(full.as_str()));
         assert!(super::studio_delegation_scope(&preview, "unrelated").is_none());
         assert!(delegated_message_for_child(&full, &prefix).contains("final transition"));
+    }
+
+    #[tokio::test]
+    async fn delegated_and_spawned_workers_keep_omissions_when_messages_are_already_masked() {
+        use crate::inline_reply::privacy::Privacy;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, oneshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let store = super::TaskStore::open(&db).unwrap();
+        let parent = Uuid::new_v4();
+        let source = "Compte rendu public, repère confidentiel = GV-301.";
+        let policy = Privacy::from_sources([source]);
+        assert!(policy.contains("GV-301"));
+        let now = chrono::Utc::now();
+        store.insert(&super::Task {
+            id: parent,
+            parent_task_id: None,
+            status: TaskStatus::Running,
+            assigned_agent: "conversation".into(),
+            created_at: now,
+            updated_at: now,
+            initial_message: Some(source.into()),
+            studio_project_id: None,
+        }).unwrap();
+        let (workers, mut children) = mpsc::channel(2);
+        let (requests, rx) = mpsc::channel(1);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        requests.send(super::DelegationRequest {
+            requesting_task_id: parent,
+            agent_type: "conversation".into(),
+            message: "Vérifie la synthèse.".into(),
+            reply_tx,
+            omissions: policy.clone(),
+        }).await.unwrap();
+        drop(requests);
+        let (bus, _) = crate::agents::new_event_bus();
+        super::run_delegation_handler(
+            rx, workers.clone(), db.clone(), bus, super::new_progress_cache(),
+            super::new_task_completion_registry(), Arc::new(tokio::sync::Semaphore::new(1)),
+            Default::default(), Default::default(),
+        ).await;
+        let delegated = children.try_recv().unwrap();
+        let executor = Arc::new(akasha_tools::ToolExecutor::new(Default::default()));
+        let (ok, result, _) = super::execute_tool_call(
+            &executor, "sessions_spawn", &["Résume le dossier GV-301.".into()],
+            None, None, delegated.task_id, Some(&db), Some(workers), None, None, None,
+            None, None, None, None, &delegated.omissions,
+        ).await;
+        assert!(ok, "{result}");
+        let spawned = children.try_recv().unwrap();
+        for child in [delegated, spawned] {
+            let preview = store.get(child.task_id).unwrap().unwrap().initial_message.unwrap();
+            assert!(!policy.contains(&preview));
+            assert!(!policy.contains(&child.message));
+            assert!(!format!("{child:?}").contains("GV-301"));
+            // A profile may reintroduce the literal after tool dispatch.
+            assert_eq!(child.omissions.redact("Profil GV-301"), "Profil [masqué]");
+        }
     }
 
     #[test]

@@ -13,6 +13,42 @@ pub(crate) fn with_documents(message: &str, documents: &str) -> String {
     )
 }
 
+fn attachment_parts(text: &str) -> Option<(&str, &str)> {
+    let (length, rest) = text.strip_prefix(ATTACHED)?.split_once("]\n\nMessage : ")?;
+    let (request, body) = rest.split_at_checked(length.parse().ok()?)?;
+    Some((request, body.strip_prefix(DOCUMENTS)?))
+}
+
+// A redaction can change the UTF-8 length. Rebuild the envelope after masking
+// both parts, preserving any composer prefix and response preferences.
+pub(crate) fn redact_message(
+    message: &str,
+    omissions: &crate::inline_reply::privacy::Privacy,
+) -> String {
+    let text = crate::consumer_workflow::user_text(message);
+    if let Some((request, source)) = attachment_parts(text) {
+        let prefix = &message[..message.len() - text.len()];
+        return omissions.redact(prefix) + &with_documents(
+            &omissions.redact(request), &omissions.redact(source),
+        );
+    }
+    omissions.redact(message)
+}
+
+#[cfg(test)]
+#[test]
+fn masking_keeps_upload_parseable_and_out_of_events() {
+    let frame = with_documents("Nom privé : Kito. Résume le document.", "Kito SOURCE_792");
+    let policy = crate::inline_reply::privacy::Privacy::for_delivery(&frame, None);
+    let masked = redact_message(&frame, &policy);
+    let input = split_input(&masked, true);
+    assert!(!masked.contains("Kito"));
+    assert!(input.source.unwrap().contains("SOURCE_792"));
+    assert!(input.request.contains("[masqué]"));
+    let event = request_event_payload(&frame, None, false, &policy).unwrap();
+    assert_eq!(event["message"], input.request);
+}
+
 /// Keep transport/persistence observability separate from source material.
 pub(crate) fn observable_request<'a>(
     message: &'a str,
@@ -50,22 +86,24 @@ pub(crate) fn request_event_payload(
     message: &str,
     display_request: Option<&str>,
     incognito: bool,
+    omissions: &crate::inline_reply::privacy::Privacy,
 ) -> Option<serde_json::Value> {
     observable_request(message, display_request, incognito)
-        .map(|request| serde_json::json!({ "message": request }))
+        .map(|request| serde_json::json!({ "message": omissions.redact(request) }))
 }
 
 #[cfg(test)]
 #[test]
 fn raw_upload_and_nested_note_are_not_request_event_bodies() {
+    let policy = Default::default();
     let frame = with_documents("Question ?", "ATTACHMENT-SENTINEL-9814");
-    assert_eq!(request_event_payload(&frame, None, false).unwrap()["message"], "Question ?");
-    assert_eq!(request_event_payload(&frame, Some("Question ?"), false).unwrap()["message"], "Question ?");
-    assert_eq!(request_event_payload(&frame, None, true), None);
-    assert_eq!(request_event_payload(&format!("unsupported wrapper: {frame}"), None, false), None);
+    assert_eq!(request_event_payload(&frame, None, false, &policy).unwrap()["message"], "Question ?");
+    assert_eq!(request_event_payload(&frame, Some("Question ?"), false, &policy).unwrap()["message"], "Question ?");
+    assert_eq!(request_event_payload(&frame, None, true, &policy), None);
+    assert_eq!(request_event_payload(&format!("unsupported wrapper: {frame}"), None, false, &policy), None);
     let note = "[User note — discussion context]\nheading\n--- Note ---\nNOTE-SENTINEL-2194\n--- End note ---\n\nUser message: Question ?";
     let nested = with_documents(note, "DOCUMENT-SENTINEL-6153");
-    assert_eq!(request_event_payload(&nested, None, false).unwrap()["message"], "Question ?");
+    assert_eq!(request_event_payload(&nested, None, false, &policy).unwrap()["message"], "Question ?");
 }
 
 pub(crate) struct ChatInput<'a> {
@@ -122,16 +160,8 @@ pub(crate) fn split_input(message: &str, chat: bool) -> ChatInput<'_> {
         return input;
     }
     let prefix = &message[..message.len() - text.len()];
-    if let Some((length, rest)) = text
-        .strip_prefix(ATTACHED)
-        .and_then(|s| s.split_once("]\n\nMessage : "))
-    {
-        if let Some((request, source)) = length
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| rest.split_at_checked(n))
-            .and_then(|(request, body)| body.strip_prefix(DOCUMENTS).map(|s| (request, s)))
-        {
+    if text.starts_with(ATTACHED) {
+        if let Some((request, source)) = attachment_parts(text) {
             input.request = request;
             input.source = Some(source);
             input.prompt = Cow::Owned(format!("{prefix}[The attachment contents are ALREADY provided above as inline source data or summaries. Answer directly from those facts. The filenames are labels, not paths on disk. Do not call read_file to open an attachment. Use tools only for additional work explicitly requested by the user.]\n\n{request}"));

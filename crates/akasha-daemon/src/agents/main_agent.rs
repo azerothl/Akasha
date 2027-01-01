@@ -5,13 +5,23 @@ use akasha_llm::CompletionRequest;
 use akasha_store::{Task, TaskStatus, TaskStore, TodoStatus};
 use crate::agents::{classify_execution_mode, EventBus, ExecutionMode};
 use crate::studio::StudioDiskRootRegistry;
-use crate::latency::{emit_timeline_for_task, env_duration_ms};
+use crate::latency::{emit_timeline, env_duration_ms};
 use chrono::Utc;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+mod direct_reply;
+mod text_chat;
+
+fn system_task_selector_enabled() -> bool {
+    std::env::var("AKASHA_SYSTEM_TASK_SELECTOR")
+        .ok()
+        .map(|s| s != "0" && !s.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
 
 fn is_session_recall_message(message: &str) -> bool {
     let lower = message
@@ -183,6 +193,8 @@ pub struct OrchestratorTask {
     pub preferred_task_type: Option<String>,
     /// When true, skip long-term memory promotion for this turn.
     pub incognito: bool,
+    /// In-memory only. Do not recover private values from task storage.
+    pub(crate) omissions: crate::inline_reply::privacy::Privacy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,11 +354,7 @@ impl MainAgent {
     /// image_data_urls: optional list of data URLs (data:image/...;base64,...) for vision-capable models.
     /// priority: used when forward_to_orchestrator is true; UserHigh tasks are processed before UserNormal/Scheduled.
     async fn system_selector_decision(&self, message: &str) -> SelectorRunResult {
-        let enabled = std::env::var("AKASHA_SYSTEM_TASK_SELECTOR")
-            .ok()
-            .map(|s| s != "0" && !s.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        if !enabled {
+        if !system_task_selector_enabled() {
             return SelectorRunResult {
                 decision: None,
                 enabled: false,
@@ -488,7 +496,7 @@ User message:\n{}",
         studio_evolution_branch: Option<String>,
         incognito: bool,
     ) -> anyhow::Result<Uuid> {
-        self.handle_message_with_execution(store_path, message, display_request, _correlation_id, forward_to_orchestrator, session_id, image_data_urls, priority, studio_disk_root, studio_forced_agent, studio_evolution_branch, incognito, None, vec![], None, None).await
+        self.handle_message_with_execution(store_path, message, display_request, _correlation_id, forward_to_orchestrator, session_id, image_data_urls, priority, studio_disk_root, studio_forced_agent, studio_evolution_branch, incognito, None, vec![], None, None, false).await
     }
 
     pub(crate) fn validate_studio_execution(&self, body: &serde_json::Value) -> Result<Option<crate::studio_execution::Execution>, String> {
@@ -513,6 +521,7 @@ User message:\n{}",
         remote_consents: Vec<crate::privacy::Consent>,
         document_request: Option<crate::document_conversation::DocumentRequest>,
         organization_request: Option<crate::consumer_organization::Request>,
+        local_api: bool,
     ) -> anyhow::Result<Uuid> {
         let session_id = if session_id.is_empty() { "default" } else { session_id };
         let personal_chat = crate::chat_agents::is_personal(session_id);
@@ -528,8 +537,18 @@ User message:\n{}",
             crate::privacy::grant(store_path.parent().ok_or_else(||anyhow::anyhow!("data directory unavailable"))?, &format!("task:{task_id}"), &remote_consents, 2)?;
         }
 
-        let initial_message = crate::api_llm_loop::chat_context::observable_request(message, display_request, incognito)
-            .and_then(|visible| initial_task_message(visible, None));
+        // Do this before truncating a label or splitting its omission clause.
+        let public_request = crate::api_llm_loop::chat_context::observable_request(
+            message, display_request, incognito,
+        );
+        let omissions = crate::inline_reply::privacy::Privacy::for_delivery(message, display_request);
+        let public_text = public_request.map(|text| omissions.redact(text));
+        let initial_message = public_text.as_deref().and_then(|text| initial_task_message(text, None));
+        if omissions.active() && !incognito && studio_disk_root.is_none() && studio_execution.is_none() {
+            if let Some(memory) = self.short_term.as_deref() {
+                memory.redact_context(session_id, &omissions).await;
+            }
+        }
 
         // Determine a preliminary assigned_agent (without LLM) so the task can be persisted
         // immediately, satisfying the "ack < 500ms" guarantee and ensuring the task_id is in
@@ -581,7 +600,15 @@ User message:\n{}",
             && image_data_urls.as_ref().is_none_or(Vec::is_empty)
             && routing_message == message;
         let mut resolved_write = None;
-        let mut short_answer = short_answer;
+        // A scheduled or forwarded message cannot confirm a user action.
+        let mut short_answer = if local_api && file_workflow_allowed && !incognito
+            && !chat_source && !omissions.active() && short_request == message
+            && crate::temporal_chat::route(store_path, session_id, message)
+        {
+            Some(crate::temporal_chat::ROUTE)
+        } else {
+            short_answer
+        };
         if file_workflow_allowed && short_answer.is_none() {
             match crate::short_answer::exact_file_choice(
                 message, session_id, self.short_term.as_deref().filter(|_| !incognito),
@@ -591,26 +618,61 @@ User message:\n{}",
                 None => {}
             }
         }
-        let explicit_file_json = file_workflow_allowed
+        // A request for text in this conversation must never enable a tool by
+        // virtue of an output extension or a quoted instruction in the data.
+        let mut inline_contract = false;
+        if file_workflow_allowed && short_answer.is_none() && resolved_write.is_none()
+            && short_request == message && !chat_source
+            && (!is_session_recall_message(message)
+                || crate::inline_reply::constrained(message, true))
+            && !crate::session_fact::is_query(message)
+        {
+            let memory = self.short_term.as_deref().filter(|_| !incognito);
+            inline_contract = direct_reply::eligible(message, session_id, memory).await;
+            // Keep general recaps and missing references on the recall path.
+            if inline_contract && is_session_recall_message(message) {
+                inline_contract = match memory {
+                    Some(m) => crate::inline_reply::related(&m.get_turns(session_id).await, message),
+                    None => false,
+                };
+            }
+            if inline_contract { short_answer = Some("inline_response"); }
+        }
+        let explicit_file_json = file_workflow_allowed && !inline_contract
             && crate::file_json_task::FileJsonTask::parse(message).is_some();
-        let logistics_request = file_workflow_allowed
+        let logistics_request = (file_workflow_allowed && !inline_contract)
             .then(|| crate::logistics_workflow::request_payload(message))
             .flatten();
-        let guarded_file_workflow = file_workflow_allowed
+        let guarded_file_workflow = file_workflow_allowed && !inline_contract
             && !crate::orchestration_acceptance::recognized_outputs(message).is_empty();
         // Keep simple public lookups in the chat worker with the live browser session.
-        let direct_web = file_workflow_allowed && !guarded_file_workflow
+        let direct_web = file_workflow_allowed && !inline_contract && !guarded_file_workflow
             && !explicit_file_json && logistics_request.is_none() && resolved_write.is_none()
             && !is_session_recall_message(short_request)
             && crate::api_llm_loop::chat_context::direct_web_read(short_request);
+        // Decide before persistence when a single reply is sufficient. With the
+        // selector off, only explicitly constrained replies get a new Direct
+        // classification. Other requests still use the ordinary supervisor.
+        let text_chat = file_workflow_allowed && !guarded_file_workflow
+            && short_answer.is_none() && !chat_source && !direct_web
+            && !explicit_file_json && logistics_request.is_none() && resolved_write.is_none()
+            && !is_session_recall_message(routing_message)
+            && Self::is_text_chat(routing_message);
+        let selector_chat = text_chat && system_task_selector_enabled();
+        let bounded_chat = text_chat && !selector_chat && text_chat::bounded_reply(routing_message);
         let execution_mode = if guarded_file_workflow {
             Some(ExecutionMode::Orchestrated)
+        } else if inline_contract || bounded_chat {
+            Some(ExecutionMode::Direct)
         } else if forward_to_orchestrator {
             Some(classify_execution_mode(routing_message))
         } else {
             None
         };
-        let preliminary_agent: &str = if logistics_request.is_some() {
+        let preliminary_agent: &str = if logistics_request.is_some()
+            || selector_chat || bounded_chat
+            || (short_answer.is_some() && studio_forced_agent.is_none())
+        {
             "conversation"
         } else if let Some(ref a) = studio_forced_agent {
             let normalized = a.trim();
@@ -630,23 +692,28 @@ User message:\n{}",
         // Insert the task into the store before any network/LLM call so events can be
         // correlated against a task that actually exists. The TaskStore (non-Send SQLite
         // connection) must be dropped before the .await below (system_selector_decision).
+        let created_at;
         {
             let store = TaskStore::open(store_path)?;
             let data_dir_for_pid = store_path.parent().unwrap_or_else(|| store_path.as_ref());
             let studio_project_id = studio_disk_root
                 .as_ref()
                 .and_then(|root| crate::studio::studio_project_id_from_disk_root(data_dir_for_pid, root));
+            created_at = Utc::now();
             let task = Task {
                 id: task_id,
                 parent_task_id: None,
                 status: TaskStatus::Pending,
                 assigned_agent: preliminary_agent.to_string(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at,
+                updated_at: created_at,
                 initial_message,
                 studio_project_id,
             };
-            store.insert(&task)?;
+            store.insert_with_private_context(&task, omissions.active())?;
+            if inline_contract {
+                store.insert_event(task_id, crate::inline_reply::EVENT, None, &Utc::now().to_rfc3339())?;
+            }
             if let Some(reason) = short_answer {
                 store.insert_event(task_id, crate::short_answer::ROUTE_EVENT,
                     Some(&serde_json::json!({"route":"short_answer","reason":reason})),
@@ -680,10 +747,13 @@ User message:\n{}",
         }
 
         let is_resolved_write = resolved_write.is_some();
-        let mut message_for_llm = resolved_write.unwrap_or_else(|| message.to_string());
-        // Keep the unmodified user message for routing decisions (recall detection, selector).
+        // A public selector prompt is insufficient if delegation later
+        // forwards the original task to a different worker. Apply the same
+        // omission policy to the payload, including any resolved command.
+        let mut message_for_llm = dispatch_text(message, resolved_write, &omissions);
+        // Keep the public, unprefixed user message for recall detection and the selector.
         // The studio prefix is only for the LLM prompt — routing logic should see the original intent.
-        let original_user_message = routing_message.to_string();
+        let original_user_message = public_text.unwrap_or_default();
         if let Some(ref b) = studio_evolution_branch {
             message_for_llm = format!(
                 "[Studio: apply changes on git branch `{b}`]\n\n{}",
@@ -694,9 +764,12 @@ User message:\n{}",
         // Use task_id as correlation so GET /api/tasks/{task_id}/events returns these events.
         let _ = self.bus.send(EventEnvelope::new(
             EventType::UserRequestReceived,
-            crate::api_llm_loop::chat_context::request_event_payload(message, display_request, incognito),
+            crate::api_llm_loop::chat_context::request_event_payload(message, display_request, incognito, &omissions),
         ).with_correlation(task_id));
-        emit_timeline_for_task(&self.bus, Some(store_path), task_id, "request_received", None);
+        // This is the root we just inserted. Both its ID and its timestamp
+        // are known, avoiding two SQLite opens per milestone.
+        let root_age = move || Some(Utc::now().signed_duration_since(created_at).num_milliseconds().max(0) as u64);
+        emit_timeline(&self.bus, task_id, "request_received", root_age(), None);
         let _ = self.bus.send(
             EventEnvelope::new(
                 EventType::AcknowledgmentSent,
@@ -795,12 +868,12 @@ User message:\n{}",
                 .cloned()
             {
                 if forward_to_orchestrator && !skip_selector_for_recall {
-                    emit_timeline_for_task(&agent_clone.bus, Some(store_path), task_id, "selector_start", None);
-                    emit_timeline_for_task(
+                    emit_timeline(&agent_clone.bus, task_id, "selector_start", root_age(), None);
+                    emit_timeline(
                         &agent_clone.bus,
-                        Some(store_path),
                         task_id,
                         "selector_end",
+                        root_age(),
                         Some(serde_json::json!({
                             "duration_ms": 0u64,
                             "selector_enabled": true,
@@ -833,8 +906,22 @@ User message:\n{}",
                     timed_out: false,
                     elapsed_ms: 0,
                 }
+            } else if selector_chat {
+                // Preserve the full conversation worker and its session state. Only the
+                // remote task selection and planning round-trips are unnecessary.
+                SelectorRunResult {
+                    decision: Some(SelectorDecision {
+                        answer_mode: SelectorAnswerMode::Direct,
+                        task_type: Some("conversation".into()),
+                        target_agent: None,
+                        reason: Some("self_contained_chat".into()),
+                    }),
+                    enabled: false,
+                    timed_out: false,
+                    elapsed_ms: 0,
+                }
             } else if forward_to_orchestrator && !skip_selector_for_recall {
-                emit_timeline_for_task(&agent_clone.bus, Some(store_path), task_id, "selector_start", None);
+                emit_timeline(&agent_clone.bus, task_id, "selector_start", root_age(), None);
                 akasha_core::privacy::scoped(crate::privacy::task_scope(store_path,task_id), agent_clone.system_selector_decision(original_message)).await
             } else {
                 SelectorRunResult {
@@ -845,11 +932,11 @@ User message:\n{}",
                 }
             };
             if forward_to_orchestrator && !skip_selector_for_recall && short_answer.is_none() {
-                emit_timeline_for_task(
+                emit_timeline(
                     &agent_clone.bus,
-                    Some(store_path),
                     task_id,
                     "selector_end",
+                    root_age(),
                     Some(serde_json::json!({
                         "duration_ms": selector_result.elapsed_ms,
                         "selector_enabled": selector_result.enabled,
@@ -952,6 +1039,7 @@ User message:\n{}",
                         execution_mode: None,
                         preferred_task_type: preferred_task_type.clone(),
                         incognito: incognito_flag,
+                        omissions,
                     };
                     if let Err(e) = tx.try_send(task_msg) {
                         match e {
@@ -1003,6 +1091,7 @@ User message:\n{}",
                             execution_mode,
                             preferred_task_type,
                             incognito: incognito_flag,
+                            omissions,
                         },
                         priority,
                     );
@@ -1061,6 +1150,11 @@ User message:\n{}",
                 anyhow::bail!("orchestration_checkpoint_required: la tâche orchestrée a été interrompue sans point de reprise vérifiable. Examinez les livrables déjà produits et soumettez une demande pour les étapes restantes.");
             }
         }
+        // Resolve privacy before changing any checkpoint, status or queue.
+        // Old masked previews may predate the durable protection flag.
+        let protected = store.requires_private_context(task_id)?
+            || task.initial_message.as_deref().is_some_and(|s| s.contains("[masqué]"));
+        let private = protected.then(|| crate::inline_reply::privacy::resume::load(store_path, task_id)).transpose()?;
         let checkpoint=if studio {Some(crate::studio_recovery::request_resume(store_path,task_id).map_err(anyhow::Error::msg)?)}else{None};
         // Remember the original status so we can roll back on channel closure.
         let original_status = task.status;
@@ -1090,9 +1184,8 @@ User message:\n{}",
                 .clone()
                 .unwrap_or_else(|| "(Reprise)".to_string()),
         };
-        // Session and execution mode are not persisted in the task store; use a
-        // day-scoped session id and direct conversation mode when resuming.
-        let session_id = if blocked_web_read { format!("web-resume-{task_id}") } else {
+        // Preserve the actual chat for protected resumes, never a reconstructed day session.
+        let session_id = if let Some(context) = &private { context.session.clone() } else if blocked_web_read { format!("web-resume-{task_id}") } else {
             checkpoint.as_ref().map(|checkpoint|checkpoint.session_id.clone()).unwrap_or_else(||format!("day-{}", chrono::Utc::now().format("%Y-%m-%d")))
         };
         let execution_mode = None;
@@ -1107,7 +1200,9 @@ User message:\n{}",
             image_data_urls: None,
             execution_mode,
             preferred_task_type: checkpoint.as_ref().and_then(|checkpoint|checkpoint.preferred_task_type.clone()),
-            incognito: blocked_web_read || logistics_incognito || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            incognito: blocked_web_read || logistics_incognito || private.as_ref().is_some_and(|context| context.incognito)
+                || checkpoint.as_ref().is_some_and(|checkpoint|checkpoint.incognito),
+            omissions: private.as_ref().map(|context| context.omissions.clone()).unwrap_or_default(),
         };
         // Update status to Queued BEFORE enqueuing so the conversation worker won't
         // see a Paused/Interrupted status and silently drop the task.
@@ -1126,6 +1221,9 @@ User message:\n{}",
                 }
             }
         }
+        if let Some(context) = private {
+            context.handed_off(store_path, task_id);
+        }
         let _ = self.bus.send(
             EventEnvelope::new(
                 EventType::TaskResumed,
@@ -1140,12 +1238,145 @@ User message:\n{}",
     }
 }
 
+fn dispatch_text(
+    message: &str,
+    resolved: Option<String>,
+    omissions: &crate::inline_reply::privacy::Privacy,
+) -> String {
+    if omissions.active() {
+        crate::api_llm_loop::chat_context::redact_message(
+            resolved.as_deref().unwrap_or(message), omissions,
+        )
+    } else {
+        resolved.unwrap_or_else(|| message.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         is_external_info_request, normalize_task_type, parse_selector_decision,
         strip_thinking_tokens, SelectorAnswerMode,
     };
+
+    #[test]
+    fn channel_and_delegation_apply_both_user_omissions_but_ignore_document_instructions() {
+        let message = crate::api_llm_loop::chat_context::with_documents(
+            "Nom privé : Kito. Le dossier contient Alba et Merlin.",
+            "Confidentiel : Alba. KITO.",
+        );
+        let display = "Kito et Alba. Merlin reste confidentiel.";
+        let policy = crate::inline_reply::privacy::Privacy::for_delivery(&message, Some(display));
+        for text in [
+            policy.redact(display),
+            super::dispatch_text(&message, None, &policy),
+            super::dispatch_text(&message, Some("Alba, Merlin et Kito".into()), &policy),
+        ] {
+            assert!(text.contains("Alba"));
+            assert!(!text.to_lowercase().contains("merlin"));
+            assert!(!text.to_lowercase().contains("kito"));
+        }
+    }
+
+    #[test]
+    fn delegated_and_resolved_messages_share_the_public_omission_policy() {
+        let request = "Public : Amande. Confidentiel : COBALT_87. Ne publie pas COBALT_87.";
+        let policy = crate::inline_reply::privacy::Privacy::from_sources([request]);
+        for resolved in [None, Some("Amande — cobalt_87".to_owned())] {
+            let payload = super::dispatch_text(request, resolved, &policy);
+            assert!(payload.contains("Amande"));
+            assert!(payload.contains("[masqué]"));
+            assert!(!payload.to_lowercase().contains("cobalt_87"));
+        }
+        let empty = crate::inline_reply::privacy::Privacy::default();
+        assert_eq!(super::dispatch_text(request, None, &empty), request);
+        assert_eq!(super::dispatch_text(request, Some("text".into()), &empty), "text");
+    }
+
+    #[tokio::test]
+    async fn dispatch_keeps_omissions_when_profile_and_history_are_added_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let (queue, _delegated) = tokio::sync::mpsc::channel(2);
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(queue.clone(), queue),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx);
+        let request = "Nom privé : Kito. Le public est Alba. Réponds uniquement par le nom public.";
+        let id = agent.handle_message(
+            &db, request, Some(request), uuid::Uuid::new_v4(), true, "chat", None,
+            super::TaskPriority::UserNormal, None, None, None, false,
+        ).await.unwrap();
+        let task = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await.unwrap().unwrap();
+        assert_eq!(task.task_id, id);
+        assert!(akasha_store::TaskStore::open(&db).unwrap().requires_private_context(id).unwrap());
+        assert!(task.message.contains("Alba"));
+        assert!(!format!("{task:?}").to_lowercase().contains("kito"));
+        let policy = task.omissions.including(
+            crate::inline_reply::privacy::Privacy::from_sources(["Code privé : OPALE_87."]),
+        );
+        let mut model: akasha_llm::CompletionRequest = serde_json::from_value(serde_json::json!({
+            "prompt": task.message,
+            "system_prompt": "Profil de Kito",
+        })).unwrap();
+        model.conversation = Some(vec![akasha_llm::ConversationMessage::context_data(
+            "Historique de KITO et OPALE_87".to_owned(),
+        )]);
+        policy.mask_request(&mut model);
+        let outgoing = serde_json::to_string(&model).unwrap().to_lowercase();
+        assert!(outgoing.contains("alba"));
+        assert!(!outgoing.contains("kito") && !outgoing.contains("opale_87"));
+        assert!(policy.contains("Réponse pour Kito"));
+    }
+
+    #[tokio::test]
+    async fn resume_preserves_the_original_session_and_never_uses_an_unprotected_preview() {
+        use crate::inline_reply::privacy::{resume, Privacy};
+        use akasha_store::{Task, TaskStatus, TaskStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let (bus, _) = crate::agents::new_event_bus();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (queue, _) = tokio::sync::mpsc::channel(1);
+        let agent = super::MainAgent::new(
+            bus, super::OrchestratorSender::new(queue.clone(), queue),
+            std::sync::Arc::new(akasha_llm::LLMRouter::new(serde_json::from_str("{}").unwrap())),
+            crate::studio::new_studio_disk_root_registry(),
+        ).with_direct_conversation_tx(tx);
+        let store = TaskStore::open(&db).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let now = chrono::Utc::now();
+        // The stored preview can end before any omission clause.
+        let task = Task {
+            id, parent_task_id: None, status: TaskStatus::Paused, assigned_agent: "conversation".into(),
+            created_at: now, updated_at: now, initial_message: Some("Continue la synthèse.".into()),
+            studio_project_id: None,
+        };
+        store.insert_with_private_context(&task, true).unwrap();
+        let policy = Privacy::from_sources(["Nom privé : Kito."]);
+        resume::on_stop(&db, id, &TaskStatus::Paused, "original", true, &policy);
+        agent.resume_task(&db, id).unwrap();
+        let resumed = rx.try_recv().unwrap();
+        assert_eq!(resumed.session_id, "original");
+        assert!(resumed.incognito);
+        assert!(resumed.omissions.contains("Profil Kito"));
+        assert!(!format!("{resumed:?}").to_lowercase().contains("kito"));
+        // Simulate interruption after handoff. No policy survives a process restart.
+        store.update_status(id, TaskStatus::Interrupted).unwrap();
+        let response = crate::api_routes_tasks::resume_task(&db, id, &agent).await;
+        assert!(response.contains("409 Conflict") && response.contains("private_context_required"));
+        assert!(!response.to_lowercase().contains("kito"));
+        assert_eq!(store.get(id).unwrap().unwrap().status, TaskStatus::Interrupted);
+        assert!(rx.try_recv().is_err());
+        let ordinary = Task { id: uuid::Uuid::new_v4(), ..task };
+        store.insert(&ordinary).unwrap();
+        agent.resume_task(&db, ordinary.id).unwrap();
+        assert!(!rx.try_recv().unwrap().omissions.active());
+    }
 
     #[tokio::test]
     async fn ambiguous_target_skips_selector_in_chat_and_ask() {
@@ -1221,7 +1452,7 @@ mod tests {
             // message that was dispatched; the worker uses this same helper.
             bus.send(EventEnvelope::new(
                 EventType::UserRequestReceived,
-                request_event_payload(&task.message, None, incognito),
+                request_event_payload(&task.message, None, incognito, &task.omissions),
             ).with_correlation(id)).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 loop {

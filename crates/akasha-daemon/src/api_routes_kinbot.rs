@@ -98,34 +98,7 @@ pub async fn try_handle(
         ));
     }
     if method == "POST" && path == "/api/wakeups" {
-        let j = parse_json(body)?;
-        if cfg!(feature="consumer-beta") && j.get("confirmed").and_then(|value|value.as_bool())!=Some(true) {return Some(json_response("400 Bad Request",r#"{"error":"Confirmez le rappel avant son enregistrement"}"#));}
-        let session_id = j.get("session_id")?.as_str()?.to_string();
-        let message = j.get("message")?.as_str()?.to_string();
-        let fire_at = j
-            .get("fire_at")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(Utc::now);
-        let w = Wakeup {
-            id: Uuid::new_v4(),
-            session_id,
-            fire_at,
-            message,
-            status: "pending".into(),
-            created_by_task_id: j
-                .get("created_by_task_id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| Uuid::parse_str(s).ok()),
-            rrule: j.get("rrule").and_then(|v| v.as_str()).map(String::from),
-            created_at: Utc::now(),
-        };
-        let store = WakeupStore::open(ctx.store_path).ok()?;
-        store.insert(&w).ok()?;
-        return Some(json_response(
-            "200 OK",
-            &serde_json::json!({ "id": w.id }).to_string(),
-        ));
+        return Some(post_wakeup(ctx.store_path, body));
     }
     if method == "DELETE" && path.starts_with("/api/wakeups/") {
         let id = path.trim_start_matches("/api/wakeups/").trim();
@@ -454,6 +427,65 @@ pub fn insert_notification(
     }
 }
 
+fn post_wakeup(path: &Path, body: Option<&[u8]>) -> String {
+    let Some(j) = parse_json(body) else {
+        return json_response("400 Bad Request", r#"{"error":"invalid_json"}"#);
+    };
+    if cfg!(feature = "consumer-beta")
+        && j.get("confirmed").and_then(|value| value.as_bool()) != Some(true)
+    {
+        return json_response(
+            "400 Bad Request",
+            r#"{"error":"Confirmez le rappel avant son enregistrement"}"#,
+        );
+    }
+    let (Some(session_id), Some(message)) = (
+        j.get("session_id").and_then(|v| v.as_str()),
+        j.get("message").and_then(|v| v.as_str()),
+    ) else {
+        return json_response(
+            "400 Bad Request",
+            r#"{"error":"session_id_and_message_required"}"#,
+        );
+    };
+    // Valid past deadlines participate in catch-up. A missing or malformed
+    // instant must never create an immediate reminder.
+    let Some(fire_at) = j
+        .get("fire_at")
+        .and_then(|v| v.as_str())
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+    else {
+        return json_response(
+            "400 Bad Request",
+            r#"{"error":"invalid_fire_at","expected":"RFC3339"}"#,
+        );
+    };
+    let w = Wakeup {
+        id: Uuid::new_v4(),
+        session_id: session_id.to_owned(),
+        fire_at: fire_at.with_timezone(&Utc),
+        message: message.to_owned(),
+        status: "pending".into(),
+        created_by_task_id: j
+            .get("created_by_task_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok()),
+        rrule: j.get("rrule").and_then(|v| v.as_str()).map(String::from),
+        created_at: Utc::now(),
+    };
+
+    if WakeupStore::open(path)
+        .and_then(|store| store.insert(&w))
+        .is_err()
+    {
+        return json_response(
+            "500 Internal Server Error",
+            r#"{"error":"wakeup_write_failed"}"#,
+        );
+    }
+    json_response("200 OK", &serde_json::json!({ "id": w.id }).to_string())
+}
+
 fn parse_json(body: Option<&[u8]>) -> Option<serde_json::Value> {
     body.and_then(|b| serde_json::from_slice(b).ok())
 }
@@ -487,6 +519,42 @@ fn is_valid_dashboard_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_valid_dashboard_id, query_flag_enabled};
+
+    #[test]
+    fn wakeup_deadline_requires_a_real_instant_and_preserves_utc_offsets() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("reminders.db");
+        let store = super::WakeupStore::open(&db).unwrap();
+        let post =
+            |data: &serde_json::Value| super::post_wakeup(&db, Some(data.to_string().as_bytes()));
+        let mut data = json!({"confirmed":true,"session_id":"session","message":"test"});
+        assert!(post(&data).starts_with("HTTP/1.1 400"));
+        for invalid in [
+            json!(null),
+            json!(false),
+            json!(45),
+            json!(""),
+            json!("2025-02-29T12:00:00Z"),
+            json!("2028-02-29T12:00:00"),
+            json!("2028-07-14T26:00:00Z"),
+        ] {
+            data["fire_at"] = invalid;
+            assert!(post(&data).contains("invalid_fire_at"));
+        }
+        assert!(store.list_all().unwrap().is_empty());
+        for valid in ["2024-02-29T00:15:00.123+02:00", "2024-02-28T22:15:00.123Z"] {
+            data["fire_at"] = json!(valid);
+            assert!(post(&data).starts_with("HTTP/1.1 200"));
+        }
+        let rows = store.list_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].fire_at, rows[1].fire_at);
+        assert_eq!(
+            rows[0].fire_at.to_rfc3339(),
+            "2024-02-28T22:15:00.123+00:00"
+        );
+    }
 
     #[test]
     fn unread_filter_reads_query_string() {

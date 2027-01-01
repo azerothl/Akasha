@@ -5,6 +5,11 @@ use std::{sync::Arc, time::Duration};
 pub(crate) struct Guard {
     pub inner: Arc<dyn LLMProvider>,
 }
+enum Dispatch {
+    Complete,
+    Stream(std::sync::mpsc::Sender<String>),
+    PrivateDraft,
+}
 impl Guard {
     fn endpoint(&self) -> Option<String> {
         self.inner.endpoint().map(str::to_owned)
@@ -49,7 +54,7 @@ impl Guard {
         request: &CompletionRequest,
         timeout: Duration,
         model: Option<&str>,
-        tx: Option<std::sync::mpsc::Sender<String>>,
+        mode: Dispatch,
     ) -> Result<CompletionResponse, ProviderError> {
         self.check()?;
         let started = std::time::Instant::now();
@@ -83,9 +88,10 @@ impl Guard {
         if remaining.is_zero() {
             return Err(ProviderError::Timeout);
         }
-        let mut response = match tx {
-            Some(tx) => self.inner.complete_stream(final_request, remaining, model, tx).await?,
-            None => self.inner.complete(final_request, remaining, model).await?,
+        let mut response = match mode {
+            Dispatch::Stream(tx) => self.inner.complete_stream(final_request, remaining, model, tx).await?,
+            Dispatch::Complete => self.inner.complete(final_request, remaining, model).await?,
+            Dispatch::PrivateDraft => self.inner.complete_private_draft(final_request, remaining, model).await?,
         };
         let (input, output) = counts.into_inner().unwrap_or_else(|e| e.into_inner());
         if input > 0 || output > 0 {
@@ -124,7 +130,7 @@ impl LLMProvider for Guard {
         timeout: Duration,
         model: Option<&str>,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.dispatch(request, timeout, model, None).await
+        self.dispatch(request, timeout, model, Dispatch::Complete).await
     }
     async fn complete_stream(
         &self,
@@ -133,7 +139,15 @@ impl LLMProvider for Guard {
         model: Option<&str>,
         tx: std::sync::mpsc::Sender<String>,
     ) -> Result<CompletionResponse, ProviderError> {
-        self.dispatch(request, timeout, model, Some(tx)).await
+        self.dispatch(request, timeout, model, Dispatch::Stream(tx)).await
+    }
+    async fn complete_private_draft(
+        &self,
+        request: &CompletionRequest,
+        timeout: Duration,
+        model: Option<&str>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.dispatch(request, timeout, model, Dispatch::PrivateDraft).await
     }
 }
 

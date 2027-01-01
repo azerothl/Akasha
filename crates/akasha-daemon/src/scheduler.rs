@@ -58,20 +58,72 @@ pub async fn run_scheduler(
     orch_tx: mpsc::Sender<OrchestratorTask>,
     bus: crate::agents::EventBus,
 ) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(TICK_INTERVAL_SECS));
-    interval.tick().await;
-    loop {
-        interval.tick().await;
-        if let Err(e) = tick(&store_path, &orch_tx, &bus).await {
-            tracing::warn!(error = %e, "Scheduler tick failed");
-        }
-    }
+    run_with_sessions(store_path, orch_tx, bus, None).await;
 }
 
+pub(crate) async fn run_with_sessions(
+    store_path: PathBuf,
+    orch_tx: mpsc::Sender<OrchestratorTask>,
+    bus: crate::agents::EventBus,
+    sessions: Option<std::sync::Arc<crate::memory::ShortTermStore>>,
+) {
+    // A watch may wait for a long-running task or a full queue. Give
+    // reminders an independent clock and skip elapsed ticks on resume.
+    let schedules = async {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(TICK_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(e) =
+                process_schedules(&store_path, &orch_tx, &bus, sessions.as_deref()).await
+            {
+                tracing::warn!(error = %e, "Scheduler tick failed");
+            }
+        }
+    };
+    let reminders = async {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if let Err(e) =
+                process_due_wakeups(&store_path, &orch_tx, &bus, Utc::now(), sessions.as_deref())
+                    .await
+            {
+                tracing::warn!(error = %e, "Wakeup scan failed");
+            }
+        }
+    };
+    tokio::join!(reminders, schedules);
+}
+
+#[cfg(test)]
 async fn tick(
+    path: &PathBuf,
+    tx: &mpsc::Sender<OrchestratorTask>,
+    bus: &crate::agents::EventBus,
+) -> anyhow::Result<()> {
+    tick_with_sessions(path, tx, bus, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn tick_with_sessions(
     store_path: &PathBuf,
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
+    sessions: Option<&crate::memory::ShortTermStore>,
+) -> anyhow::Result<()> {
+    process_due_wakeups(store_path, orch_tx, bus, Utc::now(), sessions).await?;
+    process_schedules(store_path, orch_tx, bus, sessions).await
+}
+
+async fn process_schedules(
+    store_path: &PathBuf,
+    orch_tx: &mpsc::Sender<OrchestratorTask>,
+    bus: &crate::agents::EventBus,
+    sessions: Option<&crate::memory::ShortTermStore>,
 ) -> anyhow::Result<()> {
     let now = Utc::now();
 
@@ -213,6 +265,19 @@ async fn tick(
     // Only track runs whose send succeeded so we don't mark failed sends as Running.
     let mut successful_run_ids: Vec<uuid::Uuid> = Vec::new();
     for (run_id, task_id, message, session_id) in &pending {
+        if let Some(id) = session_id.strip_prefix(crate::temporal_chat::LOCAL_WATCH) {
+            let result = match Uuid::parse_str(id) {
+                Ok(watch) => crate::temporal_chat::run_local(store_path, watch, *run_id, *task_id, sessions, bus).await,
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                tracing::warn!(%run_id, %error, "Local search could not run");
+                if let Err(error) = crate::temporal_chat::fail_local(store_path, *run_id, *task_id) {
+                    tracing::warn!(%run_id, %error, "Local search outcome could not be recorded");
+                }
+            }
+            continue;
+        }
         if let Some(watch)=session_id.strip_prefix("consumer:watch:").and_then(|id|Uuid::parse_str(id).ok()) {
             let tasks=TaskStore::open(store_path)?;tasks.update_status(*task_id,TaskStatus::Running)?;tasks.update_assigned_agent(*task_id,"personal_watch")?;
             ScheduleStore::open(store_path)?.update_task_run_status(*run_id,TaskRunStatus::Running,Some(now),None)?;
@@ -228,6 +293,7 @@ async fn tick(
                 execution_mode: None,
                 preferred_task_type: None,
                 incognito: false,
+                omissions: Default::default(),
             })
             .await
         {
@@ -272,8 +338,6 @@ async fn tick(
         }
     }
 
-    process_due_wakeups(store_path, orch_tx, bus, now).await?;
-
     // Life layer: push completed schedule results to preferred channel (Telegram).
     if !notify_completed.is_empty() {
         let data_dir = store_path
@@ -305,18 +369,88 @@ async fn process_due_wakeups(
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
     now: chrono::DateTime<Utc>,
+    sessions: Option<&crate::memory::ShortTermStore>,
 ) -> anyhow::Result<()> {
-    let due = {
-        let store = WakeupStore::open(store_path)?;
-        store.list_pending_before(now)?
-    };
-    for w in due {
-        if cfg!(feature="consumer-beta") || w.session_id.starts_with("consumer:reminder:") {
-            WakeupStore::open(store_path)?.fire_notification(w.id,now)?;
-            continue;
+    let path = store_path.clone();
+    let tx = orch_tx.clone();
+    let events = bus.clone();
+    // Never hold the async runtime up while SQLite waits for a concurrent
+    // writer. Commit all due notifications before delivering to chat.
+    let fired =
+        tokio::task::spawn_blocking(move || dispatch_wakeups(&path, &tx, &events, now)).await??;
+    for reminder in fired {
+        reminder.send(store_path, sessions, bus).await;
+    }
+    Ok(())
+}
+
+fn dispatch_wakeups(
+    store_path: &std::path::Path,
+    orch_tx: &mpsc::Sender<OrchestratorTask>,
+    bus: &crate::agents::EventBus,
+    now: chrono::DateTime<Utc>,
+) -> anyhow::Result<Vec<crate::temporal_chat::ReminderDelivery>> {
+    let mut store = WakeupStore::open(store_path)?;
+    let mut fired = Vec::new();
+    let mut agent_fired = false;
+    for w in store.list_pending_before(now)? {
+        let consumer =
+            cfg!(feature = "consumer-beta") || w.session_id.starts_with("consumer:reminder:");
+        let agent = if consumer {
+            None
+        } else {
+            // A full queue is retried on the next scan, without blocking
+            // unrelated reminders or marking the wakeup as delivered.
+            let Ok(permit) = orch_tx.try_reserve() else {
+                tracing::debug!(wakeup_id=%w.id, "Wakeup deferred before claim");
+                continue;
+            };
+            Some((permit, Uuid::new_v4()))
+        };
+        let delivery = if w.session_id.starts_with(crate::temporal_chat::REMINDER) {
+            match crate::temporal_chat::ReminderDelivery::prepare(store_path, w.id) {
+                Ok(delivery) => Some(delivery),
+                Err(_) => {
+                    tracing::warn!(wakeup_id=%w.id, "Chat reminder plan unavailable, retrying later");
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let started = std::time::Instant::now();
+        let result = match &agent {
+            None => store.fire_notification(w.id, now),
+            Some((_, task_id)) => store.fire_agent_notification(w.id, now, *task_id),
+        };
+        match result {
+            Err(e) => {
+                tracing::warn!(wakeup_id=%w.id,error=%e,"Wakeup failed, leaving pending for retry");
+                continue;
+            }
+            Ok(false) => continue,
+            Ok(true) => {}
         }
-        let task_id = Uuid::new_v4();
+        tracing::debug!(wakeup_id=%w.id, agent=agent.is_some(), elapsed_ms=started.elapsed().as_millis() as u64, delay_ms=(now-w.fire_at).num_milliseconds(), "Wakeup persisted");
+        let Some((permit, task_id)) = agent else {
+            if let Some(delivery) = delivery {
+                fired.push(delivery);
+            }
+            continue;
+        };
+        agent_fired = true;
         let msg = format!("[Agent wakeup] {}", w.message);
+        permit.send(OrchestratorTask {
+            task_id,
+            message: msg.clone(),
+            session_id: w.session_id.clone(),
+            image_data_urls: None,
+            execution_mode: None,
+            preferred_task_type: None,
+            incognito: false,
+            omissions: Default::default(),
+        });
+        tracing::debug!(wakeup_id=%w.id, %task_id, "Wakeup enqueued");
         let _ = bus.send(
             EventEnvelope::new(
                 EventType::ProgressUpdate,
@@ -329,28 +463,13 @@ async fn process_due_wakeups(
             )
             .with_correlation(task_id),
         );
-        let _ = orch_tx
-            .send(OrchestratorTask {
-                task_id,
-                message: msg.clone(),
-                session_id: w.session_id.clone(),
-                image_data_urls: None,
-                execution_mode: None,
-                preferred_task_type: None,
-                incognito: false,
-            })
-            .await;
-        let store = WakeupStore::open(store_path)?;
-        store.mark_fired(&w.id)?;
-        crate::api_routes_kinbot::insert_notification(
-            store_path,
-            "agent_wakeup",
-            "Rappel agent",
-            &w.message,
-            Some(task_id),
-        );
     }
-    Ok(())
+    if agent_fired {
+        if let Ok(store) = akasha_store::platform_extras::NotificationStore::open(store_path) {
+            let _ = store.purge_older_than_days(30);
+        }
+    }
+    Ok(fired)
 }
 
 /// Terminal schedule exits for Life layer notify + P6-B3 cron watch wakeups.
@@ -508,6 +627,92 @@ fn due_slots_interval(
 
 #[cfg(test)]
 mod tests {
+    use akasha_store::platform_extras::{NotificationStore, Wakeup};
+
+    fn reminder(session: &str, at: chrono::DateTime<Utc>) -> Wakeup {
+        Wakeup {
+            id: Uuid::new_v4(),
+            session_id: session.to_owned(),
+            fire_at: at,
+            message: session.to_owned(),
+            status: "pending".into(),
+            created_by_task_id: None,
+            rrule: None,
+            created_at: at,
+        }
+    }
+
+    #[tokio::test]
+    async fn wakeup_failure_rolls_back_without_blocking_others() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wakeups.db");
+        let store = WakeupStore::open(&path)?;
+        let db = akasha_store::memory_protection::open_connection(&path)?;
+        let notifications = NotificationStore::open(&path)?;
+        let now = Utc::now();
+        let bad = reminder("consumer:reminder:retry", now - Duration::minutes(2));
+        let next = reminder("consumer:reminder:next", now);
+        store.insert(&bad)?;
+        store.insert(&next)?;
+        // Fail after INSERT to exercise rollback. A malformed third record
+        // must not abort the scan either.
+        db.execute_batch(
+            "CREATE TRIGGER fail_one BEFORE UPDATE ON wakeups
+             WHEN OLD.session_id='consumer:reminder:retry'
+             BEGIN SELECT RAISE(ABORT,'retry'); END;
+             INSERT INTO wakeups(id,session_id,fire_at,message,created_at)
+             VALUES('bad','invalid','0000','x','0000');",
+        )?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        process_due_wakeups(&path, &tx, &bus, now, None).await?;
+        let pending = store.list_pending_before(now)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, bad.id);
+        let first = notifications.list(false, 10)?;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, next.id);
+        db.execute_batch("DROP TRIGGER fail_one;")?;
+        for _ in 0..2 {
+            process_due_wakeups(&path, &tx, &bus, now, None).await?;
+        }
+        let all = notifications.list(false, 10)?;
+        assert_eq!(all.len(), 2);
+        assert!(all
+            .iter()
+            .any(|r| r.id == bad.id && r.type_ == "consumer_reminder_late"));
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[cfg(not(feature = "consumer-beta"))]
+    #[tokio::test]
+    async fn full_agent_queue_defers_only_agent_wakeups() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("wakeups.db");
+        let store = WakeupStore::open(&path)?;
+        let now = Utc::now();
+        store.insert(&reminder("agent", now - Duration::seconds(1)))?;
+        store.insert(&reminder("consumer:reminder:user", now))?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        let reserved = tx.try_reserve().unwrap();
+        dispatch_wakeups(&path, &tx, &bus, now)?;
+        let pending = store.list_pending_before(now)?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].session_id, "agent");
+        drop(reserved);
+        dispatch_wakeups(&path, &tx, &bus, now)?;
+        let task = rx.try_recv().unwrap();
+        assert_eq!(task.session_id, "agent");
+        dispatch_wakeups(&path, &tx, &bus, now)?;
+        assert!(rx.try_recv().is_err());
+        let all = NotificationStore::open(&path)?.list(false, 10)?;
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|r| r.task_id == Some(task.task_id)));
+        Ok(())
+    }
+
     #[test]
     fn manual_and_automatic_runs_resolve_the_same_message_and_session() {
         let now=chrono::Utc::now();let id=uuid::Uuid::new_v4();
