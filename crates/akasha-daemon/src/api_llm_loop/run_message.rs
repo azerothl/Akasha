@@ -818,7 +818,7 @@ pub(crate) async fn run_message_via_llm(
     if personal.is_none() && short_route {
         let _poll = task_usage_store.as_ref().and_then(|store| store.direct_replies.begin(task_id));
         crate::short_answer::run(&bus, &llm_router, &store_path, task_id, &message, &session_id,
-            short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref(), inline_contract).await;
+            short_term.as_deref().filter(|_| !incognito), task_usage_store.as_deref(), inline_contract, dispatch_ms).await;
         notify_task_completion(&task_completion_registry, task_id).await;
         return;
     }

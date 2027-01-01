@@ -1,5 +1,6 @@
 //! Tool-free answers on the ordinary conversation worker.
 mod document;
+mod stages;
 
 use std::{
     path::Path,
@@ -394,7 +395,7 @@ fn stream_delta(bus: &EventBus, path: &Path, task_id: Uuid, delta: &str, text: &
     if delta.is_empty() {
         return;
     }
-    if let Ok(store) = TaskStore::open(path) {
+    if let Ok(store) = TaskStore::for_task(path, task_id) {
         let _ = store.insert_event(
             task_id,
             "assistant_text_delta",
@@ -460,7 +461,7 @@ async fn generate(
     };
 
     let pinned = document.as_ref().map(|budget| budget.route.clone());
-    if let Ok(store) = TaskStore::open(path) {
+    if let Ok(store) = TaskStore::for_task(path, task_id) {
         let _ = store.insert_event(
             task_id,
             "llm_call_started",
@@ -543,7 +544,7 @@ async fn generate(
             || finished.is_some_and(|r| r.done_reason.as_deref() == Some("length"))
             || matches!(&response, Ok(Err(e)) if crate::inline_reply::review::incomplete_text(request, e));
     }
-    if let Ok(store) = TaskStore::open(path) {
+    if let Ok(store) = TaskStore::for_task(path, task_id) {
         let performance = finished.map(akasha_llm::CompletionResponse::performance);
         let usage = finished.and_then(|r| r.usage.as_ref());
         let mut event = json!({
@@ -607,7 +608,9 @@ pub(crate) async fn run(
     memory: Option<&ShortTermStore>,
     usage_store: Option<&crate::api::TaskUsageStore>,
     inline_contract: bool,
+    dispatch_ms: Option<u64>,
 ) {
+    let mut stages = stages::Stages::start();
     if !crate::document_import::active(path, task_id) {
         return;
     }
@@ -749,8 +752,11 @@ pub(crate) async fn run(
         let review = inline
             .as_ref()
             .filter(|reply| local_route && reply.reviewable());
-        let checked_input = review
-            .filter(|_| !privacy.active() && buffer && prefix.is_none())
+        let private = review.filter(|_| !privacy.active() && buffer && prefix.is_none());
+        let calculation = private.and_then(|reply| reply.calculation_input(question, &request));
+        stages.calculation = calculation.is_some();
+        let checked_input = private
+            .filter(|_| calculation.is_none())
             .and_then(|reply| reply.checked_input(question, &request));
         // Only a local, buffered bundle may use the two existing calls to
         // compute common facts and then write the deliverables. The second
@@ -780,6 +786,7 @@ pub(crate) async fn run(
             first
         });
         model_turns = 1;
+        stages.begin_call(model_turns);
         let Some(mut response) = generate(
             bus,
             router,
@@ -788,7 +795,9 @@ pub(crate) async fn run(
             session_id,
             usage_store,
             &plan,
-            bundle_request.as_ref().or(checked_input.as_ref()).unwrap_or(&request),
+            bundle_request.as_ref()
+                .or_else(|| calculation.as_ref().map(|(req, _)| req))
+                .or(checked_input.as_ref()).unwrap_or(&request),
             prefix.as_deref(),
             buffer,
             review.is_some(),
@@ -799,6 +808,15 @@ pub(crate) async fn run(
         else {
             return;
         };
+        stages.end_call(model_turns);
+        if let Some((_, calc)) = &calculation {
+            response = response.map(|raw| {
+                let slot = raw.contains("@{");
+                let public = calc.finish(raw);
+                stages.verified_expression = slot && public.is_some();
+                public.unwrap_or_default()
+            });
+        }
         if checked_input.is_some() {
             // A malformed envelope must not release verification text.
             // Reuse the normal review budget with the original input.
@@ -844,12 +862,22 @@ pub(crate) async fn run(
                     Some(plan) => plan.writer(&request, draft, &privacy),
                     None => (crate::inline_reply::review::check_request(&request, draft, &privacy), None),
                 };
+                stages.reason = Some(if interrupted {
+                    "incomplete"
+                } else if bundle.is_some() {
+                    prepared.as_ref().and_then(|data| data.repair_reason()).unwrap_or("assembly")
+                } else if draft.is_empty() {
+                    "missing_field"
+                } else {
+                    "answer_format"
+                });
                 let repair = document_budget.as_ref().zip(bundle_request.as_ref())
                     .map_or(Ok(()), |(budget, first)| budget.repair(first, &mut check));
                 let checked = if let Err(reason) = repair {
                     Err(reason.to_owned())
                 } else {
                     model_turns += 1;
+                    stages.begin_call(model_turns);
                     let Some(checked) = generate(
                         bus,
                         router,
@@ -869,16 +897,40 @@ pub(crate) async fn run(
                     else {
                         return;
                     };
+                    stages.end_call(model_turns);
                     checked
                 };
                 response = match bundle.as_ref() {
                     Some(job) => checked.and_then(|text| {
-                        let result = job.reviewed(&job.decode(text), prepared);
-                        tracing::debug!(accepted = result.is_some(), "Document repair");
-                        result.ok_or_else(||
-                            "Les blocs générés sont incomplets ou incompatibles.".to_owned())
+                        let decoded = job.decode(text);
+                        let repeated = !interrupted && prepared.is_none()
+                            && !draft.is_empty() && decoded.trim() == draft.trim();
+                        // A partial repair has a different contract. Never discard it
+                        // merely because it looks like the earlier full submission.
+                        let result = if repeated { None } else {
+                            job.reviewed(&decoded, prepared.clone())
+                        };
+                        stages.repeated = result.is_none() && (repeated || prepared.as_ref()
+                            .is_some_and(|p| job.repeated_failure(&decoded, p)));
+                        tracing::debug!(accepted = result.is_some(), repeated = stages.repeated, "Document repair");
+                        result.ok_or_else(|| {
+                            if stages.repeated {
+                                "La correction conserve le même défaut de validation.".to_owned()
+                            } else {
+                                "Les blocs générés sont incomplets ou incompatibles.".to_owned()
+                            }
+                        })
                     }),
-                    _ => checked,
+                    _ => checked.and_then(|text| {
+                        if calculation.is_some() && crate::inline_reply::review::Calculation::internal(&text) {
+                            return Err("Le calcul n’a pas pu être vérifié.".to_owned());
+                        }
+                        // A second violation of an explicit machine-checkable
+                        // format is observable even when the words have changed.
+                        stages.repeated = !draft.is_empty() && review.is_some_and(|r|
+                            r.same_format_defect(question, draft, &text));
+                        Ok(text)
+                    }),
                 };
             }
         }
@@ -911,7 +963,7 @@ pub(crate) async fn run(
     } else {
         "generation_failed"
     };
-    let (status, outcome) = match result {
+    let (status, mut outcome) = match result {
         Ok(response) => (
             TaskStatus::Completed,
             json!({"response":response,"result":"succeeded","termination_reason":"success","acceptance_verified":verified,"model_turns":model_turns}),
@@ -921,8 +973,9 @@ pub(crate) async fn run(
             json!({"response":error,"reason":error,"result":"failed","termination_reason":failure_reason,"acceptance_verified":false,"model_turns":model_turns}),
         ),
     };
+    outcome["short_answer_timing"] = stages.report(model_turns, dispatch_ms);
     let finalized =
-        TaskStore::open(path).and_then(|store| store.finalize_outcome(task_id, status, outcome));
+        TaskStore::for_task(path, task_id).and_then(|store| store.finalize_outcome(task_id, status, outcome));
     let (status, outcome) = match finalized {
         Ok(finalized) => finalized,
         Err(error) => {

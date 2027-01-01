@@ -110,6 +110,21 @@ impl TaskStore {
         )?)
     }
 
+    /// Open an existing task after dispatch. The dispatcher has already run
+    /// migrations. Do not repeat schema initialization for each stream event.
+    /// Always recheck memory protection, including across provider awaits.
+    pub fn for_task(path: impl AsRef<Path>, id: Uuid) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        anyhow::ensure!(path.is_file(), "missing task store");
+        let conn = Self::connect(path)?;
+        conn.query_row(
+            "SELECT 1 FROM tasks WHERE id = ?1",
+            [id.to_string()],
+            |_| Ok(()),
+        )?;
+        Ok(Self { conn })
+    }
+
     pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let conn = Self::connect(path)?;
         // WAL: readers (API) can proceed while the writer persists; reduces "database is locked" vs rollback journal.
@@ -711,6 +726,33 @@ mod tests {
         assert_eq!(events[0].event_type, "studio_ticket_link");
         assert_eq!(events[0].payload.as_ref(), Some(&link));
         assert_eq!(events.last().unwrap().event_type, "tool_call_finished");
+    }
+
+    #[test]
+    fn dispatched_tasks_reopen_without_migrations_or_implicit_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let id = Uuid::new_v4();
+        assert!(TaskStore::for_task(&db, id).is_err());
+        assert!(!db.exists());
+        let initial = TaskStore::open(&db).unwrap();
+        assert!(TaskStore::for_task(&db, id).is_err());
+        initial.insert(&Task {
+            id,
+            parent_task_id: None,
+            status: TaskStatus::Running,
+            assigned_agent: "conversation".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            initial_message: None,
+            studio_project_id: None,
+        }).unwrap();
+        let store = TaskStore::for_task(&db, id).unwrap();
+        store.insert_event(id, "stage", None, &Utc::now().to_rfc3339()).unwrap();
+        assert!(initial.has_event(id, "stage").unwrap());
+        initial.finalize_outcome(id, TaskStatus::Cancelled, serde_json::json!({})).unwrap();
+        let (actual, _) = store.finalize_outcome(id, TaskStatus::Completed, serde_json::json!({})).unwrap();
+        assert_eq!(actual, TaskStatus::Cancelled);
     }
 
     #[test]

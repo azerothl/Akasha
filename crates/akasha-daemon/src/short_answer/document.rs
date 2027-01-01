@@ -276,12 +276,19 @@ mod tests {
                 None,
                 Some(&usage),
                 true,
+                Some(12),
             ),
         )
         .await
         .unwrap();
         let outcome = db.get_outcome(id).unwrap().unwrap();
         assert_eq!(outcome["model_turns"], 2, "{outcome}");
+        let timing = &outcome["short_answer_timing"];
+        assert_eq!(timing["dispatch_ms"], 12);
+        assert!(timing["retry_reason"].is_string());
+        assert!(timing["repair_us"].as_u64().unwrap() > 0);
+        assert!(timing["first_us"].as_u64().unwrap() > 0);
+        assert!(!timing.to_string().contains("DRAFT_ONLY"));
         let events = db.get_events(id).unwrap();
         assert!(events
             .iter()
