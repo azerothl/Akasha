@@ -1334,6 +1334,9 @@ pub async fn handle_studio_route(
                     }
                 }
             }
+            if apply_ticket_evidence(&mut ticket, &body_v).is_err() {
+                return Some(json_response("422 Unprocessable Entity", r#"{"error":"evidence_invalid"}"#));
+            }
             let mut recovered_execution: Option<(String, Option<String>)> = None;
             if body_v
                 .get("recover_stuck_execution")
