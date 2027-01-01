@@ -102,14 +102,21 @@ pub struct EmbeddedStatus {
 
 #[derive(Clone)]
 pub struct EmbeddedLlm {
-    _marker: std::marker::PhantomData<()>,
+    require_full_prompt: bool,
 }
 
 impl EmbeddedLlm {
     pub fn new() -> Self {
         Self {
-            _marker: std::marker::PhantomData,
+            require_full_prompt: false,
         }
+    }
+
+    /// Require the GGUF backend to admit the complete tokenized prompt.
+    /// This is per instance/request, never a global environment change.
+    pub fn with_full_prompt_required(mut self, required: bool) -> Self {
+        self.require_full_prompt = required;
+        self
     }
 
     pub fn complete(
@@ -176,6 +183,7 @@ impl EmbeddedLlm {
                     max_tokens,
                     temperature,
                     thinking_enabled,
+                    self.require_full_prompt,
                 );
             }
         }
@@ -187,6 +195,7 @@ impl EmbeddedLlm {
             max_tokens,
             temperature,
             thinking_enabled,
+            self.require_full_prompt,
             &mut metrics,
         )?;
         metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
@@ -259,6 +268,7 @@ impl EmbeddedLlm {
                     max_tokens,
                     temperature,
                     thinking_enabled,
+                    self.require_full_prompt,
                     on_chunk,
                 );
             }
@@ -272,6 +282,7 @@ impl EmbeddedLlm {
             temperature,
             on_chunk,
             thinking_enabled,
+            self.require_full_prompt,
             &mut metrics,
         )?;
         metrics.total_duration_ns = Some(started.elapsed().as_nanos() as u64);
@@ -491,12 +502,17 @@ fn dispatch_complete(
     max_tokens: Option<usize>,
     temperature: Option<f64>,
     _thinking_enabled: bool,
+    _require_full_prompt: bool,
     _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String> {
     match backend {
         #[cfg(feature = "llama-cpp")]
         config::ResolvedBackend::LlamaCpp(path) => {
-            llama_cpp_backend::complete(path, prompt, max_tokens, temperature)
+            if _require_full_prompt {
+                llama_cpp_backend::complete_with_reasoning(path, prompt, max_tokens, temperature, _thinking_enabled, true).map(|result| result.text)
+            } else {
+                llama_cpp_backend::complete(path, prompt, max_tokens, temperature)
+            }
         }
         #[cfg(feature = "candle")]
         config::ResolvedBackend::Candle => {
@@ -518,6 +534,7 @@ fn dispatch_complete_stream<F>(
     temperature: Option<f64>,
     on_chunk: F,
     _thinking_enabled: bool,
+    _require_full_prompt: bool,
     _metrics: &mut EmbeddedInferenceMetrics,
 ) -> Result<String>
 where
@@ -526,7 +543,11 @@ where
     match backend {
         #[cfg(feature = "llama-cpp")]
         config::ResolvedBackend::LlamaCpp(path) => {
-            llama_cpp_backend::complete_stream(path, prompt, max_tokens, temperature, on_chunk)
+            if _require_full_prompt {
+                llama_cpp_backend::complete_stream_with_reasoning(path, prompt, max_tokens, temperature, _thinking_enabled, true, on_chunk).map(|result| result.text)
+            } else {
+                llama_cpp_backend::complete_stream(path, prompt, max_tokens, temperature, on_chunk)
+            }
         }
         #[cfg(feature = "candle")]
         config::ResolvedBackend::Candle => candle_backend::complete_stream(

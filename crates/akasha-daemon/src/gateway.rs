@@ -157,11 +157,9 @@ fn channel_hook_payload(envelope: &MessageEnvelope) -> Option<String> {
         return None;
     }
     let visible = envelope.display_request.as_deref();
-    let display = crate::api_llm_loop::chat_context::split_input(
-        visible.unwrap_or(&envelope.raw_message),
-        true,
-    )
-    .request;
+    let display = crate::api_llm_loop::chat_context::observable_request(
+        &envelope.raw_message, visible, envelope.incognito,
+    )?;
     let privacy = crate::inline_reply::privacy::Privacy::for_delivery(&envelope.raw_message, visible);
     let preview: String = privacy.redact(display).chars().take(800).collect();
     Some(
