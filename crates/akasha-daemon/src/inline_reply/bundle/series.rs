@@ -11,7 +11,7 @@ Type hbar ou vbar pour les barres horizontales ou verticales, hdot ou vdot pour 
 // Only a single series declaration can fill a plot slot. Convert the
 // compact header to the same checked layout used by two-line drawings.
 // In particular no labels or measurements can be supplied in the plan.
-pub(super) fn plan(tag: &str, data: &str, body: &str) -> Option<String> {
+pub(super) fn plan(tag: &str, data: &str, body: &str, spec: &str) -> Option<String> {
     if body.len() > 1024 {
         return None;
     }
@@ -24,7 +24,7 @@ pub(super) fn plan(tag: &str, data: &str, body: &str) -> Option<String> {
         fields.next();
     }
     let description = fields.collect::<Vec<_>>().join(" ");
-    render(tag, data, &format!("svg {w} {h}\nplot {description}"))
+    project(tag, data, &format!("svg {w} {h}\nplot {description}"), spec)
 }
 
 pub(super) fn declared(body: &str) -> bool {
@@ -179,7 +179,12 @@ impl<'a> Layout<'a> {
 
 // Never splice an element fragment into another drawing. A malformed
 // declaration or an out-of-bounds point rejects the whole projection.
-pub(super) fn render(tag: &str, data: &str, body: &str) -> Option<String> {
+#[cfg(test)]
+fn render(tag: &str, data: &str, body: &str) -> Option<String> {
+    project(tag, data, body, "")
+}
+
+pub(super) fn project(tag: &str, data: &str, body: &str, spec: &str) -> Option<String> {
     if data.len() > 16384 || body.len() > 1024 {
         return None;
     }
@@ -190,6 +195,33 @@ pub(super) fn render(tag: &str, data: &str, body: &str) -> Option<String> {
     }
     let (w, h) = (number(canvas.next()?)?, number(canvas.next()?)?);
     let series = Layout::parse(lines.next()?)?;
+    // Explicit, unquoted assignments are constraints, even if the
+    // declaration is provided on the legacy fenced path or during repair.
+    static ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(scale|size|origin)\s*=\s*([0-9]+)\b").unwrap()
+    });
+    let plain = super::super::QUOTED.replace_all(spec, " ");
+    for field in ATTR.captures_iter(&plain) {
+        let end = field.get(2)?.end();
+        if plain[end..]
+            .strip_prefix(['.', ','])
+            .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        let actual = match field[1].to_ascii_lowercase().as_str() {
+            "scale" => series.scale,
+            "size" => series.size,
+            "origin" => series.origin,
+            _ => return None,
+        };
+        if number(&field[2])? != actual {
+            return None;
+        }
+    }
+    if vector::canvas(spec).is_some_and(|dims| dims != (w, h)) {
+        return None;
+    }
     if canvas.next().is_some() || lines.next().is_some() {
         return None;
     }
@@ -308,6 +340,14 @@ mod tests {
             }
             assert!(render("json", &json.replace(":8", ":4294967295"), &spec).is_none());
         }
+    }
+
+    #[test]
+    fn explicit_chart_constraints_are_checked_before_projection() {
+        assert!(project("csv", CSV, CHART, "scale=7").is_some());
+        assert!(project("csv", CSV, CHART, "scale=9").is_none());
+        assert!(project("csv", CSV, CHART, "origine « scale=9 »").is_some());
+        assert!(project("csv", CSV, CHART, "scale=7, size=1").is_none());
     }
 
     #[test]

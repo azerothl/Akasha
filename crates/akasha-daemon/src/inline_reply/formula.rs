@@ -1,11 +1,12 @@
 //! Evaluate exact integer expressions in the optional working note.
 //! This accepts neither instructions nor executable code. Definitions are
 //! local to a single note, in order, and cannot be redefined.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Formula<'a> {
     rest: &'a str,
     names: &'a BTreeMap<&'a str, i64>,
+    inputs: Option<&'a BTreeSet<i64>>,
 }
 
 impl Formula<'_> {
@@ -15,6 +16,42 @@ impl Formula<'_> {
             return true;
         }
         false
+    }
+
+    // Numeric functions accept only bounded lists of exact expressions.
+    // The alternate separator lets comma-delimited tables use the same grammar.
+    fn aggregate(&mut self, token: &str, depth: usize) -> Option<i64> {
+        let mut values = Vec::new();
+        loop {
+            if values.len() == 64 {
+                return None;
+            }
+            values.push(self.parse(0, depth + 1)?);
+            if self.take(')') {
+                break;
+            }
+            if !self.take('|') && !self.take(',') {
+                return None;
+            }
+        }
+        let n = values.len();
+        let sum = || values.iter().copied().try_fold(0i64, i64::checked_add);
+        match token.to_ascii_lowercase().as_str() {
+            "min" => values.into_iter().min(),
+            "max" => values.into_iter().max(),
+            "count" => Some(n as i64),
+            "sum" => sum(),
+            "avg" => exact_quotient(sum()?, n as i64),
+            "median" => {
+                values.sort_unstable();
+                if n % 2 == 1 {
+                    Some(values[n / 2])
+                } else {
+                    exact_quotient(values[n / 2 - 1].checked_add(values[n / 2])?, 2)
+                }
+            }
+            _ => None,
+        }
     }
 
     fn parse(&mut self, min: u8, depth: usize) -> Option<i64> {
@@ -36,10 +73,19 @@ impl Formula<'_> {
                 .unwrap_or(s.len());
             let token = &s[..at];
             self.rest = &s[at..];
-            token
-                .parse::<i64>()
-                .ok()
-                .or_else(|| self.names.get(token).copied())?
+            if token.starts_with(char::is_alphabetic) && self.take('(') {
+                self.aggregate(token, depth)?
+            } else if let Ok(value) = token.parse::<i64>() {
+                if self
+                    .inputs
+                    .is_some_and(|s| value > 1 && !s.contains(&value))
+                {
+                    return None;
+                }
+                value
+            } else {
+                *self.names.get(token)?
+            }
         };
         loop {
             let Some(op) = self.rest.trim_start().chars().next() else {
@@ -59,13 +105,20 @@ impl Formula<'_> {
                 '+' => n.checked_add(rhs),
                 '-' => n.checked_sub(rhs),
                 '*' | '×' => n.checked_mul(rhs),
-                '/' if n.checked_rem(rhs)? == 0 => n.checked_div(rhs),
+                '/' => exact_quotient(n, rhs),
                 '%' if n >= 0 && rhs > 0 => n.checked_rem(rhs),
                 _ => None,
             }?;
         }
         Some(n)
     }
+}
+
+fn exact_quotient(a: i64, b: i64) -> Option<i64> {
+    if a.checked_rem(b)? != 0 {
+        return None;
+    }
+    a.checked_div(b)
 }
 
 /// Standalone expression for a numeric slot. No bindings, code or state.
@@ -75,10 +128,27 @@ pub(super) fn integer(expr: &str) -> Option<i64> {
 
 /// Shared by numeric slots bound to one validated source table.
 pub(super) fn bound_integer(expr: &str, names: &BTreeMap<&str, i64>) -> Option<i64> {
+    calculate(expr, names, None)
+}
+
+/// Reject invented operands at the boundary between raw inputs and a document.
+pub(super) fn grounded(expr: &str, inputs: &BTreeSet<i64>) -> Option<i64> {
+    calculate(expr, &BTreeMap::new(), Some(inputs))
+}
+
+fn calculate(
+    expr: &str,
+    names: &BTreeMap<&str, i64>,
+    inputs: Option<&BTreeSet<i64>>,
+) -> Option<i64> {
     if expr.len() > 96 {
         return None;
     }
-    let mut formula = Formula { rest: expr, names };
+    let mut formula = Formula {
+        rest: expr,
+        names,
+        inputs,
+    };
     let value = formula.parse(0, 0)?;
     formula.rest.trim().is_empty().then_some(value)
 }
@@ -111,6 +181,7 @@ pub(super) fn evaluate(note: &str) -> Option<String> {
         let mut formula = Formula {
             rest: expr,
             names: &names,
+            inputs: None,
         };
         let value = formula.parse(0, 0)?;
         if !formula.rest.trim().is_empty() {
@@ -130,6 +201,29 @@ pub(super) fn evaluate(note: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_functions_use_the_same_checked_arithmetic_and_grounding() {
+        let inputs = BTreeSet::from([5, 7, 9, 13]);
+        assert_eq!(grounded("sum(5|7|9)-max(5,9)", &inputs), Some(12));
+        assert_eq!(grounded("median(13|5|9|7)+min(5|9)", &inputs), Some(13));
+        assert_eq!(grounded("AVG(5,9)*count(13,5,9)", &inputs), Some(21));
+        assert_eq!(grounded("median(5|9|7)", &inputs), Some(7));
+        for expr in [
+            "avg(5|0)",
+            "x(7)",
+            "sum(7,)",
+            "sum(7|12)",
+            "min()",
+            "5+4",
+            "median(0,9)",
+            "sum(5||9)",
+        ] {
+            assert_eq!(grounded(expr, &inputs), None, "{expr}");
+        }
+        assert_eq!(integer("sum(9223372036854775807|1)"), None);
+        assert!(integer(&format!("{}1{}", "max(".repeat(17), ")".repeat(17))).is_none());
+    }
+
     #[test]
     fn expressions_are_exact_and_scoped_to_one_note() {
         let text=evaluate("hauteur=3; longueur=2+5*4\nsurface=hauteur × (longueur-2)\nreste=surface%10\nquart=-12/4").unwrap();

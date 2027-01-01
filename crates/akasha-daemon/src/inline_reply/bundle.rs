@@ -1,6 +1,7 @@
 //! Generic fenced deliverables. Extract a presentation contract from the
 //! current turn only. No subject vocabulary, answer keys or formulas here.
 mod consistency;
+mod inputs;
 mod linked;
 mod series;
 mod sheet;
@@ -106,6 +107,7 @@ pub(crate) struct Bundle<'a> {
     parts: Vec<&'a str>,
     split: bool,
     formulas: bool,
+    inputs: inputs::Inputs,
 }
 
 impl<'a> Bundle<'a> {
@@ -157,6 +159,7 @@ impl<'a> Bundle<'a> {
             parts,
             split: false,
             formulas: false,
+            inputs: inputs::Inputs::default(),
         })
     }
 
@@ -204,6 +207,10 @@ impl<'a> Bundle<'a> {
                 .as_deref()
                 .is_some_and(|s| s.contains(super::vector::CALC))
             && request.conversation.is_none();
+        if job.formulas {
+            job.inputs =
+                inputs::Inputs::read(&privacy.redact(job.source), &privacy.redact(&reply.history));
+        }
         Some(job)
     }
 
@@ -341,7 +348,15 @@ impl<'a> Bundle<'a> {
     }
 
     fn source_block<'b>(&self, tag: &'b str, original: &'b str) -> Option<Prepared<'b>> {
-        let body = if self.formulas {
+        let verify = self.linked() && self.inputs.measured();
+        let body = if verify && tag.eq_ignore_ascii_case("json") {
+            self.inputs.json(original)?
+        } else if self.formulas {
+            if verify && tag.eq_ignore_ascii_case("csv") {
+                self.inputs.check_csv(original)?;
+            } else if self.inputs.measured() {
+                self.inputs.check_expressions(original)?;
+            }
             Sheet::default().project(tag, original)?
         } else {
             Cow::Borrowed(original)
@@ -475,7 +490,9 @@ impl<'a> Bundle<'a> {
         }
         let Some(mut data) = self.prepared(draft, privacy) else {
             if self.linked() {
-                return (self.first_request(request), None);
+                let mut retry = self.first_request(request);
+                retry.prompt.push_str("\nLe premier plan n’a pas pu être validé. Repars des faits bruts. Fournis un plan complet, sans résultat inventé ni référence circulaire. Utilise uniquement des expressions exactes pour les calculs.");
+                return (retry, None);
             }
             // No private working notes or broken data in the fallback.
             return (self.write(request, "", privacy), None);
@@ -554,10 +571,10 @@ impl<'a> Bundle<'a> {
             } else {
                 let body = matching.next()?.1;
                 if plan && tag.eq_ignore_ascii_case("svg") {
-                    Cow::Owned(series::plan(data.tag, &data.body, body)?)
+                    Cow::Owned(series::plan(data.tag, &data.body, body, spec)?)
                 } else if tag.eq_ignore_ascii_case("svg") && self.formulas && series::declared(body)
                 {
-                    Cow::Owned(series::render(data.tag, &data.body, body)?)
+                    Cow::Owned(series::project(data.tag, &data.body, body, spec)?)
                 } else if tag.eq_ignore_ascii_case("svg") && self.linked() {
                     // A drawing explicitly referencing a table cannot supply
                     // its own per-row measurements, even on a full retry.
@@ -786,6 +803,63 @@ mod tests {
             system_prompt: None,
             image_data_urls: None,
         }
+    }
+
+    #[test]
+    fn linked_measures_check_operands_before_generating_views_and_review() {
+        let q = JOB.replace("toml", "csv").replace("45 cm","45 cm, puis 21 cm et 30 cm")
+            + "\n3. Bloc svg — SVG avec width=\"550\" et height=\"230\". Mesures du CSV, facteur de 3.";
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let p = Privacy::default();
+        let mut plan = serde_json::json!({"csv":"site;prix\nHiver;@{median(45|21|30)}\nLune;@{45-21}","md":"Total de @{B2+B3}.","plot":{"type":"hbar","width":550,"height":230,"label":"A","value":"B","scale":"facteur de 3","positions":[21,60],"size":21}});
+        let draft = job.decode(plan.to_string());
+        assert!(job.first_request(&req).prompt.contains("expression"));
+        let answer = job.complete(&draft, &p).unwrap();
+        let text = finish(&q, &answer).unwrap();
+        assert!(
+            text.contains("Hiver;30") && text.contains("Lune;24") && text.contains("Total de 54.")
+        );
+        assert!(text.contains(r#"width="72""#) && !text.contains("@{"));
+        for bad in ["@{45-17}", "24", "@{17}", "@{45/21}"] {
+            let broken = draft.replace("@{45-21}", bad);
+            assert!(job.complete(&broken, &p).is_none());
+            let (retry, data) = job.writer(&req, &broken, &p);
+            assert!(data.is_none() && retry.prompt != job.first_request(&req).prompt);
+            assert!(job.reviewed(&broken, None).is_none());
+            assert_eq!(job.reviewed(&draft, data).unwrap(), answer);
+        }
+        plan["plot"]["width"] = 551.into();
+        let wrong = job.decode(plan.to_string());
+        assert!(job.complete(&wrong, &p).is_none());
+        let (repair, data) = job.writer(&req, &wrong, &p);
+        assert!(repair.prompt.contains("(plot)") && repair.prompt.contains("Lune;24"));
+        plan["plot"]["width"] = 550.into();
+        let plot = job.decode(serde_json::json!({"plot":plan["plot"]}).to_string());
+        assert_eq!(job.reviewed(&plot, data).unwrap(), answer);
+    }
+
+    #[test]
+    fn explicit_derivations_cannot_import_operands_from_a_presentation_slot() {
+        let q = JOB
+            .replace("toml", "csv")
+            .replace("45 cm", "45 cm, puis 21 cm")
+            .replace("Résumé.", "Résumé de 16 mots.");
+        let reply = super::super::Reply::prepare(&[], &q);
+        let req = request(&q);
+        let job = Bundle::for_request(&reply, &q, &req).unwrap();
+        let data = "```csv\nlieu;écart\nPlateau;@{45-21}\n```\n```md\nÉcart @{B2}.\n```";
+        assert!(job
+            .complete(data, &Privacy::default())
+            .unwrap()
+            .contains("Écart 24."));
+        assert!(job
+            .complete(&data.replace("45-21", "45-16"), &Privacy::default())
+            .is_none());
+        assert!(job
+            .reviewed(&data.replace("45-21", "45-16"), None)
+            .is_none());
     }
 
     #[test]

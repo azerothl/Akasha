@@ -31,6 +31,14 @@ pub(super) fn restore_canvas(spec: &str, body: &str) -> Option<String> {
     if body.len() > MAX_BYTES || !primitive_rows(body) {
         return None;
     }
+    let (width, height) = canvas(spec)?;
+    let drawing = format!("svg {width} {height}\n{body}");
+    // Validate the entire candidate (including limits) before using it.
+    expand(&drawing)?;
+    Some(drawing)
+}
+
+pub(super) fn canvas(spec: &str) -> Option<(u32, u32)> {
     static ROOT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)^\s*[1-9][0-9]*[.)]\s+(?:bloc|block)\s+svg\b[\s:—–-]*",
@@ -52,10 +60,7 @@ pub(super) fn restore_canvas(spec: &str, body: &str) -> Option<String> {
     } else {
         (&attrs[4], &attrs[2])
     };
-    let drawing = format!("svg {width} {height}\n{body}");
-    // Validate the entire candidate (including limits) before using it.
-    expand(&drawing)?;
-    Some(drawing)
+    Some((width.parse().ok()?, height.parse().ok()?))
 }
 
 fn attributes(tag: &str) -> Option<&'static [&'static str]> {
