@@ -82,6 +82,18 @@ fn daily() -> &'static Regex {
     )
 }
 
+// The scheduler stores an unbounded daily rule. It cannot represent a
+// subset of days, an end point or a maximum number of occurrences.
+fn recurrence_limit() -> &'static Regex {
+    rx!(r"(?ix)\b(?:
+        (?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)s?
+        |jours?\s+(?:ouvr[ée]s?|ouvrables?|f[ée]ri[ée]s?)
+        |week[-\s]?ends?|en\s+semaine
+        |(?:pendant|durant|jusqu['’]|sauf|except[ée]|hors\s+jours?)
+        |(?:(?:pour|sur|les)\s+[\pL\d-]+|\d+)\s+(?:prochaines?\s+)?(?:jours?|semaines?|mois|ans?|ann[ée]es?|fois|occurrences?)
+    )\b")
+}
+
 fn tomorrow() -> &'static Regex {
     rx!(r"(?i)\b(?:(?:[àa] partir de|d[eè]s) )?demain\b")
 }
@@ -248,6 +260,12 @@ fn source_title(text: &str) -> Option<std::ops::Range<usize>> {
             .and_then(|c| c.get(0))
             .map(|m| m.start()),
         tomorrow().find(tail).map(|m| m.start()),
+        // Bare durations can be part of a title. Only break an unquoted
+        // source when a qualifier introduces a separate restriction.
+        recurrence_limit()
+            .find_iter(tail)
+            .find(|m| m.start() > 0 && !delay().find(m.as_str()).is_some_and(|d| d.start() == 0))
+            .map(|m| m.start()),
     ]
     .into_iter()
     .flatten()
@@ -617,11 +635,16 @@ pub fn parse(text: &str) -> Option<Intent> {
         if let Some(c) = delays.next() {
             let span = c.get(0).expect("matched delay");
             let rest = &s[span.end()..];
-            // A conjunction alone does not extend the requested delay.
-            // Look for a second duration or fraction after the connector.
-            let continuation = rx!(r"(?i)^[\s,;:-]*(?:(?:et|ou|[àa]|plus|moins)\s+)?");
-            let tail = continuation.replace(rest, "");
-            let additional = delay().find(&tail).is_some_and(|m| m.start() == 0)
+            // A conjunction may introduce a comparison, followed by a
+            // duration or a fraction. Keep ordinary subject words intact.
+            let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || ",;:-".contains(c));
+            let joined = rx!(r"(?i)^(?:et|ou|[àa])\b\s*").replace(rest, "");
+            let tail = rx!(r"(?i)^(?:plus|moins)\b\s*(?:de\s+|d['’])?").replace(&joined, "");
+            let open_range = rx!(r"(?i)^(?:et|ou)\s+(?:plus|moins)(?:$|[\s,]+(?:de\b|d['’])|[,;])")
+                .is_match(rest);
+            let additional = open_range
+                || (tail.is_empty() && !joined.is_empty())
+                || delay().find(&tail).is_some_and(|m| m.start() == 0)
                 || rx!(r"(?i)^(?:(?:le\s+)?quarts?|demie?|(?:un|deux|trois|\d+)\s+(?:quarts?|tiers)|(?:\d+\s*)?[/⁄]\s*\d+)\b").is_match(&tail)
                 || (c.get(4).is_some()
                     && rx!(r"(?i)^\s*(?:jours?|semaines?|heures?|h|secondes?|s|sec)\b")
@@ -642,9 +665,17 @@ pub fn parse(text: &str) -> Option<Intent> {
             "À quelle heure locale faut-il prévoir cette tâche chaque jour ?".into(),
         ));
     };
-    if times.next().is_some() || rx!(r"(?i)\b(?:sauf|jusqu['’]|apr[eè]s[- ]demain|et demie|et quart|moins le quart|semaines?|week[- ]end)\b").is_match(s) ||
-        rx!(r"(?i)\b(?:[àa] partir de|d[eè]s)\b").is_match(&tomorrow().replace_all(s,"")) {
-        return Some(Intent::Clarify("Précise un horaire quotidien unique, dès aujourd’hui ou dès demain.".into()));
+    if recurrence_limit().is_match(s) {
+        return Some(Intent::Clarify("Seule une recherche tous les jours sans date de fin est prise en charge. Si cela te convient, reformule ta demande en ce sens.".into()));
+    }
+    if times.next().is_some()
+        || rx!(r"(?i)\b(?:apr[eè]s[- ]demain|et demie|et quart|moins le quart|semaines?)\b")
+            .is_match(s)
+        || rx!(r"(?i)\b(?:[àa] partir de|d[eè]s)\b").is_match(&tomorrow().replace_all(s, ""))
+    {
+        return Some(Intent::Clarify(
+            "Précise un horaire quotidien unique, dès aujourd’hui ou dès demain.".into(),
+        ));
     }
     if rx!(r"(?i)\b(?:utc|gmt)\s*[+-]\d").is_match(s) && !rx!(r"(?i)etc/gmt").is_match(s) {
         return Some(Intent::Clarify(
@@ -729,7 +760,7 @@ pub fn confirms(text: &str, original: &str) -> bool {
             if kind(s) == Some(Kind::Reminder) && !rx!(r"(?i)\brappel\b").is_match(original) {
                 return false;
             }
-            if tomorrow().is_match(s) && !starts_tomorrow {
+            if recurrence_limit().is_match(s) || (tomorrow().is_match(s) && !starts_tomorrow) {
                 return false;
             }
             // A reply may change the period without repeating the clock.
@@ -809,7 +840,20 @@ mod tests {
             assert_eq!(parse(&text), Some(Intent::Create(When::After(3600))));
             assert_eq!(topic(&text), subject);
         }
-        for extra in ["plus dix minutes", "moins le quart", "et 1/3"] {
+        for extra in [
+            "plus dix minutes",
+            "moins le quart",
+            "et 1/3",
+            "et plus dix minutes",
+            "plus de dix minutes",
+            "ou moins de cinq minutes",
+            "ou plus",
+        ] {
+            let at_end = format!("Rappelle-moi de vérifier le devis dans une heure {extra}.");
+            assert!(
+                matches!(parse(&at_end), Some(Intent::Clarify(_))),
+                "{at_end}"
+            );
             let text = format!("Rappelle-moi dans une heure {extra} de vérifier le devis.");
             assert!(matches!(parse(&text), Some(Intent::Clarify(_))), "{text}");
         }
@@ -938,6 +982,36 @@ mod tests {
         ] {
             assert!(!matches!(parse(text), Some(Intent::Create(_))), "{text}");
         }
+    }
+
+    #[test]
+    fn daily_rules_do_not_expand_a_limited_recurrence() {
+        let base = "Recherche les tarifs chaque matin à 8 h";
+        let source = "dans le document local Catalogue";
+        for limit in [
+            "du lundi au vendredi",
+            "pendant 3 jours",
+            "en semaine",
+            "les jours ouvrés",
+            "pour deux semaines",
+            "jusqu’au 15 mai",
+        ] {
+            for text in [
+                format!("{base} {limit} {source}."),
+                format!("{base} {source} {limit}."),
+            ] {
+                assert!(matches!(parse(&text), Some(Intent::Clarify(_))), "{text}");
+            }
+            assert!(!confirms(
+                &format!("Je confirme {limit}."),
+                &format!("{base} {source}.")
+            ));
+        }
+        let quoted = format!("{base} dans le document local «Du lundi au vendredi».");
+        assert!(matches!(
+            parse(&quoted),
+            Some(Intent::Create(When::Daily { .. }))
+        ));
     }
 
     #[test]
