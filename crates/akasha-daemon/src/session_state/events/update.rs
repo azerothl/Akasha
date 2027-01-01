@@ -260,11 +260,34 @@ impl Ledger {
                 continue;
             };
             let event = &mut self.events[id];
-            if let Some(cap) = room.captures(sentence) {
-                if cap[1].len() > 80 {
+            // Resolve positive and negative references in the same correction
+            // before changing either the current or the original room.
+            let mut assigned = None;
+            let mut excluded = Vec::new();
+            for cap in room.captures_iter(sentence) {
+                let name = cap.get(1)?.as_str();
+                let prefix = &sentence[..cap.get(0)?.start()];
+                let clause = rx!(r"(?i),|\bmais\b").split(prefix).last()?;
+                if name.len() > 80 {
                     return None;
                 }
-                event.assign_room(&cap[1]);
+                if rx!(r"(?i)\b(?:pas|non|jamais|plus|ni)\b").is_match(clause) {
+                    excluded.push(name);
+                } else if assigned.replace(name).is_some_and(|prior| prior != name) {
+                    return None;
+                }
+            }
+            if let Some(name) = assigned {
+                if excluded.contains(&name) {
+                    return None;
+                }
+                event.assign_room(name);
+            } else if event
+                .room
+                .as_deref()
+                .is_some_and(|name| excluded.contains(&name))
+            {
+                event.room = None;
             }
             event.update_people(&clause)?;
             event.update_time(&clause)?;
@@ -276,23 +299,31 @@ impl Ledger {
 impl Event {
     fn update_people(&mut self, q: &str) -> Option<()> {
         let departure = any(q, &["désist", "annulent", "annule ", "retire"]);
+        let arrival = any(q, &["en plus", "supplémentaire", "ajoute", "s'ajoutent"]);
         let people = rx!(
             r"\b([\p{L}\d-]+) (?:(?:personnes?|places?|participants?|inscrits?|spectateurs?) )?(payant(?:e|es|s)?|invit[eé](?:e|es|s)?|gratuit(?:s|es)?|participants?|inscrits?|spectateurs?|personnes?|places?)\b"
         );
-        if let Some(change) = people.captures(q).filter(|_| departure) {
-            let count = integer(&change[1])?;
-            let remaining = self.total?.checked_sub(count)?;
+        let mut changes = people
+            .captures_iter(q)
+            .filter_map(|m| Some((integer(&m[1])?, m.get(2)?.as_str())));
+        if let Some((count, kind)) = changes.next().filter(|_| departure || arrival) {
+            // Multiple quantities need separate roles. Never use a standing
+            // count as the size of a movement or sum only the first group.
+            if changes.next().is_some() || departure == arrival {
+                return None;
+            }
+            let delta = if departure { -count } else { count };
+            let remaining = self.total?.checked_add(delta)?;
             if remaining < 0 {
                 return None;
             }
-            if change[2].starts_with("payant") {
-                if self.paying()? < count {
+            if kind.starts_with("payant") {
+                if departure && self.paying()? < count {
                     return None;
                 }
-            } else if change[2].starts_with("invit") || change[2].starts_with("gratuit") {
-                self.free = Some(self.free?.checked_sub(count)?);
-            } else if self.free != Some(0) {
-                // Allocation between free and paid seats is not known.
+            } else if kind.starts_with("invit") || kind.starts_with("gratuit") {
+                self.free = Some(self.free?.checked_add(delta)?);
+            } else if arrival || self.free != Some(0) {
                 self.free = None;
             }
             self.total = Some(remaining);
@@ -312,9 +343,6 @@ impl Event {
         } else if let Some(n) = first_number(q, rx!(r"\b([\p{L}\d-]+) (?:invités?|gratuits?)\b")) {
             if any(q, &["paient", "paie ", "deviennent payant"]) {
                 self.free = Some(self.free? - n);
-            } else if any(q, &["en plus", "supplémentaire", "ajoute", "s'ajoutent"]) {
-                self.total = Some(self.total? + n);
-                self.free = Some(self.free? + n);
             }
         }
         if self
@@ -326,7 +354,7 @@ impl Event {
         // A monetary amount in the event's clause is not enough to
         // change its ticket price. Require an explicit payment or price.
         let payment = rx!(
-            r"\b(?:paient|paie|payant(?:e|es|s)? à|(?:tarif|billet|ticket|entrée|prix)(?: [\pL'-]+){0,6}) ([\d., ]+) *(?:€|euros?\b)"
+            r"\b(?:paient|paie|payant(?:e|es|s)? à|places?(?: [\pL'-]+){0,4} coûte(?:nt)?(?: [\pL'-]+){0,2}|(?:tarifs?|billets?|tickets?|entrées?|prix)(?: [\pL'-]+){0,6}) ([\d., ]+) *(?:€|euros?\b)"
         );
         let unit_price =
             rx!(r"\b(?:à|de) ([\d., ]+) *(?:€|euros?) par (?:place payante|billet|entrée)\b");

@@ -149,11 +149,7 @@ fn event_statements(text: &str) -> String {
     crate::inline_reply::sentences(text)
         .into_iter()
         .map(|(part, _)| part.trim())
-        .filter(|part| {
-            !part.ends_with('?')
-                && !rx!(r"(?i)^(?:est-ce que|qui|quels?|quelles?|combien|quand|où)\b")
-                    .is_match(part)
-        })
+        .filter(|part| !part.ends_with('?') && !rx!(r"(?i)^est-ce qu(?:e\b|')").is_match(part))
         .collect::<Vec<_>>()
         .join(". ")
 }
@@ -237,6 +233,54 @@ mod tests {
         );
         assert_eq!(
             evidence(&[MUSIC, "Cinq participants de Jazz se désistent."], q),
+            None
+        );
+    }
+
+    #[test]
+    fn affirmative_corrections_and_movements_override_only_the_target_field() {
+        let q = "Quel est le code de salle de Jazz ?";
+        for correction in [
+            "Jazz n'est pas en salle E-2, mais en salle R-2.",
+            "Jazz est en salle R-2 et non en salle E-2.",
+            "Quand l'équipe arrive, Jazz est désormais en salle R-2.",
+        ] {
+            assert_eq!(
+                evidence(&[MUSIC, correction], q).as_deref(),
+                Some("R-2"),
+                "{correction}"
+            );
+        }
+        let history = [MUSIC, "Cinq participants payants de Jazz s'ajoutent."];
+        assert_eq!(
+            evidence(&history, "Combien d'inscrits pour Jazz ?").as_deref(),
+            Some("36")
+        );
+        let income = "Quelle est la recette de Jazz ?";
+        assert_eq!(evidence(&history, income).as_deref(), Some("224"));
+        assert_eq!(
+            evidence(
+                &[MUSIC, "Les places de Jazz coûtent désormais 9 €."],
+                income
+            )
+            .as_deref(),
+            Some("243")
+        );
+        assert_eq!(
+            evidence(
+                &[
+                    MUSIC,
+                    "Sur les 31 inscrits de Jazz, cinq participants payants se désistent."
+                ],
+                income
+            ),
+            None
+        );
+        assert_eq!(
+            evidence(
+                &[MUSIC, "Deux invités et cinq payants de Jazz annulent."],
+                income
+            ),
             None
         );
     }
