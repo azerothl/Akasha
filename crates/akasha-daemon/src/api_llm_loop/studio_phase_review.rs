@@ -31,6 +31,8 @@ pub(crate) struct Review {
     reads: Vec<String>,
     feedback: String,
     repeated_read: bool,
+    // Indices into the append-only observation list, including prompt-only cuts.
+    shortened: Vec<usize>,
 }
 
 impl Review {
@@ -93,6 +95,9 @@ impl Review {
             entry["excerpt"] = json!(format!("{}\n[... omitted ...]\n{}", &text[..head], &text[tail..]));
             entry["truncated"] = json!(true);
         };
+        self.shortened = observations.iter().enumerate()
+            .filter_map(|(i, entry)| (entry["truncated"] == true).then_some(i))
+            .collect();
         self.turns += 1;
         Some(prompt)
     }
@@ -107,15 +112,20 @@ impl Review {
                 *path = path.trim_start_matches("workspace:/").to_owned();
             }
         }
-        if tool == "read_file" && normalized.len() == 1 && self.seen.iter().any(|entry| {
-            entry["ok"]==true && entry["operation"]==json!(["read_file",[normalized[0],"--full"]])
+        if tool == "read_file" && normalized.len() == 1 && self.seen.iter().enumerate().any(|(i, entry)| {
+            entry["ok"] == true && entry["truncated"] == false && !self.shortened.contains(&i)
+                && entry["operation"] == json!(["read_file", [normalized[0], "--full"]])
         }) {
             self.repeated_read = true;
             self.feedback = "This file was already read in full. Decide from the observed evidence or specify the missing check.".into();
             return;
         }
         let key = json!([tool, normalized]);
-        if self.seen.iter().any(|e| e["operation"] == key) {
+        if let Some(i) = self.seen.iter().position(|e| e["operation"] == key) {
+            if tool == "read_file" && (self.seen[i]["truncated"] == true || self.shortened.contains(&i)) {
+                self.feedback = "Only an excerpt was available. Use a line range or grep_content for missing evidence.".into();
+                return;
+            }
             if tool == "read_file" && normalized.first().is_some_and(|p| self.reads.contains(p)) {
                 self.repeated_read = true;
             }
@@ -136,7 +146,7 @@ impl Review {
         while !result.is_char_boundary(end) {
             end -= 1;
         }
-        let cut = end < result.len() || result.contains("(truncated,");
+        let cut = end < result.len() || result.contains("(truncated,") || result.contains("(read_file partial:");
         if ok && tool == "read_file" && end > 0 {
             if let Some(path) = args
                 .first()
@@ -204,6 +214,27 @@ mod tests {
         focus_correction(&mut restricted,None);
         assert_eq!(restricted,["read_file","edit_file"]);
     }
+    #[test]
+    fn incomplete_full_read_keeps_exploration_and_new_evidence() {
+        let path = ["app.rs".into(), "--full".into()];
+        for source in [
+            "x".repeat(33_000), // stored excerpt
+            "x".repeat(20_000), // shortened only for the prompt
+            "first lines (truncated, 90000 bytes total)".into(), // tool cap
+        ] {
+            let mut r = Review::default();
+            r.record("read_file", &path, true, &source);
+            assert!(r.prompt("ticket").unwrap().contains(r#""truncated":true"#));
+            r.record("read_file", &path, true, &source);
+            assert!(!r.verdict_only());
+            r.record("read_file", &["workspace:/app.rs".into()], true, "MISSING_HANDLER");
+            let retry = r.prompt("ticket").unwrap();
+            assert!(retry.contains("MISSING_HANDLER"));
+            assert!(!retry.contains("already read in full"));
+            assert!(!r.verdict_only());
+        }
+    }
+
     #[test]
     fn shorter_read_after_full_read_uses_existing_observation() {
         let mut r=Review::default();
