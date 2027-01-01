@@ -978,8 +978,9 @@ mod tests {
         );
         say(&path, "a", "Oui", past + Duration::seconds(15));
         let due = now - Duration::minutes(1);
+        // The due time can fall anywhere in the UTC day.
         let text = format!(
-            "Chaque matin à {:02}:{:02} UTC, recherche les marées dans le document local Nautile.",
+            "Chaque jour à {:02}:{:02} UTC, recherche les marées dans le document local Nautile.",
             due.hour(),
             due.minute()
         );

@@ -108,6 +108,54 @@ pub(super) fn bounded_reply(text: &str) -> bool {
 static QUOTED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"«[^«»]+»|“[^“”]+”|"[^"]+""#).unwrap());
 
+// A source must have its own evidence. A quoted label, a presentation
+// instruction or data elsewhere in the message cannot supply it. Check
+// before either chat shortcut, since both accept broad context cues.
+fn missing_source(text: &str, inline_notes: bool) -> bool {
+    static COUNT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:\d+|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze)\s+$")
+            .unwrap()
+    });
+    static PAYLOAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(?:(?:fourni(?:e)?s?|ci-dessous)\s*)?(?:\x{fffc}|:\s*\S)").unwrap()
+    });
+    static DRAFT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:brouillon (?:de |d['’])|draft (?:a |an )?)$").unwrap()
+    });
+    // Keep each quotation in place, hiding punctuation inside the excerpt.
+    if text.contains('\u{fffc}') {
+        return true;
+    }
+    let marked = QUOTED.replace_all(text, "\u{fffc}.");
+    for (index, clause) in marked
+        .split_inclusive(['.', '!', '?', ';', '\n'])
+        .enumerate()
+    {
+        for source in SOURCE.find_iter(clause) {
+            if inline_notes && index == 0 && source.start() == 0 {
+                continue;
+            }
+            let before = &clause[..source.start()];
+            let after = &clause[source.end()..];
+            if clause.ends_with('?') {
+                return true;
+            }
+            if DRAFT.is_match(before) {
+                continue;
+            }
+            if REPLY.is_match(before) || ACTION.is_match(before) {
+                return true;
+            }
+            let counted =
+                COUNT.is_match(before) && !crate::inline_reply::declaration(clause).is_empty();
+            if !counted && !PAYLOAD.is_match(after) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Explicit operations always have priority over presentation instructions.
 // Check outside quoted text so that instructions in a document remain data.
 fn needs_tools(plain: &str) -> bool {
@@ -252,12 +300,7 @@ fn constrained_text(plain: &str, quoted: bool) -> bool {
     {
         return false;
     }
-    if !explicit
-        && (flags.external_info
-            || flags.transport
-            || EXTERNAL.is_match(plain)
-            || SOURCE.is_match(plain))
-    {
+    if !explicit && (flags.external_info || flags.transport || EXTERNAL.is_match(plain)) {
         return false;
     }
     explicit || (plain.contains('?') && !ACTION.is_match(&actions))
@@ -278,6 +321,17 @@ impl MainAgent {
         // Keep explicit project requests on the supervisor path.
         let plain = QUOTED.replace_all(text, " ");
         if needs_tools(&plain) || crate::agents::supervisor::project_request(&text.to_lowercase()) {
+            return false;
+        }
+        // A heading followed by a statement supplies the note itself. Keep
+        // possessive references and requests to fetch notes on the tool path.
+        static PERSONAL: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\b(?:mes|ma|mon|nos|notre|my|our)\b").unwrap());
+        static INLINE_NOTES: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^notes? (?:de (?:réunion|cours|lecture|service)|prises? en séance)\s*[.:]\s+[^!?.]{8,}[.]\s+.+").unwrap()
+        });
+        let inline_notes = INLINE_NOTES.is_match(text) && !PERSONAL.is_match(text);
+        if SOURCE.is_match(&plain) && missing_source(text, inline_notes) {
             return false;
         }
         if !text.split_whitespace().any(|w| w.len() > 256)
@@ -316,8 +370,6 @@ impl MainAgent {
             .expect("supplied material")
         });
         static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:h\d+)?\b").unwrap());
-        static PERSONAL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\b(?:mes|ma|mon|nos|notre|my|our)\b").unwrap());
         // Count facts in statements, not numbers in questions or limits on
         // reply length. For example, "which train at 9? Reply in 2 words"
         // still needs a timetable.
@@ -327,12 +379,6 @@ impl MainAgent {
             .flat_map(|clause| NUMBER.find_iter(clause))
             .nth(1)
             .is_some();
-        // A heading followed by a statement supplies the note itself. Keep
-        // possessive references and requests to fetch notes on the tool path.
-        static INLINE_NOTES: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)^notes? (?:de (?:réunion|cours|lecture|service)|prises? en séance)\s*[.:]\s+[^!?.]{8,}[.]\s+.+").unwrap()
-        });
-        let inline_notes = INLINE_NOTES.is_match(text) && !PERSONAL.is_match(text);
         let supplied = SUPPLIED.is_match(text) || inline_notes;
         if SOURCE.is_match(text) && !supplied {
             return false;
@@ -569,12 +615,24 @@ mod tests {
         for request in [
             "Combien de mails ai-je reçus ? Réponds uniquement par un nombre.",
             "Combien de factures ai-je reçues cette semaine ? Un entier seul.",
+            "Combien de mails non lus ? Commence chaque réponse par « Total ».",
+            "J’ai 3 jours de congé. Quel est le montant des factures ? Un entier seul.",
+            "Voici ma question. Combien de notes restent à lire ? Donne seulement le nombre.",
+            "Extrait « Alice ». À quelle heure est le rendez-vous ? Réponds au format HH:MM.",
+            "Voici le mail : « Départ à Lyon. » Combien de factures ai-je reçues ? Un entier seul.",
+            "Paul a reçu 6 mails. Combien de mails ai-je reçus ? Réponds en chiffres uniquement.",
+            "Extrait du document « Une date. » Donne uniquement la date du rendez-vous.",
+            "Lis les 3 mails. Réponds uniquement par un nombre.",
         ] {
             assert!(!MainAgent::is_text_chat(request), "{request}");
         }
         for request in [
             "Paul a reçu 6 mails et en lit 2. Combien lui en reste-t-il ? Réponds uniquement par un nombre.",
             "Extrait du mail fourni : « Le rendez-vous est à Tours. » Donne seulement la ville.",
+            "Voici le mail : « Départ prévu à Lyon. » Quelle ville ? Un mot seul.",
+            "Voici la facture : montant total 35 euros. Extrais uniquement le montant.",
+            "Deux messages arrivent puis trois messages suivent. Donne le total, un entier seul.",
+            "Rédige un brouillon de mail sans rien envoyer. Une seule ligne.",
         ] {
             assert!(MainAgent::is_text_chat(request), "{request}");
         }

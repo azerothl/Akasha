@@ -721,6 +721,8 @@ pub struct DelegationRequest {
     pub agent_type: String,
     pub message: String,
     pub reply_tx: oneshot::Sender<Result<String, String>>,
+    // Private values are never reconstructed from a model-written subtask.
+    pub(crate) omissions: crate::inline_reply::privacy::Privacy,
 }
 
 /// Limits concurrent background LLM fact-extraction tasks to prevent unbounded queue growth under load.
@@ -1011,7 +1013,7 @@ pub async fn run_delegation_handler(
             root
         };
         let mut delegated_message =
-            delegated_message_for_child(&root_user_request, &req.message);
+            req.omissions.redact(&delegated_message_for_child(&root_user_request, &req.message));
         let child_id = Uuid::new_v4();
         let agent_type = if crate::agents::is_specialist_agent(&req.agent_type) {
             req.agent_type.trim().to_lowercase()
@@ -1168,13 +1170,13 @@ pub async fn run_delegation_handler(
         if conv_tx
             .send(OrchestratorTask {
                 task_id: child_id,
-                message: delegated_message,
+                message: req.omissions.redact(&delegated_message),
                 session_id: String::new(),
                 image_data_urls: None,
                 execution_mode: None,
                 preferred_task_type: None,
                 incognito: false,
-                omissions: Default::default(),
+                omissions: req.omissions,
             })
             .await
             .is_err()
@@ -3485,8 +3487,9 @@ pub(crate) async fn execute_tool_call(
     browser_registry: Option<&crate::browser::BrowserSessionRegistry>,
     workspace_root: Option<&std::path::Path>,
     session_id: Option<&str>,
+    omissions: &crate::inline_reply::privacy::Privacy,
 ) -> (bool, String, Option<String>) {
-    crate::api_tool_dispatch::execute_tool_call(
+    crate::api_tool_dispatch::execute_tool_call_with_omissions(
         crate::api_tool_dispatch::ToolCallContext {
             process_registry,
             long_term_client,
@@ -3504,6 +3507,7 @@ pub(crate) async fn execute_tool_call(
         executor,
         tool_name,
         args,
+        omissions,
     )
     .await
 }
@@ -6376,6 +6380,66 @@ line two new"#;
         assert_eq!(super::studio_delegation_scope(&preview, &event), Some(full.as_str()));
         assert!(super::studio_delegation_scope(&preview, "unrelated").is_none());
         assert!(delegated_message_for_child(&full, &prefix).contains("final transition"));
+    }
+
+    #[tokio::test]
+    async fn delegated_and_spawned_workers_keep_omissions_when_messages_are_already_masked() {
+        use crate::inline_reply::privacy::Privacy;
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, oneshot};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tasks.db");
+        let store = super::TaskStore::open(&db).unwrap();
+        let parent = Uuid::new_v4();
+        let source = "Compte rendu public, repère confidentiel = GV-301.";
+        let policy = Privacy::from_sources([source]);
+        assert!(policy.contains("GV-301"));
+        let now = chrono::Utc::now();
+        store.insert(&super::Task {
+            id: parent,
+            parent_task_id: None,
+            status: TaskStatus::Running,
+            assigned_agent: "conversation".into(),
+            created_at: now,
+            updated_at: now,
+            initial_message: Some(source.into()),
+            studio_project_id: None,
+        }).unwrap();
+        let (workers, mut children) = mpsc::channel(2);
+        let (requests, rx) = mpsc::channel(1);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        requests.send(super::DelegationRequest {
+            requesting_task_id: parent,
+            agent_type: "conversation".into(),
+            message: "Vérifie la synthèse.".into(),
+            reply_tx,
+            omissions: policy.clone(),
+        }).await.unwrap();
+        drop(requests);
+        let (bus, _) = crate::agents::new_event_bus();
+        super::run_delegation_handler(
+            rx, workers.clone(), db.clone(), bus, super::new_progress_cache(),
+            super::new_task_completion_registry(), Arc::new(tokio::sync::Semaphore::new(1)),
+            Default::default(), Default::default(),
+        ).await;
+        let delegated = children.try_recv().unwrap();
+        let executor = Arc::new(akasha_tools::ToolExecutor::new(Default::default()));
+        let (ok, result, _) = super::execute_tool_call(
+            &executor, "sessions_spawn", &["Résume le dossier GV-301.".into()],
+            None, None, delegated.task_id, Some(&db), Some(workers), None, None, None,
+            None, None, None, None, &delegated.omissions,
+        ).await;
+        assert!(ok, "{result}");
+        let spawned = children.try_recv().unwrap();
+        for child in [delegated, spawned] {
+            let preview = store.get(child.task_id).unwrap().unwrap().initial_message.unwrap();
+            assert!(!policy.contains(&preview));
+            assert!(!policy.contains(&child.message));
+            assert!(!format!("{child:?}").contains("GV-301"));
+            // A profile may reintroduce the literal after tool dispatch.
+            assert_eq!(child.omissions.redact("Profil GV-301"), "Profil [masqué]");
+        }
     }
 
     #[test]

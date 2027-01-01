@@ -6017,7 +6017,8 @@ pub(crate) async fn run_message_via_llm(
                                                 .send(DelegationRequest {
                                                     requesting_task_id: task_id,
                                                     agent_type,
-                                                    message,
+                                                    message: omissions.redact(&message),
+                                                    omissions: omissions.clone(),
                                                     reply_tx,
                                                 })
                                                 .await
@@ -6329,6 +6330,7 @@ pub(crate) async fn run_message_via_llm(
                                         browser_registry.as_ref(),
                                         Some(tool_disk_workspace_root.as_path()),
                                         Some(session_id.as_str()),
+                                        &omissions,
                                     )
                                     .await;
                                     (s, r, None)
@@ -6369,6 +6371,7 @@ pub(crate) async fn run_message_via_llm(
                                     browser_registry.as_ref(),
                                     Some(tool_disk_workspace_root.as_path()),
                                     Some(session_id.as_str()),
+                                    &omissions,
                                 )
                                 .await
                             };

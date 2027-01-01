@@ -88,12 +88,30 @@ fn tomorrow() -> &'static Regex {
 
 fn clock() -> &'static Regex {
     rx!(
-        r"(?i)\b(?:[àa]\s+)?(?:(\d{1,2})\s*(?:[:]\s*(\d{2})|(?:h|heures?)\s*(\d{1,2})?)|(?:midi|minuit))\b(?:\s+du (?:soir|matin))?"
+        r"(?i)\b(?:[àa]\s+)?(?:(\d{1,2})\s*(?:[:]\s*(\d{2})|(?:h|heures?)(?:\s*(\d{1,2}))?)|(?:midi|minuit))\b(?:\s+du (?:soir|matin))?"
     )
 }
 
+// Read day periods only from the recurrence and clock expressions, in either
+// order. Words in the subject of the search do not qualify the hour.
+fn qualified_hour(hour: u32, text: &str, clock: Option<&str>) -> Option<u32> {
+    let mut morning = false;
+    let mut evening = false;
+    for phrase in daily().find_iter(text).map(|m| m.as_str()).chain(clock) {
+        morning |= rx!(r"(?i)\bmatins?\b").is_match(phrase);
+        evening |= rx!(r"(?i)\bsoirs?\b").is_match(phrase);
+    }
+    if morning && (evening || hour >= 12) {
+        return None;
+    }
+    if evening && (1..=11).contains(&hour) {
+        return Some(hour + 12);
+    }
+    Some(hour)
+}
+
 fn time_of_day(c: &regex::Captures<'_>, context: &str) -> Option<(u32, u32)> {
-    let mut hour: u32 = match c.get(1) {
+    let hour: u32 = match c.get(1) {
         Some(h) => h.as_str().parse().ok()?,
         None if c[0].to_lowercase().contains("minuit") => 0,
         None => 12,
@@ -102,9 +120,7 @@ fn time_of_day(c: &regex::Captures<'_>, context: &str) -> Option<(u32, u32)> {
         .get(2)
         .or_else(|| c.get(3))
         .map_or(Some(0), |m| m.as_str().parse::<u32>().ok())?;
-    if rx!(r"(?i)\bsoirs?\b").is_match(context) && (1..=11).contains(&hour) {
-        hour += 12;
-    }
+    let hour = qualified_hour(hour, context, Some(&c[0]))?;
     chrono::NaiveTime::from_hms_opt(hour, minute, 0)?;
     Some((hour, minute))
 }
@@ -609,6 +625,10 @@ pub fn confirms(text: &str, original: &str) -> bool {
             if tomorrow().is_match(s) && !starts_tomorrow {
                 return false;
             }
+            // A reply may change the period without repeating the clock.
+            if qualified_hour(hour, s, None) != Some(hour) {
+                return false;
+            }
             // Reject a new elapsed delay, even when its hour matches
             // the proposed clock. Exclude valid clock spans such as 7 h 15.
             if delay().captures_iter(s).any(|c| relative(&c))
@@ -706,6 +726,61 @@ mod tests {
         assert!(!local_only(
             "Recherche les prix en ligne tous les matins à 10 h."
         ));
+    }
+
+    #[test]
+    fn only_timing_expressions_qualify_the_daily_hour() {
+        let morning =
+            "Chaque matin à 8 h, recherche les cours du soir dans le document local Catalogue.";
+        for (text, hour) in [
+            (morning, 8),
+            ("Recherche les cours du soir à 8 h tous les matins.", 8),
+            ("Chaque jour à 8 h, recherche les cours du soir.", 8),
+            (
+                "À 8 h du matin, recherche les cours du soir chaque jour.",
+                8,
+            ),
+            ("Chaque soir à 8 h, recherche les cours du matin.", 20),
+            ("Recherche les cours du matin à 8 h tous les soirs.", 20),
+            (
+                "Chaque jour à 8 h du soir, recherche les cours du matin.",
+                20,
+            ),
+        ] {
+            assert_eq!(
+                parse(text),
+                Some(Intent::Create(When::Daily {
+                    hour,
+                    minute: 0,
+                    timezone: None,
+                    tomorrow: false,
+                })),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            topic(morning),
+            "les cours du soir dans le document local Catalogue"
+        );
+        assert!(matches!(
+            parse("Chaque matin à 8 h du soir, recherche les cours."),
+            Some(Intent::Clarify(_))
+        ));
+        assert!(matches!(
+            parse("Chaque matin à 17:00 UTC, recherche les cours."),
+            Some(Intent::Clarify(_))
+        ));
+        assert!(confirms(
+            "Je confirme la recherche des cours du soir à 8 h.",
+            morning
+        ));
+        assert!(confirms("Je confirme à 8 h du matin.", morning));
+        assert!(!confirms("Je confirme à 8 h du soir.", morning));
+        assert!(!confirms("Je confirme chaque soir.", morning));
+        let evening = "Chaque soir à 8 h, recherche les cours du matin.";
+        assert!(confirms("Je confirme à 8 h tous les soirs.", evening));
+        assert!(!confirms("Je confirme chaque matin.", evening));
+        assert!(!confirms("Je confirme à 8 h du matin.", evening));
     }
 
     #[test]

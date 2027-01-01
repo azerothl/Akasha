@@ -34,6 +34,16 @@ pub async fn execute_tool_call(
     tool_name: &str,
     args: &[String],
 ) -> (bool, String, Option<String>) {
+    execute_tool_call_with_omissions(ctx, executor, tool_name, args, &Default::default()).await
+}
+
+pub(crate) async fn execute_tool_call_with_omissions(
+    ctx: ToolCallContext<'_>,
+    executor: &std::sync::Arc<akasha_tools::ToolExecutor>,
+    tool_name: &str,
+    args: &[String],
+    omissions: &crate::inline_reply::privacy::Privacy,
+) -> (bool, String, Option<String>) {
     let decoded = if tool_name == "studio_call" {
         match if args.is_empty() {Err("missing Studio envelope".to_string())} else {crate::studio_tool_contract::decode(&args.join(" "))} {
             Ok(value) => Some(value),
@@ -139,7 +149,7 @@ pub async fn execute_tool_call(
         ctx.long_term_client,
         ctx.task_id,
         ctx.store_path,
-        ctx.conv_tx,
+        ctx.conv_tx.map(|tx| (tx, omissions)),
         ctx.message_webhook_url,
         ctx.plugin_registry,
         ctx.device_bridge,
