@@ -17,6 +17,8 @@ test.beforeEach(async ({ page }) => {
     Object.assign(window, {
       EventSource: class {
         onmessage?: (event: MessageEvent) => void;
+        onerror?: (event: Event) => void;
+        disconnect = (event: Event) => this.onerror?.(event);
         progress = (event: Event) => this.onmessage?.(new MessageEvent("message", {
           data: JSON.stringify({ event_type: "progress_update", payload: {
             task_id: "example", message: (event as CustomEvent).detail,
@@ -28,10 +30,12 @@ test.beforeEach(async ({ page }) => {
         constructor() {
           window.addEventListener("test-token", this.progress);
           window.addEventListener("test-delivery", this.delivery);
+          window.addEventListener("test-disconnect", this.disconnect);
         }
         close() {
           window.removeEventListener("test-token", this.progress);
           window.removeEventListener("test-delivery", this.delivery);
+          window.removeEventListener("test-disconnect", this.disconnect);
         }
       },
       __TAURI_INTERNALS__: {
@@ -41,6 +45,10 @@ test.beforeEach(async ({ page }) => {
             if (args.sessionId === "two" || sessionStorage.getItem("test-hold-history") === args.sessionId) {
               await new Promise(resolve =>
                 window.addEventListener("release-" + args.sessionId, resolve, { once: true }));
+            }
+            if (sessionStorage.getItem("test-fail-history-once") === args.sessionId) {
+              sessionStorage.removeItem("test-fail-history-once");
+              throw new Error("transient history read failure");
             }
             if (sessionStorage.getItem("test-fail-history") === args.sessionId) throw new Error("offline");
             if (sessionStorage.getItem("test-old-choice")) {
@@ -113,6 +121,31 @@ test("scheduled messages reach the open conversation once without replacing its 
   await expect(messages.filter({ hasText: "Rappel du matin" })).toHaveCount(1);
   await expect(messages.filter({ hasText: "Autre conversation privée" })).toHaveCount(0);
   await expect(draft).toHaveValue("Brouillon en cours");
+});
+
+test("scheduled messages survive one failed read and an interrupted event stream", async ({ page }) => {
+  const draft = page.locator("#chat-input");
+  await draft.fill("À conserver");
+  await page.evaluate(() => {
+    const delivery_id = crypto.randomUUID();
+    sessionStorage.setItem("test-fail-history-once", "one");
+    sessionStorage.setItem("test-deliveries-one", JSON.stringify([
+      { role: "assistant", delivery_id, content: "Premier rappel" },
+    ]));
+    window.dispatchEvent(new CustomEvent("test-delivery", { detail: { session_id: "one", delivery_id } }));
+  });
+  const messages = page.locator(".message");
+  await expect(messages.last()).toContainText("Premier rappel", { timeout: 10000 });
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("test-disconnect"));
+    const turns = JSON.parse(sessionStorage.getItem("test-deliveries-one")!);
+    turns.push({ role: "assistant", delivery_id: crypto.randomUUID(), content: "Pendant la coupure" });
+    sessionStorage.setItem("test-deliveries-one", JSON.stringify(turns));
+  });
+  await expect(messages.last()).toContainText("Pendant la coupure", { timeout: 13500 });
+  await expect(messages.filter({ hasText: "Premier rappel" })).toHaveCount(1);
+  await expect(messages.filter({ hasText: "Pendant la coupure" })).toHaveCount(1);
+  await expect(draft).toHaveValue("À conserver");
 });
 
 for (const width of [1440, 390, 320]) {

@@ -2632,8 +2632,8 @@ function App() {
   // Ordinary history turns have no stable IDs. Keep the draft editable, but do not
   // race a send against a read or try to deduplicate equal message texts.
   const [historyLoading, setHistoryLoading] = useState(true);
-  const receiveChatDelivery = useChatDeliveries({
-    sessionId, incognito: chatIncognito, historyLoading, historyRows, setMessages,
+  const { receive: receiveChatDelivery, reconcile: reconcileChatDeliveries } = useChatDeliveries({
+    sessionId, incognito: chatIncognito, historyLoading, messages, historyRows, setMessages,
   });
   // Slash results are not part of daemon history. Hold late confirmations only
   // in memory until the originating thread is visible and its history is ready.
@@ -4358,7 +4358,7 @@ function App() {
   }, []);
 
   // SSE: subscribe to daemon events for real-time updates (< 1s) when daemon is healthy.
-  // On disconnect, fall back to polling task list every 5s (see agent_client_event_contract.md).
+  // Poll tasks and missed deliveries every 5s only while the event stream is unavailable.
   useEffect(() => {
     if (!health?.ok) return;
     const sseTypes =
@@ -4374,6 +4374,8 @@ function App() {
       pollFallbackId = window.setInterval(() => {
         void fetchTasksList({ silent: true });
         void fetchPendingHumanInput();
+        reconcileChatDeliveries();
+        if (!es) connect();
       }, 5000);
     };
     const stopPollFallback = () => {
@@ -4382,10 +4384,22 @@ function App() {
         pollFallbackId = null;
       }
     };
-    try {
-      es = new EventSource(url);
-      es.onopen = () => stopPollFallback();
-      es.onmessage = (msgEv) => {
+    const connect = () => {
+      let source: EventSource;
+      try {
+        source = new EventSource(url);
+      } catch {
+        startPollFallback();
+        return;
+      }
+      es = source;
+      source.onopen = () => {
+        if (es !== source) return;
+        stopPollFallback();
+        reconcileChatDeliveries();
+      };
+      source.onmessage = (msgEv) => {
+        if (es !== source) return;
         try {
           const d = JSON.parse(msgEv.data) as {
             event_type?: string;
@@ -4459,19 +4473,24 @@ function App() {
           /* ignore */
         }
       };
-      es.onerror = () => {
-        es?.close();
-        es = null;
+      source.onerror = () => {
+        if (es !== source) return;
+        // EventSource retries transient disconnects. Recreate a terminally closed stream on the next poll.
+        if (source.readyState === EventSource.CLOSED) {
+          es = null;
+          source.close();
+        }
         startPollFallback();
       };
-    } catch {
-      startPollFallback();
-    }
+    };
+    connect();
     return () => {
-      es?.close();
+      const source = es;
+      es = null;
+      source?.close();
       stopPollFallback();
     };
-  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress, receiveChatDelivery]);
+  }, [health?.ok, health?.port, fetchTasksList, fetchPendingHumanInput, applyChatStreamProgress, receiveChatDelivery, reconcileChatDeliveries]);
 
   useEffect(() => {
     const task = tasksList[tasksSelected];
