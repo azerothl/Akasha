@@ -512,7 +512,7 @@ mod studio_native_tests {
         let request:CompletionRequest=serde_json::from_value(json!({"prompt":"write a.md","conversation":[],"tools":[{"type":"function","function":{"name":"studio_call","parameters":{"properties":{"tool":{"enum":["write_file"]}}}}}]})).unwrap();
         let (tx, _rx) = std::sync::mpsc::channel();
         let response = provider
-            .complete_stream_async(&request, "test", Duration::from_secs(5), &tx)
+            .complete_stream_async(&request, "test", Duration::from_secs(5), Some(&tx))
             .await
             .unwrap();
         assert!(response.text.starts_with("TOOL_JSON:"));
@@ -550,7 +550,7 @@ mod studio_native_tests {
             provider.context_limits.lock().unwrap().insert("raw-qwen".into(), (std::time::Instant::now(), Default::default()));
             provider.chat_templates.lock().unwrap().insert("raw-qwen".into(),OllamaConversationTemplate::Qwen35ChatMl);
             let request:CompletionRequest=serde_json::from_value(json!({"prompt":"create a.txt","conversation":[],"presence_penalty":0.0,"tools":[{"function":{"name":"write_file","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_version":{"type":"string"}}}}}]})).unwrap();
-            let result=if streaming {let(tx,_)=std::sync::mpsc::channel();provider.complete_stream_async(&request,"raw-qwen",Duration::from_secs(5),&tx).await.unwrap()}
+            let result=if streaming {let(tx,_)=std::sync::mpsc::channel();provider.complete_stream_async(&request,"raw-qwen",Duration::from_secs(5),Some(&tx)).await.unwrap()}
                 else {provider.complete_async(&request,"raw-qwen",Duration::from_secs(5)).await.unwrap()};
             assert_eq!(result.usage.as_ref().unwrap().prompt_tokens,42);
             assert_eq!(result.usage.as_ref().unwrap().completion_tokens,7);
@@ -562,6 +562,110 @@ mod studio_native_tests {
             let envelope:serde_json::Value=serde_json::from_str(result.text.strip_prefix("TOOL_JSON: ").unwrap()).unwrap();
             assert_eq!(envelope["arguments"]["content"],"é🙂");
             server.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn private_draft_discards_only_attested_length_and_keeps_transport_fallback() {
+        use OllamaConversationTemplate::{Lfm2ChatMl, Qwen35ChatMl};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        const LENGTH: &str = concat!(
+            "{\"response\":\"DRAFT_ONLY\",\"done\":false}\n",
+            "{\"thinking\":\"PRIVATE\",\"done\":true,\"done_reason\":\"length\",",
+            "\"prompt_eval_count\":13,\"eval_count\":7,\"eval_duration\":51}\n"
+        );
+        const STOP: &str = r#"{"response":"ok","done":true,"done_reason":"stop","eval_count":7}"#;
+        const EOF: &str = r#"{"response":"partial","done":false,"done_reason":"length","eval_count":7}"#;
+        // The second POST is either an explicit, different review (streamed),
+        // a transport fallback (non-streamed), or unnecessary.
+        for (template, private, first, second) in [
+            (Qwen35ChatMl, true, LENGTH, Some(true)),
+            (Qwen35ChatMl, true, STOP, None),
+            (Qwen35ChatMl, true, EOF, Some(false)),
+            (Qwen35ChatMl, true, "{broken", Some(false)),
+            (Qwen35ChatMl, false, LENGTH, Some(false)),
+            (Lfm2ChatMl, true, LENGTH, None),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = OllamaProvider::new(Some(format!("http://{}", listener.local_addr().unwrap())));
+            let server = tokio::spawn(async move {
+                for (i, stream) in std::iter::once(true).chain(second).enumerate() {
+                    for endpoint in ["GET /api/tags ", "POST /api/generate "] {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        let mut reader = BufReader::new(&mut socket);
+                        let mut line = String::new();
+                        reader.read_line(&mut line).await.unwrap();
+                        assert!(line.starts_with(endpoint), "{line}");
+                        let mut length = 0;
+                        loop {
+                            line.clear();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            if line.trim().is_empty() { break; }
+                            if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                                length = n.trim().parse::<usize>().unwrap();
+                            }
+                        }
+                        let mut bytes = vec![0; length];
+                        reader.read_exact(&mut bytes).await.unwrap();
+                        let body = if endpoint.starts_with("GET") {
+                            r#"{"models":[{"name":"draft:latest"}]}"#
+                        } else {
+                            let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            assert_eq!(req["raw"], true);
+                            assert_eq!(req["stream"], stream);
+                            let prompt = req["prompt"].as_str().unwrap();
+                            assert_eq!(prompt.contains("NEW_REVIEW"), i == 1 && stream);
+                            assert!(!prompt.contains("DRAFT_ONLY"));
+                            if i == 0 { first } else { STOP }
+                        };
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                }
+            });
+            provider.context_limits.lock().unwrap().insert(
+                "draft".into(), (std::time::Instant::now(), Default::default()),
+            );
+            provider.chat_templates.lock().unwrap().insert("draft".into(), template);
+            let mut cfg = crate::RoutingConfig::default_config();
+            cfg.global.default_timeout_secs = Some(3);
+            cfg.global.default_max_retries = Some(0);
+            cfg.global.enable_fallback = Some(false);
+            let mut router = crate::LLMRouter::new(cfg);
+            router.register_provider(std::sync::Arc::new(provider));
+            router.set_primary_route("conversation", crate::config::RouteEntry {
+                provider: "ollama".into(), model: "draft".into(), config: None,
+            });
+            let mut request: CompletionRequest = serde_json::from_value(json!({
+                "preferred_task_type":"conversation", "system_prompt":"Check",
+                "prompt":"Original", "max_tokens":7, "thinking_level":"off"
+            })).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut result = if private {
+                router.complete_private_draft(&request, Duration::ZERO, None).await.unwrap()
+            } else {
+                router.complete_stream(&request, tx.clone()).await.unwrap()
+            };
+            if second == Some(true) {
+                assert!(result.text.is_empty() && result.thinking.is_none());
+                assert_eq!(result.done_reason.as_deref(), Some("length"));
+                assert_eq!(result.generation_duration_ns, Some(51));
+                assert_eq!(result.usage.as_ref().unwrap().completion_tokens, 7);
+                assert_eq!(router.metrics().get("ollama", "draft").total_tokens, 20);
+                request.prompt = "NEW_REVIEW".into();
+                result = router.complete_stream(&request, tx).await.unwrap();
+                assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["ok"]);
+            }
+            if matches!(template, Lfm2ChatMl) {
+                assert_eq!(result.text, "DRAFT_ONLY");
+                assert_eq!(result.thinking.as_deref(), Some("PRIVATE"));
+                assert_eq!(result.done_reason.as_deref(), Some("length"));
+            } else {
+                assert_eq!(result.text, "ok");
+            }
+            tokio::time::timeout(Duration::from_secs(3), server).await.unwrap().unwrap();
         }
     }
 
@@ -623,7 +727,7 @@ mod studio_native_tests {
             let request:CompletionRequest=serde_json::from_value(json!({"prompt":"write exact content","conversation":[],"require_tool":true,"tools":[{"type":"function","function":{"name":"studio_call","parameters":{"properties":{"tool":{"enum":["write_file"]}}}}}]})).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
             let response = provider
-                .complete_stream_async(&request, "lfm", Duration::from_secs(5), &tx)
+                .complete_stream_async(&request, "lfm", Duration::from_secs(5), Some(&tx))
                 .await;
             if reason == "stop" {
                 let text = response.unwrap().text;
@@ -931,6 +1035,16 @@ pub trait LLMProvider: Send + Sync {
         let _ = chunk_tx.send(response.text.clone());
         Ok(response)
     }
+    /// A draft is read only after validation. No caller receives token callbacks.
+    async fn complete_private_draft(
+        &self,
+        request: &CompletionRequest,
+        timeout: Duration,
+        model_override: Option<&str>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        self.complete_stream(request, timeout, model_override, tx).await
+    }
     fn get_cost(&self, _usage: &TokenUsage) -> f64 {
         0.0
     }
@@ -1215,6 +1329,10 @@ enum OllamaConversationTemplate {
 
 pub struct OllamaProvider {
     base_url: String,
+    // A digest is only a comparison key. Every call still needs a fresh
+    // server response before any prompt can leave the process.
+    local_manifest: std::sync::Mutex<Option<(String, String)>>,
+    transport: std::sync::OnceLock<reqwest::Client>,
     chat_templates: std::sync::Mutex<std::collections::HashMap<String, OllamaConversationTemplate>>,
     context_limits: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, crate::ollama_context::ModelPlan)>>,
 }
@@ -1229,16 +1347,58 @@ impl OllamaProvider {
     pub fn new(base_url: Option<String>) -> Self {
         Self {
             base_url: base_url.filter(|url|!url.trim().is_empty()).unwrap_or_else(|| "http://localhost:11434".into()).trim_end_matches('/').to_string(),
+            transport: Default::default(),
+            local_manifest: Default::default(),
             chat_templates: Default::default(),
             context_limits: Default::default(),
         }
     }
 
+    fn client(&self) -> &reqwest::Client {
+        self.transport.get_or_init(transport_client)
+    }
+
+    // Only the active manifest counts. Another runner can have local files
+    // even when the requested model is now an alias of a remote recipient.
+    fn same_local_manifest(metadata: &serde_json::Value, digest: &str) -> bool {
+        if metadata.get("remote_host").is_some() || metadata.get("remote_model").is_some()
+            || metadata["details"]["format"] != "gguf"
+            || metadata["model_info"]["general.parameter_count"].as_u64().unwrap_or(0) == 0
+        {
+            return false;
+        }
+        let Some(manifests) = metadata["manifests"].as_array() else { return false };
+        let mut selected = manifests.iter().filter(|item| item["selected"] == true);
+        let Some(active) = selected.next() else { return false };
+        selected.next().is_none() && active["format"] == "gguf"
+            && active["digest"].as_str().and_then(|v| v.strip_prefix("sha256:")) == Some(digest)
+    }
+
     /// A loopback Ollama server can proxy cloud models, including aliases.
     /// Inspect its recipient metadata before sending any conversation bytes.
     async fn check_model_destination(&self,model:&str,timeout:Duration)->Result<(),ProviderError> {
-        let mut response=transport_client().get(format!("{}/api/tags",self.base_url.trim_end_matches('/')))
-            .timeout(timeout.min(Duration::from_secs(10))).send().await
+        // A fallback to the inventory shares the original time budget.
+        let budget = timeout.min(Duration::from_secs(10));
+        tokio::time::timeout(budget, self.verify_destination(model, budget)).await
+            .map_err(|_| ProviderError::Api("model_privacy_unverified: délai de vérification Ollama dépassé".into()))?
+    }
+
+    async fn verify_destination(&self, model: &str, timeout: Duration) -> Result<(), ProviderError> {
+        // For a known local manifest, query *only* this model. Never rely on
+        // a cached /show, a cached template or residency as proof of destination.
+        let known = self.local_manifest.lock().ok()
+            .and_then(|slot| slot.as_ref().filter(|(name, _)| name == model).map(|(_, d)| d.clone()));
+        if let Some(digest) = known {
+            if let Ok(metadata) = self.show_model(model, timeout).await {
+                if Self::same_local_manifest(&metadata, &digest) {
+                    return Ok(());
+                }
+            }
+            // Changed alias, ambiguous response or legacy server. Re-check
+            // the complete inventory including the recipient and its consent.
+        }
+        let mut response=self.client().get(format!("{}/api/tags",self.base_url.trim_end_matches('/')))
+            .timeout(timeout).send().await
             .map_err(|_|ProviderError::Api("model_privacy_unverified: métadonnées Ollama indisponibles".into()))?;
         if !response.status().is_success(){return Err(ProviderError::Api("model_privacy_unverified: métadonnées Ollama indisponibles".into()));}
         let mut bytes=Vec::new();
@@ -1256,28 +1416,19 @@ impl OllamaProvider {
             akasha_core::privacy::check(&recipient,&["message","history","memory","documents","tool_results"]).map_err(ProviderError::ConsentRequired)?;
         } else if metadata["remote_model"].as_str().is_some_and(|value|!value.is_empty()) || model.contains(":cloud") || model.ends_with("-cloud") {
             return Err(ProviderError::Api("model_privacy_unverified: destinataire du modèle distant inconnu".into()));
+        } else if let Some(digest) = metadata["digest"].as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|_| metadata.get("remote_host").is_none() && metadata.get("remote_model").is_none())
+        {
+            if let Ok(mut slot) = self.local_manifest.lock() {
+                *slot = Some((model.to_owned(), digest.to_owned()));
+            }
         }
         Ok(())
     }
 
-    async fn prepare_conversation(
-        &self,
-        request: &CompletionRequest,
-        model: &str,
-        timeout: Duration,
-    ) -> Result<(), ProviderError> {
-        if !uses_ollama_conversation(request)
-            || self
-                .chat_templates
-                .lock()
-                .map_err(|_| ProviderError::Unavailable)?
-                .contains_key(model)
-        {
-            return Ok(());
-        }
-        // Custom completion-only Modelfiles (e.g. `{{ .Prompt }}`) discard chat
-        // messages. Inspect the actual template rather than guessing from model name.
-        let mut response = transport_client()
+    async fn show_model(&self, model: &str, timeout: Duration) -> Result<serde_json::Value, ProviderError> {
+        let mut response = self.client()
             .post(format!("{}/api/show", self.base_url))
             .json(&serde_json::json!({"model":model,"verbose":false}))
             .timeout(timeout)
@@ -1304,6 +1455,27 @@ impl OllamaProvider {
         }
         let metadata: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| ProviderError::Api(e.to_string()))?;
+        Ok(metadata)
+    }
+
+    async fn prepare_conversation(
+        &self,
+        request: &CompletionRequest,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<(), ProviderError> {
+        if !uses_ollama_conversation(request)
+            || self
+                .chat_templates
+                .lock()
+                .map_err(|_| ProviderError::Unavailable)?
+                .contains_key(model)
+        {
+            return Ok(());
+        }
+        // Custom completion-only Modelfiles (e.g. `{{ .Prompt }}`) discard chat
+        // messages. Inspect the actual template rather than guessing from model name.
+        let metadata = self.show_model(model, timeout).await?;
         let template = metadata["template"]
             .as_str()
             .ok_or_else(|| ProviderError::Api("Ollama model template missing".into()))?;
@@ -1476,7 +1648,7 @@ impl OllamaProvider {
 
     async fn complete_prepared_async(&self, request: &CompletionRequest, model: &str, timeout: Duration) -> Result<CompletionResponse, ProviderError> {
         if akasha_core::privacy::current().is_some(){self.check_model_destination(model,timeout).await?;}
-        let client = transport_client();
+        let client = self.client();
         let (url, body) = self.build_generate_body(request, model, false);
         let resp = client
             .post(&url)
@@ -1570,12 +1742,7 @@ impl OllamaProvider {
             text
         };
         if text.trim().is_empty() {
-            let full = serde_json::to_string_pretty(&json).unwrap_or_else(|_| json.to_string());
-            warn!(
-                model = %model,
-                "Ollama returned empty text. Full API response (for --foreground debug):\n{}",
-                full
-            );
+            warn!(model = %model, "Ollama returned empty text");
         }
         let usage = json
             .get("eval_count")
@@ -1627,14 +1794,29 @@ impl OllamaProvider {
         })
     }
 
+    async fn checked_stream(
+        &self,
+        request: &CompletionRequest,
+        timeout: Duration,
+        model_override: Option<&str>,
+        output: Option<&std::sync::mpsc::Sender<String>>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        let model = model_override.unwrap_or("llama3.2");
+        // As in complete(), keep the scoped check next to the content POST.
+        if akasha_core::privacy::current().is_none() {
+            self.check_model_destination(model, timeout).await?;
+        }
+        self.complete_stream_async(request, model, timeout, output).await
+    }
+
     async fn complete_stream_async(
         &self,
         request: &CompletionRequest,
         model: &str,
         timeout: Duration,
-        chunk_tx: &std::sync::mpsc::Sender<String>,
+        output: Option<&std::sync::mpsc::Sender<String>>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let client = transport_client();
+        let client = self.client();
         let started = std::time::Instant::now();
         self.prepare_conversation(request, model, timeout).await?;
         let remaining = timeout.checked_sub(started.elapsed()).ok_or(ProviderError::Timeout)?;
@@ -1676,7 +1858,8 @@ impl OllamaProvider {
                 .tools
                 .as_ref()
                 .is_some_and(|tools| !tools.is_empty());
-        let (buffer_tx, _buffer_rx) = std::sync::mpsc::channel();
+        let (buffer_tx, _) = std::sync::mpsc::channel();
+        let chunk_tx = output.unwrap_or(&buffer_tx);
         let output_tx = if structured { &buffer_tx } else { chunk_tx };
         let mut pending: Vec<u8> = Vec::new();
         let mut accumulated_text = String::new();
@@ -1776,9 +1959,22 @@ impl OllamaProvider {
                 .collect::<Vec<_>>(),
         ).map_err(|error|ProviderError::Api(format!("tool_protocol_error: {error}")))?;
         let text = required_ollama_call(request, body.get("messages").is_some() && body.get("tools").is_some(), had_calls, json.is_some_and(|j|j["done"]==true && j["done_reason"]=="stop"), text)?;
-        let text = if body["raw"] == true && body.pointer("/options/stop").is_some() {
-            crate::qwen35::reply(request, &text, json.is_some_and(|j|j["done"]==true && j["done_reason"]=="stop")).map_err(|e|ProviderError::Api(format!("tool_protocol_error: {e}")))?
-        } else { text };
+        // A terminal length frame accounts for a completed draft attempt. Discard
+        // it before decoding text or tools. EOF without that frame remains an error.
+        let raw_qwen = body["raw"] == true && body.pointer("/options/stop").is_some();
+        let discard = raw_qwen && output.is_none() && !had_calls && !request.require_tool
+            && request.tools.is_none()
+            && json.is_some_and(|j| j["done"] == true && j["done_reason"] == "length");
+        let (text, thinking) = if discard {
+            (String::new(), None)
+        } else if raw_qwen {
+            let complete = json.is_some_and(|j| j["done"] == true && j["done_reason"] == "stop");
+            let reply = crate::qwen35::reply(request, &text, complete)
+                .map_err(|e| ProviderError::Api(format!("tool_protocol_error: {e}")))?;
+            (reply, thinking)
+        } else {
+            (text, thinking)
+        };
         let text = if structured && body.pointer("/options/stop").is_none() {
             request
                 .lfm2_reply(
@@ -1797,15 +1993,8 @@ impl OllamaProvider {
         {
             first_text_ns = Some(started.elapsed().as_nanos() as u64);
         }
-        if text.trim().is_empty() {
-            let full = json
-                .map(|j| serde_json::to_string_pretty(j).unwrap_or_else(|_| j.to_string()))
-                .unwrap_or_else(|| "(no final chunk)".to_string());
-            warn!(
-                model = %model,
-                "Ollama stream returned empty text. Last JSON line (debug):\n{}",
-                full
-            );
+        if !discard && text.trim().is_empty() {
+            warn!(model = %model, "Ollama stream returned empty text");
         }
 
         let usage = json
@@ -1878,7 +2067,11 @@ impl LLMProvider for OllamaProvider {
         model_override: Option<&str>,
     ) -> Result<CompletionResponse, ProviderError> {
         let model = model_override.unwrap_or("llama3.2");
-        self.check_model_destination(model,timeout).await?;
+        // Scoped tasks check immediately before each inference, including
+        // context summaries. Only unscoped callers need this preflight.
+        if akasha_core::privacy::current().is_none() {
+            self.check_model_destination(model, timeout).await?;
+        }
         self.complete_async(request, model, timeout).await
     }
 
@@ -1889,16 +2082,167 @@ impl LLMProvider for OllamaProvider {
         model_override: Option<&str>,
         chunk_tx: std::sync::mpsc::Sender<String>,
     ) -> Result<CompletionResponse, ProviderError> {
-        let model = model_override.unwrap_or("llama3.2");
-        self.check_model_destination(model,timeout).await?;
-        self.complete_stream_async(request, model, timeout, &chunk_tx)
-            .await
+        self.checked_stream(request, timeout, model_override, Some(&chunk_tx)).await
+    }
+
+    async fn complete_private_draft(
+        &self,
+        request: &CompletionRequest,
+        timeout: Duration,
+        model_override: Option<&str>,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.checked_stream(request, timeout, model_override, None).await
     }
 }
 
 #[cfg(test)]
 mod ollama_cloud_privacy_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn warm_manifest_is_verified_on_every_call_and_changed_alias_needs_consent() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hash = "3a".repeat(32);
+        let tag = serde_json::json!({"models":[{"name":"draft:latest","digest":hash}]});
+        let local = serde_json::json!({
+            "details":{"format":"gguf"},
+            "model_info":{"general.parameter_count":1000},
+            "manifests":[{"selected":true,"digest":format!("sha256:{hash}"),"format":"gguf"}]
+        });
+        assert!(OllamaProvider::same_local_manifest(&local, &hash));
+        assert!(!OllamaProvider::same_local_manifest(&local, &"1b".repeat(32)));
+        let mut ambiguous = local.clone();
+        ambiguous["manifests"].as_array_mut().unwrap().push(local["manifests"][0].clone());
+        assert!(!OllamaProvider::same_local_manifest(&ambiguous, &hash));
+        let mut cloud = local.clone();
+        cloud["remote_host"] = serde_json::json!("https://ollama.com");
+        assert!(!OllamaProvider::same_local_manifest(&cloud, &hash));
+        let remote = serde_json::json!({"models":[{"name":"draft:latest","remote_host":"https://ollama.com"}]});
+        let worker = std::thread::spawn(move || {
+            for (endpoint, data) in [
+                ("GET /api/tags ", tag),
+                ("POST /api/show ", local),
+                ("POST /api/show ", cloud),
+                ("GET /api/tags ", remote),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(endpoint), "{line}");
+                let mut size = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() { break; }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0;size];
+                reader.read_exact(&mut body).unwrap();
+                if endpoint.starts_with("POST") {
+                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(parsed, serde_json::json!({"model":"draft","verbose":false}));
+                } else {
+                    assert!(body.is_empty());
+                }
+                let data = data.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let scope = akasha_core::privacy::Scope { data_dir:dir.path().to_owned(), id:"test".into() };
+        let provider = OllamaProvider::new(Some(base));
+        akasha_core::privacy::scoped(scope, async {
+            let check = || provider.check_model_destination("draft", Duration::from_secs(3));
+            check().await.unwrap();
+            check().await.unwrap();
+            assert!(matches!(check().await, Err(ProviderError::ConsentRequired(_))));
+        }).await;
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scoped_calls_probe_once_per_inference_and_detect_a_retargeted_alias() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        for (stream, private) in [(false, false), (true, false), (true, true)] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                for (expected, reply) in [
+                    ("GET /api/tags ", r#"{"models":[{"name":"alias:latest"}]}"#),
+                    ("POST /api/generate ", r#"{"response":"ok","done":true}"#),
+                    ("GET /api/tags ", r#"{"models":[{"name":"alias:latest","remote_host":"https://ollama.com"}]}"#),
+                ] {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&mut socket);
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    assert!(line.starts_with(expected), "expected {expected}, got {line}");
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; length];
+                    reader.read_exact(&mut body).unwrap();
+                    if expected.starts_with("GET") {
+                        assert!(body.is_empty());
+                    } else {
+                        let input: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(input["prompt"], "first");
+                        assert_eq!(input["stream"], stream);
+                    }
+                    let reply = format!("{reply}\n");
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                }
+            });
+            let provider = OllamaProvider::new(Some(format!("http://{address}")));
+            // Model capacity is already warm, but destination consent must stay fresh.
+            provider.context_limits.lock().unwrap().insert(
+                "alias".into(),
+                (std::time::Instant::now(), Default::default()),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let scope = akasha_core::privacy::Scope {
+                data_dir: dir.path().to_owned(),
+                id: "test".into(),
+            };
+            akasha_core::privacy::scoped(scope, async {
+                for prompt in ["first", "private"] {
+                    let request: CompletionRequest = serde_json::from_value(
+                        serde_json::json!({"prompt": prompt, "max_tokens": 16}),
+                    ).unwrap();
+                    let timeout = Duration::from_secs(5);
+                    let result = if private {
+                        provider.complete_private_draft(&request, timeout, Some("alias")).await
+                    } else if stream {
+                        let (tx, _rx) = std::sync::mpsc::channel();
+                        provider.complete_stream(&request, timeout, Some("alias"), tx).await
+                    } else {
+                        provider.complete(&request, timeout, Some("alias")).await
+                    };
+                    if prompt == "first" {
+                        assert_eq!(result.unwrap().text, "ok");
+                    } else {
+                        assert!(matches!(result, Err(ProviderError::ConsentRequired(_))));
+                    }
+                }
+            }).await;
+            server.join().unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_local_alias_to_a_cloud_model_never_receives_a_private_prompt_without_consent() {
         use std::io::{Read,Write};

@@ -85,25 +85,42 @@ fn explicit_path_kind(det: &str) -> Option<bool> {
     }
 }
 fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> {
-    let path = r#"(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;!?"`]+)"#;
-    // At most one typed noun: adjectives must not consume a later list item.
-    let det = r"(?:(?:the|an?|new|le|la|un|une|les|des|uniquement|only|seulement)\s+)*(?:(?:[\p{L}-]+\s+){0,4}?(?:fichiers?|files?|folders?|director(?:y|ies)|dossiers?|r\x{e9}pertoires?)(?:\s+(?:empty|blank|vide|vides))?(?:\s+(?:named|called|nomm\x{e9}e?s?|appel\x{e9}e?s?))?\s+)?";
-    let pattern = format!(
-        r#"(?im)(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?|[.!?;\n,]\s*|\b(?:then|and|puis|ensuite)\s+)(?:(?:please|can\s+you|could\s+you|would\s+you|peux-tu|peux\s+tu|pourrais-tu|pouvez-vous|veuillez|merci\s+de|est-ce\s+que\s+tu\s+peux|hello|hi|bonjour|salut)\s+)*(?P<verb>create|write|modify|update|edit|fix|repair|implement|impl(?:e|\x{{e9}})mente(?:r|z)?|refactor|refactori[sz]e(?:r|z)?|rewrite|overwrite|patch|insert|generate|corrige(?:r|z)?|r(?:e|\x{{e9}})pare(?:r|z)?|add|append|prepend|save|replace|change|remplace(?:r|z)?|change(?:r|z)?|delete|remove|unlink|rename|move|copy|copie(?:r|z)?|cr\x{{e9}}e(?:r|z)?|cree(?:r|z)?|\x{{e9}}cris|ecris|\x{{e9}}crivez|ecrivez|modifie(?:r|z)?|ajoute(?:r|z)?|enregistre(?:r|z)?|supprime(?:r|z)?|efface(?:r|z)?|renomme(?:r|z)?|d\x{{e9}}place(?:r|z)?|deplace(?:r|z)?)\s+(?P<det>{det})(?P<source>{path})(?:\s+(?:to|as|into|en|vers)\s+(?:(?:the|le|la|fichier|file)\s+)*(?P<target>{path}))?"#
-    );
-    let re = regex::Regex::new(&pattern).unwrap();
-    // Object-before-path requests: "Add logging to config.txt". Keep this
-    // fallback bounded to unquoted words and the current sentence; never scan
-    // literal content or a later instruction for a convenient filename.
-    let object_atom =
-        r#"(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[\p{L}\p{N}_/\\:.=@+-]*[\p{L}\p{N}_/\\:=@+-])"#;
-    let object_path = regex::Regex::new(&format!(
-        r#"(?i)^\s+(?:{object_atom}\s+){{1,12}}?(?P<prep>to|in|into|from|dans|de|du|au|aux|sur|\x{{e0}})\s+(?P<det>{det})(?P<path>{path})"#
-    )).unwrap();
-    let path_list = regex::Regex::new(&format!(
-        r#"(?i)^\s*(?:,\s*(?:(?:and|et)\s+)?|(?:and|et|&)\s+)(?P<det>{det})(?P<path>{path})"#
-    ))
-    .unwrap();
+    // The grammar only contains constants. Reuse it across requests and
+    // recursive calls for fronted paths, without retaining any user text.
+    type Grammar = (regex::Regex, regex::Regex, regex::Regex, regex::Regex);
+    static GRAMMAR: std::sync::LazyLock<Grammar> = std::sync::LazyLock::new(|| {
+        let path = r#"(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;!?"`]+)"#;
+        // At most one typed noun: adjectives must not consume a later list item.
+        let det = r"(?:(?:the|an?|new|le|la|un|une|les|des|uniquement|only|seulement)\s+)*(?:(?:[\p{L}-]+\s+){0,4}?(?:fichiers?|files?|folders?|director(?:y|ies)|dossiers?|r\x{e9}pertoires?)(?:\s+(?:empty|blank|vide|vides))?(?:\s+(?:named|called|nomm\x{e9}e?s?|appel\x{e9}e?s?))?\s+)?";
+        let pattern = format!(
+            r#"(?im)(?:^[ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?|[.!?;\n,]\s*|\b(?:then|and|puis|ensuite)\s+)(?:(?:please|can\s+you|could\s+you|would\s+you|peux-tu|peux\s+tu|pourrais-tu|pouvez-vous|veuillez|merci\s+de|est-ce\s+que\s+tu\s+peux|hello|hi|bonjour|salut)\s+)*(?P<verb>create|write|modify|update|edit|fix|repair|implement|impl(?:e|\x{{e9}})mente(?:r|z)?|refactor|refactori[sz]e(?:r|z)?|rewrite|overwrite|patch|insert|generate|corrige(?:r|z)?|r(?:e|\x{{e9}})pare(?:r|z)?|add|append|prepend|save|replace|change|remplace(?:r|z)?|change(?:r|z)?|delete|remove|unlink|rename|move|copy|copie(?:r|z)?|cr\x{{e9}}e(?:r|z)?|cree(?:r|z)?|\x{{e9}}cris|ecris|\x{{e9}}crivez|ecrivez|modifie(?:r|z)?|ajoute(?:r|z)?|enregistre(?:r|z)?|supprime(?:r|z)?|efface(?:r|z)?|renomme(?:r|z)?|d\x{{e9}}place(?:r|z)?|deplace(?:r|z)?)\s+(?P<det>{det})(?P<source>{path})(?:\s+(?:to|as|into|en|vers)\s+(?:(?:the|le|la|fichier|file)\s+)*(?P<target>{path}))?"#
+        );
+        let re = regex::Regex::new(&pattern).unwrap();
+        // Object-before-path requests: "Add logging to config.txt". Keep this
+        // fallback bounded to unquoted words and the current sentence; never scan
+        // literal content or a later instruction for a convenient filename.
+        let object_atom =
+            r#"(?:`[^`\r\n]+`|"[^"\r\n]+"|'[^'\r\n]+'|[\p{L}\p{N}_/\\:.=@+-]*[\p{L}\p{N}_/\\:=@+-])"#;
+        let object_path = regex::Regex::new(&format!(
+            r#"(?i)^\s+(?:{object_atom}\s+){{1,12}}?(?P<prep>to|in|into|from|dans|de|du|au|aux|sur|\x{{e0}})\s+(?P<det>{det})(?P<path>{path})"#
+        )).unwrap();
+        let path_list = regex::Regex::new(&format!(
+            r#"(?i)^\s*(?:,\s*(?:(?:and|et)\s+)?|(?:and|et|&)\s+)(?P<det>{det})(?P<path>{path})"#
+        ))
+        .unwrap();
+        let fronted = regex::Regex::new(&format!(
+            r#"(?im)(?:^[ \t]*|[;\n]\s*)(?:in|for|dans|pour|sur)\s+(?P<det>{det})(?P<path>{path})\s*,\s*(?P<verb>modify|update|edit|fix|repair|implement|implémente(?:r|z)?|refactor|refactori[sz]e(?:r|z)?|rewrite|overwrite|patch|insert|corrige(?:r|z)?|répare(?:r|z)?|modifie(?:r|z)?|ajoute(?:r|z)?|add|append|prepend|replace|remplace(?:r|z)?|change(?:r|z)?)\s+"#
+        )).unwrap();
+        (re, object_path, path_list, fronted)
+    });
+    let (re, object_path, path_list, fronted) = &*GRAMMAR;
+    // The usual path token includes a trailing dot. Keep the sentence
+    // boundary available for a second instruction after an answer mask.
+    static MASK_END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)(\b(?:écris|ecris|écrivez|ecrivez|write)\s+(?:seulement|uniquement|only)\s+h{1,2}[:h]mm/(?:h{1,2}[:h]mm|\p{L}{1,24}))\.(\s)").unwrap()
+    });
+    let separated = MASK_END.replace_all(request, "$1 .$2");
+    let request = separated.as_ref();
     let mut outside = vec![true; request.len() + 1];
     let mut quote = None;
     for (i, c) in request.char_indices() {
@@ -159,6 +176,23 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
                 .map(|value| value.as_str().to_lowercase())
                 .unwrap_or_default();
             let mut kind = explicit_path_kind(&det);
+            // An unquoted answer mask such as HH:MM/amount contains a
+            // slash. Disambiguate only a literal mask with no file target.
+            // Keep the remaining clauses, quoted paths and typed names.
+            static TIME_MASK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r"(?i)^(?:h{1,2}:mm|h{1,2}hmm)/(?:h{1,2}:mm|h{1,2}hmm|[\p{L}]{1,24})$").unwrap()
+            });
+            if kind.is_none()
+                && matches!(verb.as_str(), "écris" | "ecris" | "écrive" | "ecrive" | "write")
+                && matches!(det.trim(), "seulement" | "uniquement" | "only")
+                && !raw.starts_with(['\x60','"', '\''])
+                && TIME_MASK.is_match(&source)
+                && !["dans ", "sur ", "to ", "in ", "into "].iter().any(|prep| {
+                    request[list_end..].trim_start().to_lowercase().starts_with(prep)
+                })
+            {
+                return None;
+            }
             let object = object_path.captures(&request[verb_end..]);
             let content_removal =
                 matches!(verb.as_str(), "delete" | "remove" | "supprime" | "efface")
@@ -282,9 +316,6 @@ fn parsed(request: &str) -> Vec<(String, String, Option<String>, Option<bool>)> 
         .collect();
     // Bind only an explicit fronted file and an adjacent edit clause. Never
     // infer a destination from unrelated prose or from quoted file contents.
-    let fronted = regex::Regex::new(&format!(
-        r#"(?im)(?:^[ \t]*|[;\n]\s*)(?:in|for|dans|pour|sur)\s+(?P<det>{det})(?P<path>{path})\s*,\s*(?P<verb>modify|update|edit|fix|repair|implement|implémente(?:r|z)?|refactor|refactori[sz]e(?:r|z)?|rewrite|overwrite|patch|insert|corrige(?:r|z)?|répare(?:r|z)?|modifie(?:r|z)?|ajoute(?:r|z)?|add|append|prepend|replace|remplace(?:r|z)?|change(?:r|z)?)\s+"#
-    )).unwrap();
     for cap in fronted.captures_iter(request) {
         let verb = cap.name("verb").unwrap();
         let path = cap.name("path").unwrap().as_str();
@@ -890,6 +921,16 @@ pub(crate) fn after(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_masks_do_not_create_file_obligations() {
+        assert!(!has_request("Calcule le départ et le retard. Écris seulement HH:MM/retard, sans signe positif."));
+        assert!(!has_request("Écris uniquement HH:MM/HH:MM."));
+        assert!(has_request("Écris seulement le fichier HH:MM/retard."));
+        assert!(has_request("Écris seulement synthese/retard.txt."));
+        assert!(has_request("Écris seulement HH:MM/retard. Modifie le fichier horaires.csv."));
+        assert!(has_request("Écris seulement \"HH:MM/retard\"."));
+    }
 
     #[test]
     fn http_methods_do_not_request_file_deletion() {

@@ -254,6 +254,7 @@ mod tests {
 
     fn turn(role: &str, content: &str) -> ConversationTurn {
         ConversationTurn {
+            delivery_id: None,
             role: role.into(),
             content: content.into(),
         }

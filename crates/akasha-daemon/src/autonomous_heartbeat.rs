@@ -172,6 +172,7 @@ async fn tick(
         execution_mode: Some(ExecutionMode::Orchestrated),
         preferred_task_type: Some(heartbeat_task_type.to_string()),
         incognito: false,
+        omissions: Default::default(),
     };
 
     // Drop am_store before .await so the future remains Send

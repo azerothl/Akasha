@@ -193,6 +193,21 @@ pub(crate) async fn plan(router: &LLMRouter, data: &Path, usage: &'static str, t
     if !router.fallback_enabled() && !router.free_mode_enabled() {
         choices.retain(|route| routes.get(source).and_then(|r| r.primary.as_ref()) == Some(*route));
     }
+    // With only the primary conversation route there is nothing to rank.
+    // Leave selection to the normal router, including its per-call consent
+    // check. A manual selection or any alternative still needs the inventory.
+    if task == "conversation"
+        && manual.is_none()
+        && !use_specialist
+        && !router.free_mode_enabled()
+        && choices.len() == 1
+        && primary == choices.first().copied()
+        && routes
+            .get(task)
+            .is_some_and(|route| route.fallback.is_empty())
+    {
+        return automatic;
+    }
     let inventory =
         if !choices.is_empty() || manual.as_ref().is_some_and(|r| r.provider == "ollama") {
             inventory(
@@ -300,6 +315,38 @@ mod tests {
             "code_generation"
         );
     }
+    #[tokio::test]
+    async fn sole_conversation_route_needs_no_inventory() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        for alternatives in [false, true] {
+            let config = serde_json::json!({
+                "providers": {"ollama": {"base_url": url}},
+                "global": {"enable_fallback": true},
+                "task_types": {"conversation": {
+                    "primary": {"provider": "ollama", "model": "alpha"},
+                    "fallback": if alternatives {
+                        vec![serde_json::json!({"provider":"ollama", "model":"beta"})]
+                    } else { vec![] }
+                }}
+            });
+            let router = LLMRouter::new(serde_json::from_value(config).unwrap());
+            let route = plan(&router, data.path(), "conversation", "conversation").await;
+            assert_eq!(listener.accept().is_ok(), alternatives);
+            // An unresponsive inventory must preserve the configured route.
+            assert!(!route.manual && route.preference.is_none());
+            assert_eq!(
+                router
+                    .primary_route_for_task_type("conversation")
+                    .unwrap()
+                    .1,
+                "alpha"
+            );
+        }
+    }
+
     #[test]
     fn quick_prefers_warm_then_smallest_available() {
         let mut inventory = Inventory {

@@ -160,7 +160,12 @@ impl ScheduleStore {
     }
 
     pub fn insert_schedule(&self, s: &Schedule) -> anyhow::Result<()> {
-        self.conn.execute(
+        Self::insert_on(&self.conn, s)
+    }
+
+    /// Keep a confirmed plan and its first schedule in the same transaction.
+    pub fn insert_on(conn: &Connection, s: &Schedule) -> anyhow::Result<()> {
+        conn.execute(
             r#"
             INSERT INTO schedules (id, name, description, enabled, timezone, rrule, interval_seconds, start_at, end_at, channel_context, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)

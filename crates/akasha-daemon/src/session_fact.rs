@@ -134,7 +134,7 @@ pub(crate) fn resolve<'a>(message: &str, turns: &'a [ConversationTurn]) -> Optio
 mod tests {
     use super::*;
     fn turn(content: &str) -> ConversationTurn {
-        ConversationTurn { role: "user".into(), content: content.into() }
+        ConversationTurn { delivery_id: None, role: "user".into(), content: content.into() }
     }
 
     #[test]

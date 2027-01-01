@@ -118,7 +118,7 @@ pub(crate) async fn execute_tool_call_impl(
     long_term_client: Option<&LongTermMemoryClient>,
     task_id: Uuid,
     store_path: Option<&std::path::Path>,
-    conv_tx: Option<mpsc::Sender<OrchestratorTask>>,
+    conversation: Option<(mpsc::Sender<OrchestratorTask>, &crate::inline_reply::privacy::Privacy)>,
     message_webhook_url: Option<&str>,
     plugin_registry: Option<&std::sync::Arc<crate::plugins::PluginRegistry>>,
     device_bridge: Option<&std::sync::Arc<crate::device_bridge::DeviceBridge>>,
@@ -1494,8 +1494,9 @@ pub(crate) async fn execute_tool_call_impl(
             if message.is_empty() {
                 return (false, "[sessions_spawn] usage: sessions_spawn <message> [session_id]".to_string(), None);
             }
-            match (store_path, conv_tx) {
-                (Some(path), Some(tx)) => {
+            match (store_path, conversation) {
+                (Some(path), Some((tx, omissions))) => {
+                    let message = omissions.redact(&message);
                     let new_id = Uuid::new_v4();
                     let now = chrono::Utc::now();
                     const MAX_MSG: usize = 500;
@@ -1518,7 +1519,7 @@ pub(crate) async fn execute_tool_call_impl(
                     };
                     match TaskStore::open(path) {
                         Ok(store) => {
-                            if store.insert(&task).is_err() {
+                            if store.insert_with_private_context(&task, omissions.active()).is_err() {
                                 return (false, "[sessions_spawn] failed to insert task".to_string(), None);
                             }
                             let sid = if child_session_id.is_empty() {
@@ -1535,6 +1536,7 @@ pub(crate) async fn execute_tool_call_impl(
                                     execution_mode: None,
                                     preferred_task_type: None,
                                     incognito: false,
+                                    omissions: omissions.clone(),
                                 })
                                 .await
                                 .is_err()

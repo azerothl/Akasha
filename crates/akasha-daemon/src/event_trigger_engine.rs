@@ -236,6 +236,7 @@ pub async fn fire_triggers(
                 execution_mode: exec_mode,
                 preferred_task_type: trigger.assigned_agent.clone(),
                 incognito: false,
+                omissions: Default::default(),
             })
             .await
             .is_err()

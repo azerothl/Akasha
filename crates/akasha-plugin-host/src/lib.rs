@@ -489,16 +489,8 @@ pub fn default_engine() -> Engine {
 
 fn map_wasm_run_error(err: wasmtime::Error) -> PluginError {
     let msg = err.to_string().to_lowercase();
-    // #region agent log
-    debug_log(
-        "H1",
-        "crates/akasha-plugin-host/src/lib.rs:378",
-        "Wasm run returned error",
-        serde_json::json!({
-            "error": msg
-        }),
-    );
-    // #endregion
+    // A guest may echo its input in an error. Classify it locally without
+    // forwarding the raw text to stderr, even in host debug mode.
     if msg.contains("all fuel consumed")
         || msg.contains("out of fuel")
         || msg.contains("interrupt")
