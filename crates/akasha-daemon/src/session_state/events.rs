@@ -154,7 +154,8 @@ fn event_statements(text: &str) -> String {
                 rx!(r"(?i)^(?:est-ce qu(?:e\b|')|(?:qui|quels?|quelles?|combien|quand|où)\b)");
             !part.ends_with('?')
                 && (!question.is_match(part)
-                    || rx!(r"(?i)^(?:quand|où|qui)\b[^,]+,\s+\S").is_match(part))
+                    || rx!(r"(?i)^(?:quand|où|qui|quels?|quelles?|combien)\b[^,]+,\s+\S")
+                        .is_match(part))
         })
         .collect::<Vec<_>>()
         .join(". ")
@@ -330,6 +331,65 @@ mod tests {
         assert_eq!(
             evidence(&history, "Quel est le code de salle de Jazz ?").as_deref(),
             Some("R-2")
+        );
+    }
+
+    #[test]
+    fn corrections_survive_discourse_markers_and_adjacent_transfers() {
+        let q = "Quelle est la recette de Jazz ?";
+        assert_eq!(
+            evidence(&[MUSIC, "Jazz compte désormais 6 invités."], q).as_deref(),
+            Some("175")
+        );
+        for change in [
+            "Jazz ajoute maintenant cinq participants payants.",
+            "Cinq participants payants de Jazz en plus.",
+            "Jazz est confirmé. Puis, il ajoute cinq participants payants.",
+            "Jazz est confirmé. Cinq participants payants s'ajoutent.",
+        ] {
+            assert_eq!(
+                evidence(&[MUSIC, change], q).as_deref(),
+                Some("224"),
+                "{change}"
+            );
+        }
+        let count = "Combien d'inscrits pour Jazz ?";
+        assert_eq!(
+            evidence(
+                &[MUSIC, "Jazz compte 31 inscrits et ne change pas de salle."],
+                count
+            )
+            .as_deref(),
+            Some("31")
+        );
+        let room = "Quel est le code de salle de Jazz ?";
+        for change in [
+            "Jazz n'est pas encore en salle X-2.",
+            "Jazz n'est pas actuellement en salle X-2.",
+        ] {
+            assert_eq!(
+                evidence(&[MUSIC, change], room).as_deref(),
+                Some("E-2"),
+                "{change}"
+            );
+        }
+        assert_eq!(
+            evidence(
+                &[MUSIC, "Quelle que soit l'affluence, Jazz est en salle R-2."],
+                room
+            )
+            .as_deref(),
+            Some("R-2")
+        );
+        let turns = [MUSIC, ART, "Peinture commence à 10:00 pour une heure.",
+            "Peinture reçoit cinq personnes payantes transférées de Jazz. Peinture commence désormais à 14:00."];
+        assert_eq!(
+            evidence(&turns, "Quelle est l'heure de fin de Peinture ?").as_deref(),
+            Some("15:00")
+        );
+        assert_eq!(
+            evidence(&turns, "Quelle est la recette de Peinture ?").as_deref(),
+            Some("168")
         );
     }
 

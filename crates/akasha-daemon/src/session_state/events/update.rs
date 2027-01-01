@@ -120,6 +120,40 @@ impl Ledger {
         self.set_gap(q);
     }
 
+    // A transfer is one assertion. Later assertions in the same message
+    // must still be replayed against the updated participant counts.
+    fn transfer_attendance(&mut self, transfer: &str) -> Option<()> {
+        if self.mentions(transfer).len() != 2 {
+            return None;
+        }
+        let role = |pattern: &Regex| {
+            let mut ids = pattern.captures_iter(transfer).filter_map(|found| {
+                let name = found.get(1).or_else(|| found.get(2))?;
+                self.event_id(name.as_str())
+            });
+            let id = ids.next()?;
+            ids.all(|other| other == id).then_some(id)
+        };
+        let from = role(rx!(
+            r"\b(?:(?:de |d')([\p{L}\d_-]+)|([\p{L}\d_-]+) transfère)\b"
+        ))?;
+        let to = role(rx!(
+            r"\b(?:(?:vers |à )([\p{L}\d_-]+)|([\p{L}\d_-]+) reçoit)\b"
+        ))?;
+        let n = first_number(
+            transfer,
+            rx!(r"\b([\p{L}\d-]+) (?:personnes? |places? )?payant"),
+        )?;
+        if from == to || self.events[from].paying()? < n {
+            return None;
+        }
+        let remaining = self.events[from].total?.checked_sub(n)?;
+        let received = self.events[to].total?.checked_add(n)?;
+        self.events[from].total = Some(remaining);
+        self.events[to].total = Some(received);
+        Some(())
+    }
+
     pub(super) fn apply(&mut self, text: &str, q: &str) -> Option<()> {
         if let Some(found) = rx!(r"(?i:absent|manquant|inconnu)[^.!?]{0,48}(?i:écris|indique|réponds|utilise) ([\p{Lu}\d_-]+)\b").captures(text)
             .or_else(|| rx!(r"(?i:écris|indique|réponds|utilise) ([\p{Lu}\d_-]+)\b[^.!?]{0,48}(?i:absent|manquant|inconnu)").captures(text)) {
@@ -203,43 +237,6 @@ impl Ledger {
             return Some(());
         }
 
-        if any(facts, &["transféré", "transfère"]) && facts.contains("payant") {
-            // Resolve both roles in the transfer itself, independently of
-            // mention order or a question in the next sentence.
-            let mut transfers = facts
-                .split(['.', '!', ';'])
-                .filter(|s| any(s, &["transféré", "transfère"]));
-            let transfer = transfers.next()?;
-            if transfers.next().is_some() || self.mentions(transfer).len() != 2 {
-                return None;
-            }
-            let role = |pattern: &Regex| {
-                let mut ids = pattern.captures_iter(transfer).filter_map(|found| {
-                    let name = found.get(1).or_else(|| found.get(2))?;
-                    self.event_id(name.as_str())
-                });
-                let id = ids.next()?;
-                ids.all(|other| other == id).then_some(id)
-            };
-            let from = role(rx!(
-                r"\b(?:(?:de |d')([\p{L}\d_-]+)|([\p{L}\d_-]+) transfère)\b"
-            ))?;
-            let to = role(rx!(
-                r"\b(?:(?:vers |à )([\p{L}\d_-]+)|([\p{L}\d_-]+) reçoit)\b"
-            ))?;
-            let n = first_number(
-                transfer,
-                rx!(r"\b([\p{L}\d-]+) (?:personnes? |places? )?payant"),
-            )?;
-            if from == to || self.events[from].paying()? < n {
-                return None;
-            }
-            let remaining = self.events[from].total?.checked_sub(n)?;
-            let received = self.events[to].total?.checked_add(n)?;
-            self.events[from].total = Some(remaining);
-            self.events[to].total = Some(received);
-            return Some(());
-        }
         let room = rx!(
             r"(?:en salle |[Ss]alle (?:est |devient |passe à )|(?:déplacée? |transférée? )?dans (?:la salle )?)([\p{Lu}\d][\p{L}\d_-]*)\b"
         );
@@ -252,9 +249,17 @@ impl Ledger {
                 continue;
             }
             let clause = sentence.to_lowercase();
+            if any(&clause, &["transféré", "transfère"]) && clause.contains("payant") {
+                self.transfer_attendance(&clause)?;
+                subject = None;
+                continue;
+            }
+            let continuation =
+                rx!(r"^(?:(?:et|mais|puis|ensuite|alors|désormais|[\pL]+ment)\b,?\s+)+")
+                    .replace(&clause, "");
             match self.mentions(&clause).as_slice() {
                 [id] => subject = Some(*id),
-                [] if rx!(r"^(?:il|elle|ils|elles|on|les autres|les suivants|sa|son|ses|celui-ci|celle-ci|ce dernier|cette dernière|le tarif|le prix|la salle|les places|tous|toutes|[0-9]+)\b").is_match(clause.trim()) => (),
+                [] if rx!(r"^(?:il|elle|ils|elles|on|les autres|les suivants|sa|son|ses|celui-ci|celle-ci|ce dernier|cette dernière|le tarif|le prix|la salle|les places|tous|toutes|[0-9]+)\b").is_match(&continuation) || continuation.split_whitespace().next().and_then(integer).is_some() => (),
                 _ => {
                     subject = None;
                     continue;
@@ -275,7 +280,7 @@ impl Ledger {
                 if name.len() > 80 {
                     return None;
                 }
-                if rx!(r"(?i)\b(?:pas|non|jamais|ni|(?:ne |n')\w+ plus)\s*$").is_match(clause) {
+                if rx!(r"(?i)\b(?:pas|non|jamais|ni|(?:ne |n')\w+ plus)(?:\s+(?:encore|déjà|toujours|[\pL]+ment))*\s*$").is_match(clause) {
                     excluded.push(name);
                 } else if assigned.replace(name).is_some_and(|prior| prior != name) {
                     return None;
@@ -313,19 +318,28 @@ impl Event {
             let span = group.get(0).expect("quantity");
             let before = &q[..span.start()];
             let after = &q[span.end()..];
-            let arrival = rx!(r"\bajout(?:e|ent|er)\s+$").is_match(before)
-                || rx!(r"^\s+(?:en plus|supplémentaires?|(?:(?:de |d')\w+ )?s'ajout(?:e|ent))\b")
+            let arrival = rx!(r"\bajout(?:e|ent|er)(?:\s+[\pL-]+)?\s+$").is_match(before)
+                || rx!(r"^\s+(?:(?:de |d')\w+ )?(?:en plus|supplémentaires?|s'ajout(?:e|ent))\b")
                     .is_match(after);
-            let departure = rx!(r"\b(?:annul|retir)(?:e|ent|er)\s+$").is_match(before)
+            let departure = rx!(r"\b(?:annul|retir)(?:e|ent|er)(?:\s+[\pL-]+)?\s+$")
+                .is_match(before)
                 || rx!(r"^\s+(?:(?:de |d')\w+ )?(?:se désist\w*|annul(?:e|ent))\b").is_match(after);
             (arrival, departure)
         };
         let signed = quantities
             .iter()
             .any(|group| movement(group) != (false, false));
-        if first.is_some()
-            && (rx!(r"\b(?:pas|jamais|ni|non|aucun)\b").is_match(&q.replace("aucun invité", ""))
-                || (!signed && rx!(r"\b(?:désist\w*|annul\w*|retir\w*|s'ajout\w*)\b").is_match(q)))
+        let negative_count = quantities.iter().any(|group| {
+            let span = group.get(0).expect("quantity");
+            let before = &q[..span.start()];
+            let after = &q[span.end()..];
+            rx!(r"\b(?:pas|jamais|ni|non)(?:\s+(?:de|encore|[\pL]+ment))*\s*$").is_match(before)
+                || (signed && rx!(r"^[^,;]*\b(?:pas|jamais|ni|non)\b").is_match(after))
+        });
+        if negative_count
+            || (first.is_some()
+                && !signed
+                && rx!(r"\b(?:désist\w*|annul\w*|retir\w*|s'ajout\w*)\b").is_match(q))
         {
             return None;
         }
@@ -377,6 +391,12 @@ impl Event {
         } else if let Some(n) = first_number(q, rx!(r"\b([\p{L}\d-]+) (?:invités?|gratuits?)\b")) {
             if any(q, &["paient", "paie ", "deviennent payant"]) {
                 self.free = Some(self.free? - n);
+            } else if rx!(r"\b(?:compte|dénombre|comprend|accueille|a|il y a|passe à|désormais)\b")
+                .is_match(q)
+            {
+                self.free = Some(n);
+            } else {
+                self.free = None;
             }
         }
         if self
