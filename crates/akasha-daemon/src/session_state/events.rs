@@ -159,10 +159,12 @@ pub(super) fn evidence(turns: &[&str], question: &str) -> Option<String> {
     let mut state = Ledger::default();
     for message in turns {
         if let Some(text) = clean(message) {
-            state.apply(&text, &text.to_lowercase())?;
+            let facts = crate::inline_reply::declaration(&text);
+            state.apply(&facts, &facts.to_lowercase())?;
         }
     }
-    state.apply(&current, &q)?;
+    let facts = crate::inline_reply::declaration(&current);
+    state.apply(&facts, &facts.to_lowercase())?;
     if state.events.is_empty() {
         return None;
     }
@@ -340,6 +342,8 @@ mod tests {
             "Quelle est la recette totale de Jazz et de Danse ?",
             "Combien d'inscrits pour Danse et Jazz ?",
             "Combien d'inscrits pour jazz et danse ?",
+            "Combien d'inscrits pour jazz et danse en chiffres ?",
+            "Nombre d'inscrits de peinture, danse et jazz dans l'ordre ?",
             "Nombre d'inscrits dans l'ordre Peinture, Danse, Jazz ?",
             "Dans l'ordre Peinture et Danse, indique pour chacun la recette et le code de salle.",
         ] {
@@ -352,6 +356,35 @@ mod tests {
             )
             .as_deref(),
             Some("297")
+        );
+    }
+
+    #[test]
+    fn only_assertions_mutate_the_ledger_and_only_the_query_sets_the_scope() {
+        let history = [
+            MUSIC,
+            "Jazz est désormais en salle R-2.",
+            "Est-ce que Jazz est toujours en salle E-2 ?",
+            "Jazz commence à 09:00 pour une heure. Jazz commence à 08:00 ?",
+            "Le concert Jazz compte 100 inscrits ?",
+        ];
+        for (question, answer) in [
+            ("Quel est le code de salle de Jazz ?", "R-2"),
+            ("Quelle est l'heure de fin de Jazz ?", "10:00"),
+            (
+                "Jazz et Danse sont deux styles. Quelle est la recette de Jazz ?",
+                "189",
+            ),
+        ] {
+            assert_eq!(
+                evidence(&history, question).as_deref(),
+                Some(answer),
+                "{question}"
+            );
+        }
+        assert_eq!(
+            evidence(&history, "Quelle est la recette de Jazz et de la salle ?").as_deref(),
+            Some("189")
         );
     }
 

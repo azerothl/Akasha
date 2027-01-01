@@ -125,16 +125,21 @@ impl Ledger {
                 if joint.is_match(between) {
                     let first = self.event_id(&left.as_str().to_lowercase());
                     let second = self.event_id(&word.as_str().to_lowercase());
-                    let named = |w: &str| w.starts_with(char::is_uppercase);
-                    if first.is_some() != second.is_some()
-                        && (named(left.as_str()) && named(word.as_str())
-                            || request[word.end()..].trim_start().is_empty()
-                            || request[word.end()..]
-                                .trim_start()
-                                .starts_with([',', '.', '!', ';'])
-                            || between.contains(" de ")
-                            || between.ends_with("d'")
-                            || between.ends_with("d’"))
+                    // A determiner starts another noun phrase ("et de
+                    // la salle"). A direct conjunction can coordinate two
+                    // names even when neither one has a capital letter.
+                    let determiner = rx!(
+                        r"(?i)^(?:les?|la|l|des|du|un|une|ma|mon|mes|ta|ton|tes|sa|son|ses|nos|vos|leur|leurs|ce|cette|ces)$"
+                    );
+                    let next = request[word.end()..].trim_start();
+                    let list = between.trim() != ","
+                        || word.as_str().starts_with(char::is_uppercase)
+                        || next.is_empty()
+                        || next.starts_with([',', '.', '!', ';']);
+                    if list
+                        && first.is_some() != second.is_some()
+                        && !determiner.is_match(word.as_str())
+                        && !determiner.is_match(left.as_str())
                     {
                         return false;
                     }
@@ -211,20 +216,23 @@ impl Ledger {
         {
             return None;
         }
+        // A preamble may mention other people or events. Validate just
+        // the reporting clause, ignoring a trailing formatting instruction.
         let original = clean(raw)?;
-        let reporting = original.split('?').next()?.trim();
+        let before_question = original
+            .split('?')
+            .next()?
+            .trim_end_matches(['.', '!', ' ']);
+        let reporting = before_question
+            .rsplit(['.', '!'])
+            .map(str::trim)
+            .find(|part| relevant(&part.to_lowercase()))
+            .unwrap_or(before_question);
         if !self.complete_event_lists(reporting) {
             return None;
         }
-        // Use the reporting clause for output order, not the source and
-        // destination of a transfer earlier in the sentence.
-        let request = q
-            .split('?')
-            .next()?
-            .trim_end_matches(['.', '!', ' '])
-            .rsplit(['.', '!'])
-            .next()?
-            .trim();
+        let request = reporting.to_lowercase();
+        let request = request.as_str();
         let pair = any(
             q,
             &[
