@@ -44,7 +44,7 @@ def main():
                 content=body.get("messages",[{}])[-1].get("content","")
                 sources=json.loads(content)["sources"]
                 citation=next(source["citation"] for source in sources if "42" in source["content"])
-                text=json.dumps({"answer":f"La date de naissance est absente des extraits [{citation}].","citations":[citation],"missing":["date de naissance absente"]} if "date de naissance" in json.loads(content)["question"] else {"answer":f"Le montant est de 42 euros [{citation}].","citations":[citation],"missing":[]})
+                text=json.dumps({"status":"not_found","answer":"Information introuvable","citations":[],"missing":["date de naissance absente"]} if "date de naissance" in json.loads(content)["question"] else {"status":"answered","answer":f"Le montant est de 42 euros [{citation}].","citations":[citation],"missing":[]})
                 data=json.dumps({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":25}}).encode()
                 self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
         fixture=ThreadingHTTPServer(("127.0.0.1",0),Provider)
@@ -99,7 +99,14 @@ def main():
             missing_ack=http_json(daemon.base,"POST","/api/message",{"message":"Quelle est la date de naissance ? Si elle est absente des extraits, dis-le sans l’inventer.","document_ids":[identifiers[0]],"remote_consents":consent,"composer_mode":"ask","incognito":True})
             missing=wait(daemon.base,missing_ack["task_id"])
             missing_events=http_json(daemon.base,"GET",f"/api/tasks/{missing_ack['task_id']}/events")
-            results.append({"kind":"missing_fact","passed":missing["status"]=="completed" and bool(missing.get("outcome",{}).get("missing")) and bool(missing.get("outcome",{}).get("references")),"task":missing,"events":missing_events,"duration_ms":round((time.monotonic()-missing_started)*1000)})
+            outcome_missing = missing.get("outcome", {})
+            receipts = [event.get("payload") or {} for event in missing_events["events"]
+                        if event.get("event_type") == "consumer_model_receipt"]
+            passed = (missing["status"] == "completed" and outcome_missing.get("answer_status") == "not_found"
+                      and bool(outcome_missing.get("missing")) and outcome_missing.get("references") == []
+                      and "raw_model_response" not in outcome_missing
+                      and bool(receipts) and all("raw_response" not in receipt for receipt in receipts))
+            results.append({"kind":"missing_fact","passed":passed,"task":missing,"events":missing_events,"duration_ms":round((time.monotonic()-missing_started)*1000)})
             blank=args.fixtures/"unreadable.png"
             blank_ack=http_json(daemon.base,"POST","/api/user-rag/documents",{"name":"unreadable.png","content_base64":base64.b64encode(blank.read_bytes()).decode(),"mime_type":"image/png"})
             blank_task=wait(daemon.base,blank_ack["task_id"])

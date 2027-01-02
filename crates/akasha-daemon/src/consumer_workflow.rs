@@ -131,12 +131,18 @@ pub(crate) async fn complete_with_plan(
                 let response = response.map_err(anyhow::Error::msg)?;
                 let store = akasha_store::TaskStore::open(store)?;
                 let now = chrono::Utc::now().to_rfc3339();
-                store.insert_event(id, "consumer_model_receipt", Some(&serde_json::json!({
+                let mut receipt = serde_json::json!({
                     "model_used": response.model_used,
                     "provider_used": response.provider_used,
                     "elapsed_ms": wall_ms,
-                    "raw_response": response.text.chars().take(65536).collect::<String>(),
-                })), &now)?;
+                    "response_bytes": response.text.len(),
+                });
+                // Document replies can contain private text, including rejected
+                // claims. Keep the inference receipt without duplicating them.
+                if !plan.is_some_and(|p| p.usage == "document") {
+                    receipt["raw_response"] = response.text.chars().take(65536).collect::<String>().into();
+                }
+                store.insert_event(id, "consumer_model_receipt", Some(&receipt), &now)?;
                 let _ = store.insert_event(id, "llm_call_finished", Some(&serde_json::json!({
                     "route": "consumer_workflow",
                     "success": true,
