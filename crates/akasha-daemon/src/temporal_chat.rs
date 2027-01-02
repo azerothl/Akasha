@@ -33,6 +33,10 @@ struct Plan {
 
 impl Plan {
     fn new(id: Uuid, session: &str, text: &str, when: When, now: DateTime<Utc>) -> Result<Self> {
+        ensure!(
+            !session.trim().is_empty() || !request::requires_thread(text),
+            "Une conversation est nécessaire pour cette destination."
+        );
         let topic = request::topic(text);
         ensure!(
             !topic.trim().is_empty() && topic.chars().count() <= 500,
@@ -753,6 +757,19 @@ mod tests {
         .unwrap();
         db.update_status(id, TaskStatus::Completed).unwrap();
         reply
+    }
+
+    #[test]
+    fn thread_delivery_requires_a_bound_session_even_for_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let text = "Dans 10 minutes, préviens-moi de partir. Une seule alerte, ici uniquement.";
+        assert!(Plan::new(Uuid::new_v4(), "thread", text, When::After(600), Utc::now()).is_ok());
+        for commit in [false, true] {
+            let response = from_nl(&path, text, commit).unwrap();
+            assert!(response.contains("400 Bad Request"), "{response}");
+            assert!(!path.exists());
+        }
     }
 
     #[test]
