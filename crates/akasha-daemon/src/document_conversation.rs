@@ -75,72 +75,76 @@ pub fn load(store: &Path, id: Uuid) -> Result<Option<DocumentRequest>> {
         .map_err(Into::into)
 }
 fn parse_response(text: &str, request: &DocumentRequest) -> Result<Value> {
+    decode_response(text, request).map(|(value, _)| value)
+}
+
+// Deserialize known fields directly so that duplicate keys cannot silently
+// replace an earlier answer, status or citation list. Keep the original
+// three-field format readable without certifying it as a new model reply.
+fn decode_response(text: &str, request: &DocumentRequest) -> Result<(Value, bool)> {
+    fn read_status<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+        // Absence is the legacy format. An explicit null is invalid.
+        String::deserialize(input).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default, deserialize_with = "read_status")]
+        status: Option<String>,
+        answer: String,
+        citations: Vec<u64>,
+        missing: Vec<String>,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, Value>,
+    }
+
     let text = text.trim();
-    let text = text
+    let fenced = text
         .strip_prefix("```json")
         .or_else(|| text.strip_prefix("```"))
-        .and_then(|t| t.strip_suffix("```"))
-        .unwrap_or(text)
-        .trim();
-    let mut answer: Value = serde_json::from_str(text).context(
+        .and_then(|t| t.strip_suffix("```"));
+    let reply: Reply = serde_json::from_str(fenced.unwrap_or(text).trim()).context(
         "Réponse documentaire invalide : aucune synthèse sourcée validée. Réessayez avec un autre modèle."
     )?;
-    ensure!(
-        answer.get("status").is_none_or(|s| s == "answered" || s == "not_found"),
-        "Statut de réponse documentaire inconnu"
-    );
-    ensure!(
-        answer["answer"]
-            .as_str()
-            .is_some_and(|v| !v.trim().is_empty()),
-        "Synthèse vide"
-    );
+    let status = reply.status.as_deref();
+    ensure!(matches!(status, None | Some("answered" | "not_found")), "Statut de réponse documentaire inconnu");
+    let conforms = fenced.is_none() && status.is_some() && reply.extra.is_empty();
+    ensure!(!reply.answer.trim().is_empty(), "Synthèse vide");
     // Expand a numeric group without adding, removing or reassigning
     // identifiers. Check the resulting markers against the declared set.
     let groups = regex::Regex::new(r"\[\s*([0-9]+(?:\s*,\s*[0-9]+)+)\s*\]").unwrap();
-    let expanded = groups.replace_all(answer["answer"].as_str().unwrap(), |c: &regex::Captures<'_>| {
+    let expanded = groups.replace_all(&reply.answer, |c: &regex::Captures<'_>| {
         c[1].split(',').map(|n| format!("[{}]", n.trim())).collect::<Vec<_>>().join(" ")
     });
-    if let std::borrow::Cow::Owned(text) = expanded {
-        answer["answer"] = text.into();
-    }
-    let citations = answer["citations"]
-        .as_array()
-        .context("Références absentes : vérifiez le modèle choisi")?;
     ensure!(
-        citations.iter().all(|n| n
-                .as_u64()
-                .is_some_and(|n| n > 0 && n <= request.passages.len() as u64)),
+        reply.citations.iter().all(|&n| n > 0 && n <= request.passages.len() as u64),
         "La réponse cite un passage inexistant"
     );
-    let declared: std::collections::BTreeSet<u64> = citations.iter().map(|n| n.as_u64().unwrap()).collect();
+    let declared: std::collections::BTreeSet<u64> = reply.citations.iter().copied().collect();
     let pattern = regex::Regex::new(r"\[([^\]]*)\]").expect("citation marker pattern");
     let mut mentioned = std::collections::BTreeSet::new();
-    for marker in pattern.captures_iter(answer["answer"].as_str().unwrap()) {
+    for marker in pattern.captures_iter(&expanded) {
         ensure!(marker[1].bytes().all(|b| b.is_ascii_digit()), "Numéro de citation invalide");
         mentioned.insert(marker[1].parse::<u64>().context("Numéro de citation invalide")?);
     }
+    ensure!(!pattern.replace_all(&expanded, "").contains(['[', ']']), "Crochet de citation isolé");
     ensure!(mentioned == declared,
         "Les numéros cités dans la synthèse ne correspondent pas aux références fournies");
-    ensure!(
-        answer["missing"]
-            .as_array()
-            .is_some_and(|a| a.iter().all(Value::is_string)),
-        "Informations manquantes non renseignées"
-    );
     if declared.is_empty() {
-        let missing = answer["missing"].as_array().expect("validated");
         ensure!(
-            answer["status"] == "not_found"
-                && missing.iter().any(|entry| entry.as_str().is_some_and(|text| !text.trim().is_empty())),
+            status == Some("not_found")
+                && reply.missing.iter().any(|entry| !entry.trim().is_empty()),
             "Une conclusion factuelle sans citation ne peut pas être validée"
         );
         // Use a controlled abstention so a model cannot pass unsupported prose
         // through the branch reserved for explicit absence.
-        return Ok(not_found(request));
+        return Ok((not_found(request), conforms));
     }
-    ensure!(answer["status"] != "not_found", "Une absence ne doit pas contenir de citation");
-    Ok(answer)
+    ensure!(status != Some("not_found"), "Une absence ne doit pas contenir de citation");
+    let answer = json!({
+        "status": "answered", "answer": expanded, "citations": reply.citations, "missing": reply.missing
+    });
+    Ok((answer, conforms))
 }
 fn not_found(request: &DocumentRequest) -> Value {
     json!({
@@ -248,9 +252,9 @@ Si les extraits ne suffisent pas, n'invente rien. Utilise "not_found", sans num�
             "prompt_tokens": response.usage.as_ref().map(|usage| usage.prompt_tokens),
         })), &chrono::Utc::now().to_rfc3339(),
     ));
-    let parsed = parse_response(&response.text, request);
-    let model_contract_valid = parsed.is_ok();
-    let (answer, method) = evidence::resolve(question, parsed, request)?;
+    let parsed = decode_response(&response.text, request);
+    let model_contract_valid = parsed.as_ref().is_ok_and(|(_, valid)| *valid);
+    let (answer, method) = evidence::resolve(question, parsed.map(|(answer, _)| answer), request)?;
     let references:Vec<_>=answer["citations"].as_array().unwrap().iter().map(|n|{let index=n.as_u64().unwrap()as usize;json!({"citation":index,"reference":request.passages[index-1].reference,"excerpt":request.passages[index-1].content})}).collect();
     // Store an actual export artifact, independent of the model's assertion of creation.
     let directory = data.join("document_reports");

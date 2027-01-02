@@ -345,13 +345,59 @@ fn absence(text: &str) -> bool {
     .any(|phrase| text.contains(phrase))
 }
 
+static CITATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([0-9]+)\]").unwrap());
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*").unwrap());
+
+// Each run of adjacent markers supports only the preceding claim. Grouped
+// markers have already been expanded and checked against the fitted snapshot.
+fn local_values(
+    answer: &str,
+    request: &DocumentRequest,
+    status: Option<&technical::StatusQuery<'_>>,
+) -> bool {
+    static GROUP: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\[[0-9]+\](?:[ \t]*(?:,[ \t]*)?\[[0-9]+\])*").unwrap());
+    let mut start = 0;
+    let mut code_found = false;
+    for group in GROUP.find_iter(answer) {
+        let claim = &answer[start..group.start()];
+        start = group.end();
+        if !claim.contains(char::is_alphanumeric) {
+            return false;
+        }
+        let sources: Vec<_> = CITATION
+            .captures_iter(group.as_str())
+            .map(|marker| {
+                let id = marker[1].parse::<usize>().expect("validated citation");
+                request.passages[id - 1].content.as_str()
+            })
+            .collect();
+        let clean = claim.replace(',', ".");
+        if NUMBER.is_match(&clean) {
+            let evidence = sources.join("\n").replace(',', ".");
+            let numbers: HashSet<_> = NUMBER.find_iter(&evidence).map(|n| n.as_str()).collect();
+            if NUMBER
+                .find_iter(&clean)
+                .any(|n| !numbers.contains(n.as_str()))
+            {
+                return false;
+            }
+            if let Some(query) = status {
+                if !query.supported(claim, &sources) {
+                    return false;
+                }
+                code_found = true;
+            }
+        }
+    }
+    !NUMBER.is_match(&answer[start..]) && (status.is_none() || code_found)
+}
+
 fn supported(question: &str, answer: &Value, request: &DocumentRequest) -> bool {
-    static CITATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\d+\]").unwrap());
-    static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:[.,]\d+)*").unwrap());
-    static HTTP_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\b(?:get|post|put|patch|delete|head|options)\s+(/[^\s]+)").unwrap()
-    });
-    static HTTP_STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[1-5]\d{2}\b").unwrap());
+    let status = technical::status_query(question);
+    if !local_values(answer["answer"].as_str().unwrap(), request, status.as_ref()) {
+        return false;
+    }
     let sources = answer["citations"]
         .as_array()
         .unwrap()
@@ -368,18 +414,7 @@ fn supported(question: &str, answer: &Value, request: &DocumentRequest) -> bool 
         fold(&CITATION.replace_all(answer["answer"].as_str().unwrap(), "")).replace(',', ".");
     let q = fold(question);
     // Missing inputs can themselves be the condition of a documented error.
-    let status_for_route = source.lines().any(|line| {
-        HTTP_ROUTE.captures_iter(line).any(|route| {
-            let path = route[1].trim_end_matches(['\u{0060}', '*', ':', ',']);
-            q.split_whitespace()
-                .any(|token| token.trim_matches(['`', '*', ':', ',', '.', '(', ')', '?']) == path)
-                && HTTP_STATUS.find_iter(line).any(|code| {
-                    HTTP_STATUS
-                        .find_iter(&text)
-                        .any(|claim| claim.as_str() == code.as_str())
-                })
-        })
-    });
+    let status_for_route = status.is_some();
     if absence(&text) && !status_for_route {
         return false;
     }
@@ -441,13 +476,6 @@ fn supported(question: &str, answer: &Value, request: &DocumentRequest) -> bool 
             return false;
         }
     }
-    let numbers: HashSet<_> = NUMBER.find_iter(&source).map(|n| n.as_str()).collect();
-    if NUMBER
-        .find_iter(&text)
-        .any(|n| !numbers.contains(n.as_str()))
-    {
-        return false;
-    }
     // Preserve exact product codes and acronyms across languages.
     if words(question).any(|w| {
         w.chars().filter(|c| c.is_uppercase()).count() >= 2
@@ -493,7 +521,12 @@ pub(super) fn resolve(
     }
     // An excerpt is independently derived from the submitted passages, not
     // assembled from untrusted model prose or repaired citation numbers.
-    if let Some((answer, method)) = extract(&normalized, request) {
+    let direct = if technical::status_query(question).is_some() {
+        None
+    } else {
+        extract(&normalized, request)
+    };
+    if let Some((answer, method)) = direct {
         // Retain a directly quoted model answer with the right citation.
         if let Ok(model) = &parsed {
             if method == "source_excerpt" && model["citations"] == answer["citations"] {
@@ -895,6 +928,84 @@ mod tests {
             )
             .unwrap();
             assert_eq!(method, expected);
+        }
+    }
+
+    #[test]
+    fn adjacent_routes_and_status_codes_do_not_share_evidence() {
+        let request = snapshot(&[
+            "GET /queue returns HTTP 204 when empty. GET /inbox returns HTTP 404 when empty.",
+            "POST /queue returns 201 when accepted.",
+            "GET /Queue returns 403.",
+            "GET /queue returns 200, GET /other returns 410.",
+        ]);
+        for (endpoint, claim, citation, expected) in [
+            ("/queue", "204", 1, true),
+            ("GET /queue", "HTTP 204", 1, true),
+            ("/queue", "404", 1, false),
+            ("/queue", "GET /inbox returns 204", 1, false),
+            ("/queue", "POST /queue returns 204", 1, false),
+            ("POST /queue", "204", 1, false),
+            ("GET /queue", "201", 2, false),
+            ("POST /queue", "201", 2, true),
+            ("/queue", "403", 3, false),
+            ("/queue", "410", 4, false),
+        ] {
+            let question = format!("Quel code HTTP pour {endpoint} ?");
+            let raw = json!({"answer": format!("{claim} [{citation}]."), "citations": [citation], "missing": []});
+            let parsed = parse_response(&raw.to_string(), &request).unwrap();
+            assert_eq!(
+                supported(&question, &parsed, &request),
+                expected,
+                "{question} {claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_numeric_claim_needs_its_own_cited_passages() {
+        let request = snapshot(&["Service A uses port 8901.", "Service B uses port 8902."]);
+        for (claim, expected) in [
+            ("A : 8901 [1]. B : 8902 [2].", true),
+            ("A : 8901 [2]. B : 8902 [1].", false),
+            ("8901 et 8902 [1, 2].", true),
+            ("8901 et 8902 [1] [2].", true),
+            ("8901 et 8902 [1]. [2]", false),
+            ("8901 [1] et 8902 [2]. Autre port 9955.", false),
+        ] {
+            let raw = json!({"answer": claim, "citations": [1,2], "missing": []});
+            let parsed = parse_response(&raw.to_string(), &request).unwrap();
+            assert_eq!(
+                supported("Quels ports utilisent les services ?", &parsed, &request),
+                expected,
+                "{claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn recoverable_model_replies_are_distinct_from_the_requested_contract() {
+        let request = snapshot(&["Le plafond est de 76 euros."]);
+        let valid = r#"{"status":"answered","answer":"76 euros [1]","citations":[1],"missing":[]}"#;
+        let decode = |raw: &str| super::super::decode_response(raw, &request);
+        assert!(decode(valid).unwrap().1);
+        for raw in [
+            valid.replace(r#""status":"answered","#, ""),
+            valid.replace(r#""status""#, r#""unused":true,"status""#),
+            format!("```json\n{valid}\n```"),
+        ] {
+            let (answer, conforming) = decode(&raw).unwrap();
+            assert!(!conforming);
+            assert_eq!(answer["citations"], json!([1]));
+            assert!(answer.get("unused").is_none());
+        }
+        for bad in [
+            valid.replace(r#""answered""#, "null"),
+            valid.replace(r#""citations""#, r#""citations":[2],"citations""#),
+            valid.replace("76 euros", "76 euros [9"),
+            valid.replace("76 euros", "76 euros ]"),
+        ] {
+            assert!(decode(&bad).is_err(), "{bad}");
         }
     }
 

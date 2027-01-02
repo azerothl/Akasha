@@ -205,10 +205,99 @@ fn default_reference(
 
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+(?:[.:]\d+)*\b").unwrap());
 
+// Keep paths case-sensitive. A statement about GET /orders does not
+// establish the response of POST /orders or GET /orders/archive.
+static ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[\s(`*])(?:(get|post|put|patch|delete|head|options)\s+)?(/[^\s`*(),;]+)")
+        .unwrap()
+});
+static STATUS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[1-5]\d{2}\b").unwrap());
+
+pub(super) struct StatusQuery<'a> {
+    method: Option<&'a str>,
+    path: &'a str,
+}
+
+fn endpoints(text: &str) -> impl Iterator<Item = StatusQuery<'_>> {
+    ENDPOINT.captures_iter(text).map(|capture| StatusQuery {
+        method: capture.get(1).map(|m| m.as_str()),
+        path: capture
+            .get(2)
+            .unwrap()
+            .as_str()
+            .trim_end_matches(['.', ':', '?']),
+    })
+}
+
+pub(super) fn status_query(question: &str) -> Option<StatusQuery<'_>> {
+    let target = endpoints(question).next()?;
+    let q = fold(question);
+    let protocol = target.method.is_some() || words(&q).any(|w| w == "http");
+    (protocol && words(&q).any(|w| matches!(w, "code" | "statut" | "status"))).then_some(target)
+}
+
+impl StatusQuery<'_> {
+    fn matches(&self, target: &StatusQuery<'_>) -> bool {
+        self.path == target.path
+            && self.method.is_none_or(|method| {
+                target
+                    .method
+                    .is_some_and(|other| other.eq_ignore_ascii_case(method))
+            })
+    }
+
+    fn statement_supports(&self, statement: &str, code: Option<&str>) -> bool {
+        let mut routes = endpoints(statement);
+        let Some(target) = routes.next() else {
+            return false;
+        };
+        if routes.next().is_some()
+            || !self.matches(&target)
+            || (target.method.is_none()
+                && !words(statement).any(|w| w.eq_ignore_ascii_case("http")))
+        {
+            return false;
+        }
+        // A numeric segment of the path is not a response code.
+        let without_path = ENDPOINT.replace_all(statement, " ");
+        let mut codes = STATUS.find_iter(&without_path);
+        codes
+            .next()
+            .is_some_and(|m| code.is_none_or(|value| m.as_str() == value))
+            && codes.next().is_none()
+    }
+
+    pub(super) fn supported(&self, claim: &str, sources: &[&str]) -> bool {
+        let mut query = StatusQuery {
+            path: self.path,
+            method: self.method,
+        };
+        for endpoint in endpoints(claim) {
+            if endpoint.path != self.path
+                || (endpoint.method.is_some() && !query.matches(&endpoint))
+            {
+                return false;
+            }
+            query.method = query.method.or(endpoint.method);
+        }
+        let without_path = ENDPOINT.replace_all(claim, " ");
+        let mut codes = STATUS.find_iter(&without_path).peekable();
+        codes.peek().is_some()
+            && codes.all(|code| {
+                sources
+                    .iter()
+                    .flat_map(|source| sentences(source))
+                    .flat_map(|line| line.split(';'))
+                    .any(|statement| query.statement_supports(statement, Some(code.as_str())))
+            })
+    }
+}
+
 pub(super) fn quote(question: &str, request: &DocumentRequest) -> Option<(String, Vec<usize>)> {
     static ROUTE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"\b(?:get|post|put|patch|delete|head|options)\s+(/[a-z0-9_./-]+)").unwrap()
     });
+    let status = status_query(question);
     let q = fold(question);
     let mut required = concepts(&q);
     let number = words(&q).any(|w| {
@@ -265,7 +354,12 @@ pub(super) fn quote(question: &str, request: &DocumentRequest) -> Option<(String
             for raw in sentences(&body) {
                 let plain = raw.replace("**", "").replace('\u{0060}', "");
                 let line = fold(&plain);
-                if !safe(&line) || super::absence(&line) {
+                if !safe(&line)
+                    || super::absence(&line)
+                    || status
+                        .as_ref()
+                        .is_some_and(|query| !query.statement_supports(&plain, None))
+                {
                     continue;
                 }
                 let mut local = concepts(&line);
