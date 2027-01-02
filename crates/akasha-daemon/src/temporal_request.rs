@@ -422,24 +422,26 @@ enum Change {
     Confirm,
 }
 
-fn current_thread(clause: &str) -> bool {
-    rx!(r"(?ix)^(?:(?:uniquement|seulement)\s+)?
+fn thread_destination() -> &'static Regex {
+    rx!(r"(?ix)\b(?:(?:uniquement|seulement)\s+)?
         (?:ici|dans\s+(?:ce\s+(?:fil|chat)|cette\s+(?:conversation|discussion|session)))
         (?:\s+(?:uniquement|seulement))?$")
-    .is_match(clause)
 }
 
 // The natural-language API can schedule without a conversation. Do not
 // promise delivery to a thread if the caller cannot bind the plan to it.
 pub(super) fn requires_thread(text: &str) -> bool {
     text.split(['.', '!', '?', ','])
-        .any(|part| current_thread(part.trim()))
+        .any(|part| thread_destination().is_match(part.trim()))
 }
 
 // A restriction is neutral only if the plan already guarantees it. Parse
 // whole fragments, independently of their order and the task's subject.
 fn proposal_constraint(clause: &str, plan: Kind) -> bool {
-    if current_thread(clause) {
+    if thread_destination()
+        .find(clause)
+        .is_some_and(|m| m.start() == 0)
+    {
         return true;
     }
     if rx!(
@@ -471,9 +473,6 @@ fn proposal_constraint(clause: &str, plan: Kind) -> bool {
     ).is_match(clause) {
         return true;
     }
-    if !local_only(clause) {
-        return false;
-    }
     // Consume every member of a coordinated exclusion. An unknown source,
     // condition or extra instruction makes the entire proposal ambiguous.
     if let Some(prefix) = rx!(r"(?i)^n['’]utilisez?\s+ni\s+").find(clause) {
@@ -486,6 +485,9 @@ fn proposal_constraint(clause: &str, plan: Kind) -> bool {
         return sources.next().is_some_and(|s| external.is_match(s))
             && sources.peek().is_some()
             && sources.all(|s| external.is_match(s));
+    }
+    if !local_only(clause) {
+        return false;
     }
     rx!(r"(?ix)^(?:
             (?:restez?\s+|travaillez?\s+)?(?:hors[-\s]ligne|en\s+local|localement)
@@ -1008,6 +1010,20 @@ mod tests {
             if matches!(plan, Some(Intent::Create(When::Daily { .. }))) {
                 assert!(local_only(&extended));
             }
+        }
+    }
+
+    #[test]
+    fn excluded_channels_do_not_change_the_source_scope() {
+        for request in [
+            "Rappelle-moi dans 25 minutes de sortir le pain.",
+            "Chaque jour à 16 h, cherche les horaires dans le document local Musée.",
+            "Chaque matin à 9 h, cherche les tarifs.",
+        ] {
+            let extended = format!("{request} N’utilise ni la messagerie ni le courriel.");
+            assert!(matches!(parse(request), Some(Intent::Create(_))));
+            assert_eq!(parse(&extended), parse(request));
+            assert_eq!(local_only(&extended), local_only(request));
         }
     }
 

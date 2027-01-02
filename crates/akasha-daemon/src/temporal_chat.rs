@@ -469,16 +469,20 @@ async fn deliver(
     session: &str,
     id: Uuid,
     message: String,
-) {
+) -> bool {
     if let Some(memory) = memory.filter(|_| !session.is_empty()) {
         // The global stream carries only a hint. Clients fetch the exact
         // turn from the active session after it is visible in history.
-        memory.append_delivery(session, message, id).await;
+        if !memory.append_delivery(session, message, id).await {
+            return false;
+        }
         let _ = bus.send(akasha_core::EventEnvelope::new(
             akasha_core::EventType::ChatDelivery,
             Some(json!({"session_id": session, "delivery_id": id})),
         ));
+        return true;
     }
+    false
 }
 
 /// Read the destination before consuming a wakeup. A transient lookup
@@ -509,7 +513,7 @@ impl ReminderDelivery {
         memory: Option<&crate::memory::ShortTermStore>,
         bus: &EventBus,
     ) {
-        deliver(
+        let delivered = deliver(
             memory,
             bus,
             &self.session,
@@ -517,9 +521,26 @@ impl ReminderDelivery {
             format!("Rappel — {}", self.topic),
         )
         .await;
-        if let Ok(db) = akasha_store::memory_protection::open_connection(path) {
-            let _ = db.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()]);
+        if self.thread_only && !delivered {
+            return;
         }
+        if let Err(err) = self.acknowledge(path) {
+            tracing::warn!(wakeup_id=%self.id, error=%err, "Reminder acknowledgement failed");
+        }
+    }
+
+    fn acknowledge(&self, path: &Path) -> Result<()> {
+        let mut db = akasha_store::memory_protection::open_connection(path)?;
+        let tx = db.transaction()?;
+        if self.thread_only {
+            tx.execute(
+                "DELETE FROM pending_chat_deliveries WHERE id=?",
+                [self.id.to_string()],
+            )?;
+        }
+        tx.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()])?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -770,12 +791,21 @@ mod tests {
     fn thread_delivery_requires_a_bound_session_even_for_preview() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
-        let text = "Dans 10 minutes, préviens-moi de partir. Une seule alerte, ici uniquement.";
-        assert!(Plan::new(Uuid::new_v4(), "thread", text, When::After(600), Utc::now()).is_ok());
-        for commit in [false, true] {
-            let response = from_nl(&path, text, commit).unwrap();
-            assert!(response.contains("400 Bad Request"), "{response}");
-            assert!(!path.exists());
+        for text in [
+            "Dans 10 minutes, préviens-moi de partir. Une seule alerte, ici uniquement.",
+            "Dans 10 minutes, préviens-moi de partir dans cette conversation.",
+            "Rappelle-moi dans 15 minutes de sortir dans cette discussion.",
+        ] {
+            assert!(matches!(request::parse(text), Some(Intent::Create(_))));
+
+            assert!(
+                Plan::new(Uuid::new_v4(), "thread", text, When::After(600), Utc::now()).is_ok()
+            );
+            for commit in [false, true] {
+                let response = from_nl(&path, text, commit).unwrap();
+                assert!(response.contains("400 Bad Request"), "{response}");
+                assert!(!path.exists());
+            }
         }
     }
 
@@ -1012,6 +1042,54 @@ mod tests {
             .list_pending_before(Utc::now())?
             .is_empty());
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_chat_delivery_replays_until_persisted_without_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let history = dir.path().join("history");
+        let open = || ShortTermStore::with_persistence(40, 0.8, Some(history.clone()));
+        let past = Utc::now() - Duration::minutes(4);
+        say(
+            &path,
+            "original",
+            "Dans 2 minutes, rappelle-moi de partir dans cette discussion.",
+            past,
+        );
+        say(&path, "original", "Oui", past + Duration::seconds(15));
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        let id = WakeupStore::open(&path)?.list_pending_before(Utc::now())?[0].id;
+        // Crash after the SQLite commit. No in-memory delivery survives.
+        assert!(WakeupStore::open(&path)?.claim_chat_only(id, Utc::now())?);
+        std::fs::write(&history, "not a directory")?;
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&open())).await?;
+        assert_eq!(
+            WakeupStore::open(&path)?.pending_chat_deliveries()?,
+            vec![id]
+        );
+        std::fs::remove_file(&history)?;
+        // Crash after writing the turn but before acknowledging it in SQLite.
+        assert!(
+            open()
+                .append_delivery("original", "Rappel — partir".into(), id)
+                .await
+        );
+        let restarted = open();
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&restarted)).await?;
+        let turns = restarted.get_turns("original").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].delivery_id, Some(id));
+        assert!(WakeupStore::open(&path)?
+            .pending_chat_deliveries()?
+            .is_empty());
+        assert!(
+            akasha_store::platform_extras::NotificationStore::open(&path)?
+                .list(false, 10)?
+                .is_empty()
+        );
         Ok(())
     }
 

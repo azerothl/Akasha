@@ -396,6 +396,16 @@ fn dispatch_wakeups(
 ) -> anyhow::Result<Vec<crate::temporal_chat::ReminderDelivery>> {
     let mut store = WakeupStore::open(store_path)?;
     let mut fired = Vec::new();
+    // Recover claims made before an interrupted delivery. Snapshot before
+    // claiming new wakeups so each reminder is queued only once per scan.
+    if chat_available {
+        for id in store.pending_chat_deliveries()? {
+            match crate::temporal_chat::ReminderDelivery::prepare(store_path, id) {
+                Ok(delivery) if delivery.thread_only => fired.push(delivery),
+                _ => tracing::warn!(wakeup_id=%id, "Waiting for chat delivery plan"),
+            }
+        }
+    }
     let mut agent_fired = false;
     for w in store.list_pending_before(now)? {
         let consumer =

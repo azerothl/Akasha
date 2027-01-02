@@ -22,6 +22,10 @@ fn open_conn<P: AsRef<Path>>(path: P) -> anyhow::Result<Connection> {
         );
         CREATE INDEX IF NOT EXISTS idx_wakeups_fire ON wakeups(status, fire_at);
 
+        CREATE TABLE IF NOT EXISTS pending_chat_deliveries (
+            id TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS contacts (
             id TEXT PRIMARY KEY,
             display_name TEXT NOT NULL,
@@ -120,6 +124,13 @@ impl WakeupStore {
         self.fire_due(id, now, WakeupDestination::ChatOnly)
     }
 
+    /// Delivery content stays in the bound plan. Only the id is queued here.
+    pub fn pending_chat_deliveries(&self) -> anyhow::Result<Vec<Uuid>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM pending_chat_deliveries ORDER BY rowid")?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
+    }
+
     /// The caller reserves queue capacity before attempting to claim an agent wakeup.
     pub fn fire_agent_notification(
         &mut self,
@@ -168,7 +179,9 @@ impl WakeupStore {
         } else {
             ("consumer_reminder", "Rappel", "fired")
         };
-        if !matches!(destination, WakeupDestination::ChatOnly) {
+        if matches!(destination, WakeupDestination::ChatOnly) {
+            tx.execute("INSERT INTO pending_chat_deliveries(id) VALUES(?1)", [&key])?;
+        } else {
             let inserted = tx.execute(
                 "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
              VALUES(?1,?2,?3,?4,0,?5,?6)",
