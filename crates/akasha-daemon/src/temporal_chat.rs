@@ -29,10 +29,17 @@ struct Plan {
     zone: String,
     rule: Option<String>,
     local: bool,
+    #[serde(default)]
+    thread_only: bool,
 }
 
 impl Plan {
     fn new(id: Uuid, session: &str, text: &str, when: When, now: DateTime<Utc>) -> Result<Self> {
+        let thread_only = request::requires_thread(text);
+        ensure!(
+            !session.trim().is_empty() || !thread_only,
+            "Une conversation est nécessaire pour cette destination."
+        );
         let topic = request::topic(text);
         ensure!(
             !topic.trim().is_empty() && topic.chars().count() <= 500,
@@ -77,6 +84,7 @@ impl Plan {
             zone,
             rule,
             local: request::local_only(text),
+            thread_only,
         })
     }
     fn kind(&self) -> Kind {
@@ -461,21 +469,26 @@ async fn deliver(
     session: &str,
     id: Uuid,
     message: String,
-) {
+) -> bool {
     if let Some(memory) = memory.filter(|_| !session.is_empty()) {
         // The global stream carries only a hint. Clients fetch the exact
         // turn from the active session after it is visible in history.
-        memory.append_delivery(session, message, id).await;
+        if !memory.append_delivery(session, message, id).await {
+            return false;
+        }
         let _ = bus.send(akasha_core::EventEnvelope::new(
             akasha_core::EventType::ChatDelivery,
             Some(json!({"session_id": session, "delivery_id": id})),
         ));
+        return true;
     }
+    false
 }
 
 /// Read the destination before consuming a wakeup. A transient lookup
 /// failure must leave the reminder pending for a subsequent scheduler tick.
 pub(super) struct ReminderDelivery {
+    pub(super) thread_only: bool,
     id: Uuid,
     session: String,
     topic: String,
@@ -485,7 +498,9 @@ impl ReminderDelivery {
     pub(super) fn prepare(path: &Path, id: Uuid) -> Result<Self> {
         let plan = active_plan(path, id)?;
         ensure!(plan.id == id && plan.rule.is_none());
+        ensure!(!plan.thread_only || !plan.session.trim().is_empty());
         Ok(Self {
+            thread_only: plan.thread_only,
             id,
             session: plan.session,
             topic: plan.topic,
@@ -498,7 +513,7 @@ impl ReminderDelivery {
         memory: Option<&crate::memory::ShortTermStore>,
         bus: &EventBus,
     ) {
-        deliver(
+        let delivered = deliver(
             memory,
             bus,
             &self.session,
@@ -506,9 +521,26 @@ impl ReminderDelivery {
             format!("Rappel — {}", self.topic),
         )
         .await;
-        if let Ok(db) = akasha_store::memory_protection::open_connection(path) {
-            let _ = db.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()]);
+        if self.thread_only && !delivered {
+            return;
         }
+        if let Err(err) = self.acknowledge(path) {
+            tracing::warn!(wakeup_id=%self.id, error=%err, "Reminder acknowledgement failed");
+        }
+    }
+
+    fn acknowledge(&self, path: &Path) -> Result<()> {
+        let mut db = akasha_store::memory_protection::open_connection(path)?;
+        let tx = db.transaction()?;
+        if self.thread_only {
+            tx.execute(
+                "DELETE FROM pending_chat_deliveries WHERE id=?",
+                [self.id.to_string()],
+            )?;
+        }
+        tx.execute("DELETE FROM chat_plans WHERE id=?", [self.id.to_string()])?;
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -756,6 +788,28 @@ mod tests {
     }
 
     #[test]
+    fn thread_delivery_requires_a_bound_session_even_for_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        for text in [
+            "Dans 10 minutes, préviens-moi de partir. Une seule alerte, ici uniquement.",
+            "Dans 10 minutes, préviens-moi de partir dans cette conversation.",
+            "Rappelle-moi dans 15 minutes de sortir dans cette discussion.",
+        ] {
+            assert!(matches!(request::parse(text), Some(Intent::Create(_))));
+
+            assert!(
+                Plan::new(Uuid::new_v4(), "thread", text, When::After(600), Utc::now()).is_ok()
+            );
+            for commit in [false, true] {
+                let response = from_nl(&path, text, commit).unwrap();
+                assert!(response.contains("400 Bad Request"), "{response}");
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
     fn sources_require_an_explicit_title_and_scope() {
         assert_eq!(
             source("les vagues dans le document local Ponant"),
@@ -951,6 +1005,91 @@ mod tests {
             assert_eq!(tasks.get(task)?.unwrap().status, stop);
             assert_eq!(schedules.get_task_run(run)?.unwrap().status, expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn thread_only_reminders_wait_for_chat_and_never_publish_a_notification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let past = Utc::now() - Duration::minutes(4);
+        say(
+            &path,
+            "original",
+            "Dans 2 minutes, rappelle-moi de couper le four. Seulement dans cette discussion.",
+            past,
+        );
+        say(&path, "original", "Oui", past + Duration::seconds(15));
+        let notifications = akasha_store::platform_extras::NotificationStore::open(&path)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        // A scheduler without a session store cannot fulfill this destination.
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, None).await?;
+        let pending = WakeupStore::open(&path)?.list_pending_before(Utc::now())?;
+        assert_eq!(pending.len(), 1);
+        assert!(notifications.list(false, 10)?.is_empty());
+        let memory = ShortTermStore::new(40, 0.8);
+        for _ in 0..2 {
+            crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&memory)).await?;
+        }
+        let turns = memory.get_turns("original").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].delivery_id, Some(pending[0].id));
+        assert_eq!(turns[0].content, "Rappel — couper le four");
+        assert!(memory.get_turns("other").await.is_empty());
+        assert!(notifications.list(false, 10)?.is_empty());
+        assert!(WakeupStore::open(&path)?
+            .list_pending_before(Utc::now())?
+            .is_empty());
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_chat_delivery_replays_until_persisted_without_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let history = dir.path().join("history");
+        let open = || ShortTermStore::with_persistence(40, 0.8, Some(history.clone()));
+        let past = Utc::now() - Duration::minutes(4);
+        say(
+            &path,
+            "original",
+            "Dans 2 minutes, rappelle-moi de partir dans cette discussion.",
+            past,
+        );
+        say(&path, "original", "Oui", past + Duration::seconds(15));
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        let id = WakeupStore::open(&path)?.list_pending_before(Utc::now())?[0].id;
+        // Crash after the SQLite commit. No in-memory delivery survives.
+        assert!(WakeupStore::open(&path)?.claim_chat_only(id, Utc::now())?);
+        std::fs::write(&history, "not a directory")?;
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&open())).await?;
+        assert_eq!(
+            WakeupStore::open(&path)?.pending_chat_deliveries()?,
+            vec![id]
+        );
+        std::fs::remove_file(&history)?;
+        // Crash after writing the turn but before acknowledging it in SQLite.
+        assert!(
+            open()
+                .append_delivery("original", "Rappel — partir".into(), id)
+                .await
+        );
+        let restarted = open();
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&restarted)).await?;
+        let turns = restarted.get_turns("original").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].delivery_id, Some(id));
+        assert!(WakeupStore::open(&path)?
+            .pending_chat_deliveries()?
+            .is_empty());
+        assert!(
+            akasha_store::platform_extras::NotificationStore::open(&path)?
+                .list(false, 10)?
+                .is_empty()
+        );
         Ok(())
     }
 

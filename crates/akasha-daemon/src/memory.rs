@@ -274,11 +274,11 @@ impl ShortTermStore {
         self.append_turn(session_id, role, content, None).await;
     }
 
-    pub(crate) async fn append_delivery(&self, session_id: &str, content: String, id: uuid::Uuid) {
-        self.append_turn(session_id, "assistant", content, Some(id)).await;
+    pub(crate) async fn append_delivery(&self, session_id: &str, content: String, id: uuid::Uuid) -> bool {
+        self.append_turn(session_id, "assistant", content, Some(id)).await
     }
 
-    async fn append_turn(&self, session_id: &str, role: &str, content: String, delivery_id: Option<uuid::Uuid>) {
+    async fn append_turn(&self, session_id: &str, role: &str, content: String, delivery_id: Option<uuid::Uuid>) -> bool {
         // A local answer may be the first operation after restarting the daemon.
         let writer = self.session_lock(session_id).await.lock_owned().await;
         if self.persisted(session_id) {
@@ -287,11 +287,15 @@ impl ShortTermStore {
         let to_persist = {
             let mut g = self.sessions.write().await;
             let turns = g.entry(session_id.to_string()).or_default();
-            turns.push(ConversationTurn {
-                delivery_id,
-                role: role.to_string(),
-                content,
-            });
+            // The previous attempt may have persisted the turn but crashed
+            // before acknowledgement. Retry the write, never append it twice.
+            if delivery_id.is_none() || !turns.iter().any(|t| t.delivery_id == delivery_id) {
+                turns.push(ConversationTurn {
+                    delivery_id,
+                    role: role.to_string(),
+                    content,
+                });
+            }
             if turns.len() > self.max_turns_per_session {
                 let excess = turns.len() - self.max_turns_per_session;
                 // When a rule leaves the window, keep only its validated tag.
@@ -310,10 +314,10 @@ impl ShortTermStore {
                     turns.drain(..excess);
                 }
             }
-            if !self.persisted(session_id) { return; }
+            if !self.persisted(session_id) { return self.persistence_dir.is_none(); }
             turns.clone()
         };
-        self.persist_turns(session_id, to_persist, Some(writer)).await;
+        self.persist_turns(session_id, to_persist, Some(writer)).await
     }
 
     /// A later omission can apply to an older public statement. Scrub the
@@ -346,9 +350,9 @@ impl ShortTermStore {
         session_id: &str,
         turns: Vec<ConversationTurn>,
         writer: Option<OwnedMutexGuard<u64>>,
-    ) {
-        let (Some(dir), Some(writer)) = (self.persistence_dir.clone(), writer) else { return };
-        if turns.is_empty() { return; }
+    ) -> bool {
+        let (Some(dir), Some(writer)) = (self.persistence_dir.clone(), writer) else { return false };
+        if turns.is_empty() { return false; }
         let path = dir.join(format!("{session_id}.json"));
         // A cancelled async caller cannot stop an in-flight filesystem write.
         // Keep ownership of the lock until the replacement itself is complete.
@@ -363,7 +367,9 @@ impl ShortTermStore {
         }).await;
         if !matches!(result, Ok(Ok(()))) {
             tracing::warn!("Failed to persist short-term session");
+            return false;
         }
+        true
     }
 
     /// Replace the oldest `count` turns with a single "system" summary turn.

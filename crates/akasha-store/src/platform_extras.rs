@@ -22,6 +22,10 @@ fn open_conn<P: AsRef<Path>>(path: P) -> anyhow::Result<Connection> {
         );
         CREATE INDEX IF NOT EXISTS idx_wakeups_fire ON wakeups(status, fire_at);
 
+        CREATE TABLE IF NOT EXISTS pending_chat_deliveries (
+            id TEXT PRIMARY KEY
+        );
+
         CREATE TABLE IF NOT EXISTS contacts (
             id TEXT PRIMARY KEY,
             display_name TEXT NOT NULL,
@@ -74,6 +78,12 @@ pub struct WakeupStore {
     conn: Connection,
 }
 
+enum WakeupDestination {
+    Notification,
+    Agent(Uuid),
+    ChatOnly,
+}
+
 impl WakeupStore {
     pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         Ok(Self {
@@ -105,7 +115,20 @@ impl WakeupStore {
 
     /// Persist the notification and claim the reminder in one transaction.
     pub fn fire_notification(&mut self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
-        self.fire_due(id, now, None)
+        self.fire_due(id, now, WakeupDestination::Notification)
+    }
+
+    /// Atomically consume a due reminder without publishing its contents
+    /// outside the conversation. The caller must have a chat destination.
+    pub fn claim_chat_only(&mut self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        self.fire_due(id, now, WakeupDestination::ChatOnly)
+    }
+
+    /// Delivery content stays in the bound plan. Only the id is queued here.
+    pub fn pending_chat_deliveries(&self) -> anyhow::Result<Vec<Uuid>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM pending_chat_deliveries ORDER BY rowid")?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        ids.map(|id| Ok(Uuid::parse_str(&id?)?)).collect()
     }
 
     /// The caller reserves queue capacity before attempting to claim an agent wakeup.
@@ -115,14 +138,14 @@ impl WakeupStore {
         now: DateTime<Utc>,
         task: Uuid,
     ) -> anyhow::Result<bool> {
-        self.fire_due(id, now, Some(task))
+        self.fire_due(id, now, WakeupDestination::Agent(task))
     }
 
     fn fire_due(
         &mut self,
         id: Uuid,
         now: DateTime<Utc>,
-        task: Option<Uuid>,
+        destination: WakeupDestination,
     ) -> anyhow::Result<bool> {
         use rusqlite::OptionalExtension;
         // Reserve the writer before reading. A deferred WAL read transaction
@@ -145,6 +168,10 @@ impl WakeupStore {
         if date > now {
             return Ok(false);
         }
+        let task = match destination {
+            WakeupDestination::Agent(id) => Some(id),
+            _ => None,
+        };
         let (kind, title, status) = if task.is_some() {
             ("agent_wakeup", "Rappel agent", "fired")
         } else if now - date > chrono::Duration::minutes(1) {
@@ -152,19 +179,23 @@ impl WakeupStore {
         } else {
             ("consumer_reminder", "Rappel", "fired")
         };
-        let inserted = tx.execute(
-            "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
+        if matches!(destination, WakeupDestination::ChatOnly) {
+            tx.execute("INSERT INTO pending_chat_deliveries(id) VALUES(?1)", [&key])?;
+        } else {
+            let inserted = tx.execute(
+                "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
              VALUES(?1,?2,?3,?4,0,?5,?6)",
-            params![
-                key,
-                kind,
-                title,
-                message,
-                task.map(|t| t.to_string()),
-                now.to_rfc3339()
-            ],
-        )?;
-        anyhow::ensure!(inserted == 1, "wakeup notification not inserted");
+                params![
+                    key,
+                    kind,
+                    title,
+                    message,
+                    task.map(|t| t.to_string()),
+                    now.to_rfc3339()
+                ],
+            )?;
+            anyhow::ensure!(inserted == 1, "wakeup notification not inserted");
+        }
         let updated = tx.execute(
             "UPDATE wakeups SET status=?2 WHERE id=?1 AND status='pending'",
             params![key, status],
