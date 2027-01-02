@@ -74,6 +74,12 @@ pub struct WakeupStore {
     conn: Connection,
 }
 
+enum WakeupDestination {
+    Notification,
+    Agent(Uuid),
+    ChatOnly,
+}
+
 impl WakeupStore {
     pub fn open<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         Ok(Self {
@@ -105,7 +111,13 @@ impl WakeupStore {
 
     /// Persist the notification and claim the reminder in one transaction.
     pub fn fire_notification(&mut self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
-        self.fire_due(id, now, None)
+        self.fire_due(id, now, WakeupDestination::Notification)
+    }
+
+    /// Atomically consume a due reminder without publishing its contents
+    /// outside the conversation. The caller must have a chat destination.
+    pub fn claim_chat_only(&mut self, id: Uuid, now: DateTime<Utc>) -> anyhow::Result<bool> {
+        self.fire_due(id, now, WakeupDestination::ChatOnly)
     }
 
     /// The caller reserves queue capacity before attempting to claim an agent wakeup.
@@ -115,14 +127,14 @@ impl WakeupStore {
         now: DateTime<Utc>,
         task: Uuid,
     ) -> anyhow::Result<bool> {
-        self.fire_due(id, now, Some(task))
+        self.fire_due(id, now, WakeupDestination::Agent(task))
     }
 
     fn fire_due(
         &mut self,
         id: Uuid,
         now: DateTime<Utc>,
-        task: Option<Uuid>,
+        destination: WakeupDestination,
     ) -> anyhow::Result<bool> {
         use rusqlite::OptionalExtension;
         // Reserve the writer before reading. A deferred WAL read transaction
@@ -145,6 +157,10 @@ impl WakeupStore {
         if date > now {
             return Ok(false);
         }
+        let task = match destination {
+            WakeupDestination::Agent(id) => Some(id),
+            _ => None,
+        };
         let (kind, title, status) = if task.is_some() {
             ("agent_wakeup", "Rappel agent", "fired")
         } else if now - date > chrono::Duration::minutes(1) {
@@ -152,19 +168,21 @@ impl WakeupStore {
         } else {
             ("consumer_reminder", "Rappel", "fired")
         };
-        let inserted = tx.execute(
-            "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
+        if !matches!(destination, WakeupDestination::ChatOnly) {
+            let inserted = tx.execute(
+                "INSERT INTO notifications(id,type,title,body,read,task_id,created_at)
              VALUES(?1,?2,?3,?4,0,?5,?6)",
-            params![
-                key,
-                kind,
-                title,
-                message,
-                task.map(|t| t.to_string()),
-                now.to_rfc3339()
-            ],
-        )?;
-        anyhow::ensure!(inserted == 1, "wakeup notification not inserted");
+                params![
+                    key,
+                    kind,
+                    title,
+                    message,
+                    task.map(|t| t.to_string()),
+                    now.to_rfc3339()
+                ],
+            )?;
+            anyhow::ensure!(inserted == 1, "wakeup notification not inserted");
+        }
         let updated = tx.execute(
             "UPDATE wakeups SET status=?2 WHERE id=?1 AND status='pending'",
             params![key, status],

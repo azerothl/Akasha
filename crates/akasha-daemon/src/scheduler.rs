@@ -375,9 +375,12 @@ async fn process_due_wakeups(
     let tx = orch_tx.clone();
     let events = bus.clone();
     // Never hold the async runtime up while SQLite waits for a concurrent
-    // writer. Commit all due notifications before delivering to chat.
-    let fired =
-        tokio::task::spawn_blocking(move || dispatch_wakeups(&path, &tx, &events, now)).await??;
+    // writer. Claim due reminders before delivering to chat.
+    let chat_available = sessions.is_some();
+    let fired = tokio::task::spawn_blocking(move || {
+        dispatch_wakeups(&path, &tx, &events, now, chat_available)
+    })
+    .await??;
     for reminder in fired {
         reminder.send(store_path, sessions, bus).await;
     }
@@ -389,6 +392,7 @@ fn dispatch_wakeups(
     orch_tx: &mpsc::Sender<OrchestratorTask>,
     bus: &crate::agents::EventBus,
     now: chrono::DateTime<Utc>,
+    chat_available: bool,
 ) -> anyhow::Result<Vec<crate::temporal_chat::ReminderDelivery>> {
     let mut store = WakeupStore::open(store_path)?;
     let mut fired = Vec::new();
@@ -420,6 +424,12 @@ fn dispatch_wakeups(
         };
         let started = std::time::Instant::now();
         let result = match &agent {
+            None if delivery.as_ref().is_some_and(|d| d.thread_only) => {
+                if !chat_available {
+                    continue;
+                }
+                store.claim_chat_only(w.id, now)
+            }
             None => store.fire_notification(w.id, now),
             Some((_, task_id)) => store.fire_agent_notification(w.id, now, *task_id),
         };
@@ -697,15 +707,15 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let (bus, _) = crate::agents::new_event_bus();
         let reserved = tx.try_reserve().unwrap();
-        dispatch_wakeups(&path, &tx, &bus, now)?;
+        dispatch_wakeups(&path, &tx, &bus, now, false)?;
         let pending = store.list_pending_before(now)?;
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].session_id, "agent");
         drop(reserved);
-        dispatch_wakeups(&path, &tx, &bus, now)?;
+        dispatch_wakeups(&path, &tx, &bus, now, false)?;
         let task = rx.try_recv().unwrap();
         assert_eq!(task.session_id, "agent");
-        dispatch_wakeups(&path, &tx, &bus, now)?;
+        dispatch_wakeups(&path, &tx, &bus, now, false)?;
         assert!(rx.try_recv().is_err());
         let all = NotificationStore::open(&path)?.list(false, 10)?;
         assert_eq!(all.len(), 2);

@@ -29,12 +29,15 @@ struct Plan {
     zone: String,
     rule: Option<String>,
     local: bool,
+    #[serde(default)]
+    thread_only: bool,
 }
 
 impl Plan {
     fn new(id: Uuid, session: &str, text: &str, when: When, now: DateTime<Utc>) -> Result<Self> {
+        let thread_only = request::requires_thread(text);
         ensure!(
-            !session.trim().is_empty() || !request::requires_thread(text),
+            !session.trim().is_empty() || !thread_only,
             "Une conversation est nécessaire pour cette destination."
         );
         let topic = request::topic(text);
@@ -81,6 +84,7 @@ impl Plan {
             zone,
             rule,
             local: request::local_only(text),
+            thread_only,
         })
     }
     fn kind(&self) -> Kind {
@@ -480,6 +484,7 @@ async fn deliver(
 /// Read the destination before consuming a wakeup. A transient lookup
 /// failure must leave the reminder pending for a subsequent scheduler tick.
 pub(super) struct ReminderDelivery {
+    pub(super) thread_only: bool,
     id: Uuid,
     session: String,
     topic: String,
@@ -489,7 +494,9 @@ impl ReminderDelivery {
     pub(super) fn prepare(path: &Path, id: Uuid) -> Result<Self> {
         let plan = active_plan(path, id)?;
         ensure!(plan.id == id && plan.rule.is_none());
+        ensure!(!plan.thread_only || !plan.session.trim().is_empty());
         Ok(Self {
+            thread_only: plan.thread_only,
             id,
             session: plan.session,
             topic: plan.topic,
@@ -968,6 +975,43 @@ mod tests {
             assert_eq!(tasks.get(task)?.unwrap().status, stop);
             assert_eq!(schedules.get_task_run(run)?.unwrap().status, expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn thread_only_reminders_wait_for_chat_and_never_publish_a_notification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let past = Utc::now() - Duration::minutes(4);
+        say(
+            &path,
+            "original",
+            "Dans 2 minutes, rappelle-moi de couper le four. Seulement dans cette discussion.",
+            past,
+        );
+        say(&path, "original", "Oui", past + Duration::seconds(15));
+        let notifications = akasha_store::platform_extras::NotificationStore::open(&path)?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (bus, _) = crate::agents::new_event_bus();
+        // A scheduler without a session store cannot fulfill this destination.
+        crate::scheduler::tick_with_sessions(&path, &tx, &bus, None).await?;
+        let pending = WakeupStore::open(&path)?.list_pending_before(Utc::now())?;
+        assert_eq!(pending.len(), 1);
+        assert!(notifications.list(false, 10)?.is_empty());
+        let memory = ShortTermStore::new(40, 0.8);
+        for _ in 0..2 {
+            crate::scheduler::tick_with_sessions(&path, &tx, &bus, Some(&memory)).await?;
+        }
+        let turns = memory.get_turns("original").await;
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].delivery_id, Some(pending[0].id));
+        assert_eq!(turns[0].content, "Rappel — couper le four");
+        assert!(memory.get_turns("other").await.is_empty());
+        assert!(notifications.list(false, 10)?.is_empty());
+        assert!(WakeupStore::open(&path)?
+            .list_pending_before(Utc::now())?
+            .is_empty());
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 
