@@ -423,25 +423,38 @@ enum Change {
 }
 
 fn thread_destination() -> &'static Regex {
-    rx!(r"(?ix)\b(?:(?:uniquement|seulement)\s+)?
+    rx!(r"(?ix)(?:^|[\s,])(?:(?:uniquement|seulement)\s+)?
         (?:ici|dans\s+(?:ce\s+(?:fil|chat)|cette\s+(?:conversation|discussion|session)))
         (?:\s+(?:uniquement|seulement))?$")
 }
 
-// The natural-language API can schedule without a conversation. Do not
-// promise delivery to a thread if the caller cannot bind the plan to it.
+fn current_thread(clause: &str) -> bool {
+    thread_destination()
+        .find(clause)
+        .is_some_and(|m| m.start() == 0)
+}
+
+// In the task itself, commas can be part of the subject and a bare
+// location is not a delivery instruction. Follow-up clauses, in contrast,
+// have already been checked in full by neutral_suffix.
 pub(super) fn requires_thread(text: &str) -> bool {
-    text.split(['.', '!', '?', ','])
-        .any(|part| thread_destination().is_match(part.trim()))
+    let head = first(text);
+    let explicit = thread_destination().find(head).is_some_and(|m| {
+        let phrase = m.as_str().trim_start_matches([',', ' ']).trim();
+        !phrase.eq_ignore_ascii_case("ici")
+            || head[..m.start()].trim_end().ends_with(',')
+            || m.as_str().starts_with(',')
+    });
+    explicit
+        || text.trim()[head.len()..]
+            .split(['.', '!', '?', ','])
+            .any(|part| current_thread(part.trim()))
 }
 
 // A restriction is neutral only if the plan already guarantees it. Parse
 // whole fragments, independently of their order and the task's subject.
 fn proposal_constraint(clause: &str, plan: Kind) -> bool {
-    if thread_destination()
-        .find(clause)
-        .is_some_and(|m| m.start() == 0)
-    {
+    if current_thread(clause) {
         return true;
     }
     if rx!(
@@ -1010,6 +1023,30 @@ mod tests {
             if matches!(plan, Some(Intent::Create(When::Daily { .. }))) {
                 assert!(local_only(&extended));
             }
+        }
+    }
+
+    #[test]
+    fn only_a_delivery_instruction_limits_the_reminder_to_chat() {
+        for subject in [
+            "de partir d’ici",
+            "de noter le trajet jusqu'ici",
+            "de revenir ici",
+            "de relire « avant, ici, après »",
+            "de retrouver le livre « Retour dans cette discussion »",
+        ] {
+            let text = format!("Dans 15 minutes, rappelle-moi {subject}.");
+            assert!(!requires_thread(&text), "{text}");
+        }
+        for suffix in [
+            " dans cette conversation.",
+            " ici uniquement.",
+            ", ici.",
+            ". Ici.",
+            ". Une seule fois, seulement ici.",
+        ] {
+            let text = format!("Dans 15 minutes, rappelle-moi de partir{suffix}");
+            assert!(requires_thread(&text), "{text}");
         }
     }
 
